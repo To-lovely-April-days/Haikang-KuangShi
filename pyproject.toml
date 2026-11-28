@@ -45,6 +45,7 @@ include = ["oresorter*"]
 
 [tool.setuptools.package-data]
 "oresorter.ml.weights" = ["*.pth", "README.md"]
+"oresorter.api" = ["web/*.html"]
 
 [tool.black]
 line-length = 100

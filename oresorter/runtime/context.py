@@ -55,6 +55,8 @@ MCU_DISCONNECTED_FAULT = "MCU_DISCONNECTED"
 MODEL_LOAD_FAULT = "MODEL_LOAD_FAILED"
 HOUSEKEEPING_TICK_S = 1.0
 DEVICE_POLL_EVERY = 2
+CAMERA_OPEN_RETRY_S = 5.0
+"""开机时没打开的相机（没装 SDK / 没接线）后台重试 ``open()`` 的间隔。"""
 STATE_BROADCAST_EVERY = 5
 UPTIME_FLUSH_EVERY = 60
 MCU_EVENT_MIN_INTERVAL_S = 1.0
@@ -179,6 +181,11 @@ class AppContext:
         self.faults = FaultRegistry()
         self.events = EventBus()
         self.cameras: dict[int, Camera] = {c.id: build_camera(c) for c in cfg.cameras}
+        self.camera_open_errors: dict[int, str] = {}
+        """相机最近一次 ``open()`` 失败的原因（成功后移除）；设备检测页据此给出处理办法。"""
+        self._cam_open_pending: set[int] = set()
+        self._cam_opening = False
+        self._cam_open_next = 0.0
         self.mcu: McuLink = build_mcu_link(cfg)
         self.started_at = time.monotonic()
         self.boot_time = datetime.now(timezone.utc).astimezone()
@@ -274,8 +281,12 @@ class AppContext:
         for cam in self.cameras.values():
             try:
                 cam.open()
+                self.camera_open_errors.pop(cam.id, None)
                 self.faults.clear(f"CAMERA_{cam.id}_DISCONNECTED")
             except Exception as exc:
+                self.camera_open_errors[cam.id] = str(exc)
+                self._cam_open_pending.add(cam.id)
+                self._cam_open_next = time.monotonic() + CAMERA_OPEN_RETRY_S
                 self.faults.set(f"CAMERA_{cam.id}_DISCONNECTED", str(exc))
                 log.error("相机打开失败", extra={"camera": cam.id, "err": str(exc)})
         try:
@@ -396,6 +407,7 @@ class AppContext:
         """设备巡检：相机 / 下位机连接状态变化 → 置/清故障（stopped 状态下也能反映掉线）。"""
         if self._stopping:
             return
+        self.retry_camera_open()
         running = {p.camera.id for p in self.pipelines.values()}
         for cam in self.cameras.values():
             code = f"CAMERA_{cam.id}_DISCONNECTED"
@@ -410,6 +422,34 @@ class AppContext:
             self.faults.clear(MCU_DISCONNECTED_FAULT)
         elif not self.faults.has(MCU_DISCONNECTED_FAULT):
             self.faults.set(MCU_DISCONNECTED_FAULT, "下位机未连接")
+
+    def retry_camera_open(self, *, now: bool = False) -> None:
+        """后台重试打开开机时没打开的相机（装好 SDK / 接好线后无需重启服务）。``now=True`` 跳过间隔。"""
+        if not self._cam_open_pending or self._cam_opening or self._stopping:
+            return
+        if not now and time.monotonic() < self._cam_open_next:
+            return
+        self._cam_opening = True
+        self.spawn("ctx-camera-open", self._open_pending_cameras)
+
+    def _open_pending_cameras(self) -> None:
+        try:
+            for cid in sorted(self._cam_open_pending):
+                if self._stopping:
+                    return
+                cam = self.cameras[cid]
+                try:
+                    cam.open()
+                except Exception as exc:
+                    self.camera_open_errors[cid] = str(exc)
+                    continue
+                self._cam_open_pending.discard(cid)
+                self.camera_open_errors.pop(cid, None)
+                self.faults.clear(f"CAMERA_{cid}_DISCONNECTED")
+                log.info("相机已打开（后台重试）", extra={"camera": cid})
+        finally:
+            self._cam_open_next = time.monotonic() + CAMERA_OPEN_RETRY_S
+            self._cam_opening = False
 
     def _try_auto_run(self) -> None:
         """``auto_run_on_boot``：前置条件满足即 start；失败只记日志，窗口期内重试。

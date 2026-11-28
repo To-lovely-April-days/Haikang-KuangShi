@@ -195,6 +195,15 @@ _SDK_HINT = (
 _SDK_INIT_FLAG = "_oresorter_sdk_initialized"
 
 
+def sdk_installed() -> bool:
+    """MVS SDK 的 Python 封装是否可导入（设备检测页用）。"""
+    try:
+        _import_sdk()
+    except CameraError:
+        return False
+    return True
+
+
 def _import_sdk() -> ModuleType:
     """导入 MvImport 的 ``MvCameraControl_class`` 模块；失败抛 CameraError 并给出安装提示。
 
@@ -316,7 +325,7 @@ class HikCamera(Camera):
 
     def __init__(self, cfg: CameraConfig):
         super().__init__(cfg)
-        self._sdk = _import_sdk()
+        self._sdk: Any = None  # open() 时再导入：没装 MVS 也能构造，服务照常启动
         self._cam: Any = None  # MvCamera 实例（持有句柄）
         self._dev_list: Any = None  # 枚举结果，CreateHandle 期间须存活
         self.device_info: dict[str, str] = {}
@@ -351,6 +360,8 @@ class HikCamera(Camera):
             self._closing.clear()
             if self._connected:
                 return
+            if self._sdk is None:
+                self._sdk = _import_sdk()
             self._open_device()
             try:
                 self._apply_params(self._params)

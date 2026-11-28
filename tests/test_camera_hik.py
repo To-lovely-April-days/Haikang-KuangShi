@@ -613,8 +613,12 @@ def test_import_sdk_missing_gives_hint(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "MvCameraControl_class", None)
     with pytest.raises(CameraError, match="MVS SDK"):
         hik._import_sdk()
+    cam = build_camera(hik_cfg())  # 构造不再需要 SDK：服务要能在没装 MVS 时启动
+    assert not hik.sdk_installed()
     with pytest.raises(CameraError, match="MVS SDK"):
-        build_camera(hik_cfg())
+        cam.open()
+    assert not cam.connected
+    cam.close()
 
 
 def test_import_sdk_via_sys_modules(monkeypatch, tmp_path):

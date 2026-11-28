@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设备检测 · 矿源科技</title>
+<!-- 内置设备检测页：单文件、不依赖外网。图标为 Google Material Symbols（Apache-2.0），以内联 SVG 嵌入。
+     数据来自 GET /api/v1/diagnostics/camera（docs/03 §13）；地址加 ?demo 可用假数据演示各种状态。 -->
+<style>
+:root{
+  --bg:#eef1f6;--surface:#fff;--ink:#0f1728;--ink2:#475467;--ink3:#98a2b3;--line:#e4e7ee;--soft:#f4f6fa;
+  --pri:#1f4fd8;--ok:#12b76a;--bad:#f04438;--ok-soft:#e3f8ee;--bad-soft:#fee9e7;
+  --hero:linear-gradient(120deg,#0a1436,#122a7a);--hero-ink:#f5f8ff;--hero-ink2:#a9b8e8;--tone:#ff8a7d;
+  --code:#0c1226;--code-ink:#d5def5;--r:22px;--r-sm:14px;
+  --text:"HarmonyOS Sans SC","MiSans","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  --display:"Bahnschrift","DIN Alternate",var(--text);
+  --mono:"Cascadia Mono","SF Mono",Consolas,ui-monospace,monospace;
+}
+.is-ok{--tone:#4ade9a}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.65 var(--text);-webkit-font-smoothing:antialiased}
+.ic{width:1em;height:1em;fill:currentColor;flex:none;vertical-align:-.15em}
+.wrap{max-width:1180px;margin:0 auto;padding:18px 20px 48px;display:flex;flex-direction:column;gap:18px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:16px}
+.wm{display:flex;flex-direction:column;gap:3px;line-height:1}
+.wm .zh{font:800 26px/1 var(--text);letter-spacing:.14em;color:var(--ink)}
+.wm .zh span{font-weight:300}
+.wm .en{font:600 9.5px/1 var(--display);letter-spacing:.44em;color:var(--ink3)}
+.brand .sep{width:1px;height:26px;background:var(--line)}
+.brand .pg{color:var(--ink2);font-size:14px;letter-spacing:.06em}
+.tools{display:flex;gap:8px}
+.pill{display:flex;align-items:center;gap:8px;height:34px;padding:0 14px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font:500 13px var(--display);color:var(--ink2)}
+.pill .ic{font-size:17px;color:var(--pri)}
+.pill.busy .ic{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.hero{position:relative;border-radius:26px;overflow:hidden;background:var(--hero);color:var(--hero-ink);min-height:400px;display:flex;flex-direction:column}
+.hero canvas{position:absolute;inset:0;width:100%;height:100%}
+.main{position:relative;padding:34px 38px 0}
+.headline{max-width:560px}
+.eyebrow{font:500 12px var(--display);letter-spacing:.26em;color:var(--hero-ink2)}
+.headline h1{margin:10px 0 8px;font:700 54px/1.08 var(--text);text-wrap:balance}
+.headline h1 em{font-style:normal;color:var(--tone)}
+.headline p{margin:0;color:var(--hero-ink2);font-size:15px;max-width:30em}
+.cta{margin-top:18px;display:inline-flex;align-items:center;gap:8px;height:42px;padding:0 20px;border-radius:12px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:var(--hero-ink);font:500 14px var(--text);cursor:pointer}
+.cta:hover{background:rgba(255,255,255,.16)}
+.cta .ic{font-size:19px}
+.track{position:relative;margin-top:auto;display:grid;grid-template-columns:repeat(5,1fr);gap:8px;padding:0 38px 26px}
+.seg{padding-top:12px;border-top:3px solid rgba(255,255,255,.16);font-size:13px;color:var(--hero-ink2)}
+.seg .ic{font-size:20px;color:var(--hero-ink);display:block;margin-bottom:4px}
+.seg b{display:block;color:var(--hero-ink);font:600 14px var(--text)}
+.seg.done{border-color:#12b76a}.seg.fail{border-color:var(--bad)}.seg.fail span{color:var(--tone)}.seg.wait{opacity:.5}
+
+.cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:18px;align-items:start}
+.card{background:var(--surface);border-radius:var(--r);padding:26px 28px}
+.card h2{margin:0;font:650 18px/1.3 var(--text)}
+.card .lead{margin:4px 0 0;color:var(--ink2);font-size:14px;overflow-wrap:anywhere}
+.checks{margin-top:14px}
+.row{display:grid;grid-template-columns:44px minmax(0,1fr) auto;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:none}
+.num{width:44px;height:44px;border-radius:var(--r-sm);background:var(--soft);display:grid;place-items:center;font-size:22px;color:var(--ink3)}
+.row.done .num{background:var(--ok-soft);color:var(--ok)}.row.fail .num{background:var(--bad);color:#fff}
+.row p{margin:0}.row .n{font-weight:600}.row .v{font-size:13px;color:var(--ink2);font-family:var(--mono);overflow-wrap:anywhere}
+.row.fail .v{color:var(--bad)}.row.wait{opacity:.5}
+.state{display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:4px 11px;border-radius:999px;background:var(--soft);color:var(--ink3);white-space:nowrap}
+.state .ic{font-size:15px}
+.done .state{background:var(--ok-soft);color:var(--ok)}.fail .state{background:var(--bad-soft);color:var(--bad)}
+
+.guide ol{list-style:none;margin:20px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}
+.guide li{display:grid;grid-template-columns:34px minmax(0,1fr);gap:14px;padding:14px 16px;border-radius:var(--r-sm);background:var(--soft)}
+.guide li>span{width:34px;height:34px;border-radius:50%;background:var(--surface);display:grid;place-items:center;font:600 15px var(--display);color:var(--pri);border:1px solid var(--line)}
+.guide b{display:block;font-weight:600;margin-top:3px}
+.guide small{display:block;color:var(--ink2);font-size:13px;line-height:1.6}
+.cmd{margin-top:10px;display:flex;align-items:flex-start;gap:10px;background:var(--code);color:var(--code-ink);border-radius:12px;padding:11px 12px 11px 14px;font:12.5px/1.65 var(--mono)}
+.cmd code{flex:1;min-width:0;white-space:pre-wrap;word-break:break-all;font-family:inherit}
+.cmd button{flex:none;display:flex;align-items:center;gap:5px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.07);color:var(--code-ink);border-radius:8px;height:28px;padding:0 10px;font:12px var(--text);cursor:pointer}
+.cmd button:hover{background:rgba(255,255,255,.16)}
+.cmd button .ic{font-size:15px}
+.tip{margin:14px 0 0;display:flex;gap:8px;align-items:center;color:var(--ink2);font-size:13px}
+.tip .ic{font-size:18px;color:var(--pri)}
+.spec{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:18px 0 0}
+.spec div{background:var(--soft);border-radius:var(--r-sm);padding:12px 16px}
+.spec dt{font-size:12px;color:var(--ink3)}.spec dd{margin:2px 0 0;font:600 17px var(--display);overflow-wrap:anywhere}
+.shot{margin-top:14px;border-radius:var(--r-sm);overflow:hidden;background:var(--code);aspect-ratio:2/1;display:grid;place-items:center;color:#8a97bd;font-size:13px;text-align:center;padding:0 16px}
+.shot img,.shot canvas{width:100%;height:100%;display:block;object-fit:contain}
+.shot:has(img),.shot:has(canvas){padding:0}
+.primary{margin-top:16px;display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 22px;border:none;border-radius:12px;background:var(--pri);color:#fff;font:600 14px var(--text);cursor:pointer}
+.primary:hover{filter:brightness(1.1)}.primary:disabled{opacity:.6;cursor:default}
+.primary .ic{font-size:20px}
+.foot{display:flex;gap:22px;flex-wrap:wrap;color:var(--ink2);font-size:13px;padding:0 6px}
+.foot span{display:flex;align-items:center;gap:6px}.foot .ic{font-size:17px;color:var(--ink3)}
+.foot code{font-family:var(--mono);color:var(--ink)}
+.demo{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:2px;padding:5px;border-radius:999px;background:#101522;color:#8a94ad;box-shadow:0 14px 40px rgba(8,16,48,.3);z-index:5;max-width:calc(100% - 24px);overflow-x:auto}
+.demo[hidden]{display:none}
+.demo em{font-style:normal;font-size:12px;padding:0 8px 0 12px;white-space:nowrap}
+.demo button{border:none;background:transparent;color:inherit;font:13px var(--text);padding:7px 14px;border-radius:999px;cursor:pointer;white-space:nowrap}
+.demo button.on{background:#fff;color:#101522;font-weight:600}
+:focus-visible{outline:2px solid var(--pri);outline-offset:2px}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.headline h1{font-size:40px}.main{padding:26px 22px 0}.track{padding:0 22px 22px;margin-top:150px}.track .seg span{display:none}.brand .sep,.brand .pg{display:none}}
+@media (prefers-reduced-motion:reduce){.pill.busy .ic{animation:none}}
+</style>
+</head>
+<body>
+<div id="app">
+<div class="wrap">
+  <div class="top">
+    <div class="brand"><div class="wm"><div class="zh">矿源<span>科技</span></div><div class="en">KUANGYUAN TECH</div></div><i class="sep"></i><span class="pg">矿石智能分选机 · 设备检测</span></div>
+    <div class="tools"><span class="pill" id="auto"><i data-ic="refresh"></i>每 5 秒自动检测</span><span class="pill"><i data-ic="schedule"></i><span id="clock">00:00:00</span></span></div>
+  </div>
+  <section class="hero">
+    <canvas id="cv" aria-hidden="true"></canvas>
+    <div class="main"><div class="headline">
+      <div class="eyebrow">LINE-SCAN CAMERA · 线阵相机</div>
+      <h1 id="h1">正在检测…</h1><p id="sub">正在读取算力盒的检测结果。</p>
+      <button class="cta" id="cta" type="button"></button>
+    </div></div>
+    <div class="track" id="track"></div>
+  </section>
+  <div class="cols">
+    <section class="card"><h2>检查明细</h2><p class="lead">按顺序检查，前一项通过才检查下一项。</p><div class="checks" id="checks"></div></section>
+    <section class="card" id="side"></section>
+  </div>
+  <div class="foot" id="foot"></div>
+</div>
+</div>
+<div class="demo" id="demo" hidden><em>演示</em>
+  <button data-s="SDK_MISSING">缺相机软件</button><button data-s="NIC_CABLE">网线没接</button><button data-s="CAMERA_UNREACHABLE">连不上相机</button><button data-s="CAMERA_BUSY">相机被占用</button><button data-s="">全部正常</button>
+</div>
+<script>
+const IC={"check_circle":"m424-408-86-86q-11-11-28-11t-28 11q-11 11-11 28t11 28l114 114q12 12 28 12t28-12l226-226q11-11 11-28t-11-28q-11-11-28-11t-28 11L424-408Zm56 328q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z","error":"M508.5-291.5Q520-303 520-320t-11.5-28.5Q497-360 480-360t-28.5 11.5Q440-337 440-320t11.5 28.5Q463-280 480-280t28.5-11.5Zm0-160Q520-463 520-480v-160q0-17-11.5-28.5T480-680q-17 0-28.5 11.5T440-640v160q0 17 11.5 28.5T480-440q17 0 28.5-11.5ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z","hourglass_empty":"M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm273-407q47-47 47-113v-120H320v120q0 66 47 113t113 47q66 0 113-47ZM200-80q-17 0-28.5-11.5T160-120q0-17 11.5-28.5T200-160h40v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-40q-17 0-28.5-11.5T160-840q0-17 11.5-28.5T200-880h560q17 0 28.5 11.5T800-840q0 17-11.5 28.5T760-800h-40v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h40q17 0 28.5 11.5T800-120q0 17-11.5 28.5T760-80H200Z","videocam":"M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h480q33 0 56.5 23.5T720-720v180l126-126q10-10 22-5t12 19v344q0 14-12 19t-22-5L720-420v180q0 33-23.5 56.5T640-160H160Zm0-80h480v-480H160v480Zm0 0v-480 480Z","memory":"M360-400v-160q0-17 11.5-28.5T400-600h160q17 0 28.5 11.5T600-560v160q0 17-11.5 28.5T560-360H400q-17 0-28.5-11.5T360-400Zm80-40h80v-80h-80v80Zm-80 280v-40h-80q-33 0-56.5-23.5T200-280v-80h-40q-17 0-28.5-11.5T120-400q0-17 11.5-28.5T160-440h40v-80h-40q-17 0-28.5-11.5T120-560q0-17 11.5-28.5T160-600h40v-80q0-33 23.5-56.5T280-760h80v-40q0-17 11.5-28.5T400-840q17 0 28.5 11.5T440-800v40h80v-40q0-17 11.5-28.5T560-840q17 0 28.5 11.5T600-800v40h80q33 0 56.5 23.5T760-680v80h40q17 0 28.5 11.5T840-560q0 17-11.5 28.5T800-520h-40v80h40q17 0 28.5 11.5T840-400q0 17-11.5 28.5T800-360h-40v80q0 33-23.5 56.5T680-200h-80v40q0 17-11.5 28.5T560-120q-17 0-28.5-11.5T520-160v-40h-80v40q0 17-11.5 28.5T400-120q-17 0-28.5-11.5T360-160Zm320-120v-400H280v400h400ZM480-480Z","settings_ethernet":"M806-480 652-636q-11-11-11.5-27.5T652-692q11-11 28-11t28 11l184 184q6 6 8.5 13t2.5 15q0 8-2.5 15t-8.5 13L708-268q-11 11-27.5 11.5T652-268q-11-11-11-28t11-28l154-156Zm-652 0 154 156q11 11 11.5 27.5T308-268q-11 11-28 11t-28-11L68-452q-6-6-8.5-13T57-480q0-8 2.5-15t8.5-13l184-184q11-11 27.5-11.5T308-692q11 11 11 28t-11 28L154-480Zm137.5 28.5Q280-463 280-480t11.5-28.5Q303-520 320-520t28.5 11.5Q360-497 360-480t-11.5 28.5Q337-440 320-440t-28.5-11.5Zm160 0Q440-463 440-480t11.5-28.5Q463-520 480-520t28.5 11.5Q520-497 520-480t-11.5 28.5Q497-440 480-440t-28.5-11.5Zm160 0Q600-463 600-480t11.5-28.5Q623-520 640-520t28.5 11.5Q680-497 680-480t-11.5 28.5Q657-440 640-440t-28.5-11.5Z","lan":"M120-160v-120q0-33 23.5-56.5T200-360h40v-80q0-33 23.5-56.5T320-520h120v-80h-40q-33 0-56.5-23.5T320-680v-120q0-33 23.5-56.5T400-880h160q33 0 56.5 23.5T640-800v120q0 33-23.5 56.5T560-600h-40v80h120q33 0 56.5 23.5T720-440v80h40q33 0 56.5 23.5T840-280v120q0 33-23.5 56.5T760-80H600q-33 0-56.5-23.5T520-160v-120q0-33 23.5-56.5T600-360h40v-80H320v80h40q33 0 56.5 23.5T440-280v120q0 33-23.5 56.5T360-80H200q-33 0-56.5-23.5T120-160Zm280-520h160v-120H400v120ZM200-160h160v-120H200v120Zm400 0h160v-120H600v120ZM480-680ZM360-280Zm240 0Z","terminal":"M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm0-80h640v-400H160v400Zm187-200-76-76q-12-12-11.5-28t12.5-28q12-11 28-11.5t28 11.5l104 104q12 12 12 28t-12 28L328-308q-11 11-27.5 11.5T272-308q-11-11-11-28t11-28l75-76Zm173 160q-17 0-28.5-11.5T480-320q0-17 11.5-28.5T520-360h160q17 0 28.5 11.5T720-320q0 17-11.5 28.5T680-280H520Z","refresh":"M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-70q0-17 11.5-28.5T760-800q17 0 28.5 11.5T800-760v200q0 17-11.5 28.5T760-520H560q-17 0-28.5-11.5T520-560q0-17 11.5-28.5T560-600h128q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q68 0 124.5-34.5T692-367q8-14 22.5-19.5t29.5-.5q16 5 23 21t-1 30q-41 80-117 128t-169 48Z","content_copy":"M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-520q0-17 11.5-28.5T160-720q17 0 28.5 11.5T200-680v520h400q17 0 28.5 11.5T640-120q0 17-11.5 28.5T600-80H200Zm160-240v-480 480Z","photo_camera":"M480-260q75 0 127.5-52.5T660-440q0-75-52.5-127.5T480-620q-75 0-127.5 52.5T300-440q0 75 52.5 127.5T480-260Zm0-80q-42 0-71-29t-29-71q0-42 29-71t71-29q42 0 71 29t29 71q0 42-29 71t-71 29ZM160-120q-33 0-56.5-23.5T80-200v-480q0-33 23.5-56.5T160-760h126l50-54q11-12 26.5-19t32.5-7h170q17 0 32.5 7t26.5 19l50 54h126q33 0 56.5 23.5T880-680v480q0 33-23.5 56.5T800-120H160Zm0-80h640v-480H638l-73-80H395l-73 80H160v480Zm320-240Z","power_settings_new":"M480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-73 24.5-138.5T172-736q11-14 26.5-13t26.5 11q11 10 14.5 26T229-679q-32 41-50.5 91.5T160-480q0 134 93 227t227 93q134 0 227-93t93-227q0-57-18.5-107.5T731-679q-14-17-10.5-33t14.5-26q11-10 26.5-11t26.5 13q43 52 67.5 117.5T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm-28.5-371.5Q440-463 440-480v-360q0-17 11.5-28.5T480-880q17 0 28.5 11.5T520-840v360q0 17-11.5 28.5T480-440q-17 0-28.5-11.5Z","developer_board":"M160-120q-33 0-56.5-23.5T80-200v-560q0-33 23.5-56.5T160-840h560q33 0 56.5 23.5T800-760v80h40q17 0 28.5 11.5T880-640q0 17-11.5 28.5T840-600h-40v80h40q17 0 28.5 11.5T880-480q0 17-11.5 28.5T840-440h-40v80h40q17 0 28.5 11.5T880-320q0 17-11.5 28.5T840-280h-40v80q0 33-23.5 56.5T720-120H160Zm0-80h560v-560H160v560Zm120-80h120q17 0 28.5-11.5T440-320v-80q0-17-11.5-28.5T400-440H280q-17 0-28.5 11.5T240-400v80q0 17 11.5 28.5T280-280Zm240-280h80q17 0 28.5-11.5T640-600v-40q0-17-11.5-28.5T600-680h-80q-17 0-28.5 11.5T480-640v40q0 17 11.5 28.5T520-560Zm-240 80h120q17 0 28.5-11.5T440-520v-120q0-17-11.5-28.5T400-680H280q-17 0-28.5 11.5T240-640v120q0 17 11.5 28.5T280-480Zm240 200h80q17 0 28.5-11.5T640-320v-160q0-17-11.5-28.5T600-520h-80q-17 0-28.5 11.5T480-480v160q0 17 11.5 28.5T520-280ZM160-760v560-560Z","schedule":"M520-496v-144q0-17-11.5-28.5T480-680q-17 0-28.5 11.5T440-640v159q0 8 3 15.5t9 13.5l132 132q11 11 28 11t28-11q11-11 11-28t-11-28L520-496ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-400Zm0 320q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Z","cable":"M200-120q-17 0-28.5-11.5T160-160v-40q-11-11-25.5-17.5T120-240v-120q0-17 11.5-28.5T160-400h40v-280q0-66 47-113t113-47q66 0 113 47t47 113v400q0 33 23.5 56.5T600-200q33 0 56.5-23.5T680-280v-280h-40q-17 0-28.5-11.5T600-600v-120q0-16 14.5-22.5T640-760v-40q0-17 11.5-28.5T680-840h80q17 0 28.5 11.5T800-800v40q11 11 25.5 17.5T840-720v120q0 17-11.5 28.5T800-560h-40v280q0 66-47 113t-113 47q-66 0-113-47t-47-113v-400q0-33-23.5-56.5T360-760q-33 0-56.5 23.5T280-680v280h40q17 0 28.5 11.5T360-360v120q0 16-14.5 22.5T320-200v40q0 17-11.5 28.5T280-120h-80Z","verified":"m438-452-58-57q-11-11-27.5-11T324-508q-11 11-11 28t11 28l86 86q12 12 28 12t28-12l170-170q12-12 11.5-28T636-592q-12-12-28.5-12.5T579-593L438-452ZM326-90l-58-98-110-24q-15-3-24-15.5t-7-27.5l11-113-75-86q-10-11-10-26t10-26l75-86-11-113q-2-15 7-27.5t24-15.5l110-24 58-98q8-13 22-17.5t28 1.5l104 44 104-44q14-6 28-1.5t22 17.5l58 98 110 24q15 3 24 15.5t7 27.5l-11 113 75 86q10 11 10 26t-10 26l-75 86 11 113q2 15-7 27.5T802-212l-110 24-58 98q-8 13-22 17.5T584-74l-104-44-104 44q-14 6-28 1.5T326-90Zm52-72 102-44 104 44 56-96 110-26-10-112 74-84-74-86 10-112-110-24-58-96-102 44-104-44-56 96-110 24 10 112-74 86 74 84-10 114 110 24 58 96Zm102-318Z"};
+const ic=n=>`<svg class="ic" viewBox="0 -960 960 960" aria-hidden="true"><path d="${IC[n]}"/></svg>`;
+document.querySelectorAll('i[data-ic]').forEach(e=>e.outerHTML=ic(e.dataset.ic));
+const $=id=>document.getElementById(id),app=$('app'),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const API='/api/v1',HOST=location.hostname||'算力盒IP',DEMO=new URLSearchParams(location.search).has('demo');
+const STEP_IC={program:'terminal',sdk:'developer_board',nic:'settings_ethernet',network:'lan',camera:'videocam'};
+const SHORT={program:'程序',sdk:'相机软件',nic:'网口',network:'网络',camera:'相机'};
+
+/* 每种失败原因的处理办法；d = 检测结果，可取登录用户名、程序目录、相机地址 */
+const GUIDES={
+ PROGRAM_DOWN:d=>({t:'分选程序没有响应',d:'本页连不上算力盒里的程序，可能正在重启，也可能已经停止。',st:[
+   ['先等一分钟','程序设置了开机自启动和自动重启，一般会自己恢复，本页会自动重新检测。'],
+   ['确认网线和算力盒电源','电脑和算力盒之间的网线要插好，算力盒电源灯要亮。'],
+   ['仍然不行就手动重启程序','登录算力盒后执行。',`ssh ${d.ssh_user||'nvidia'}@${HOST}\nsudo systemctl restart oresorter`]]}),
+ SDK_MISSING:d=>({t:'给算力盒装上相机软件',d:'算力盒里还没有海康相机的驱动软件 MVS，程序没法控制相机。',st:[
+   ['在电脑上下载 MVS（Linux 版）','海康机器人官网 → 服务支持 → 下载中心。下载后解压，找到文件名带 aarch64 的 .deb 文件。'],
+   ['把安装包传到算力盒','在电脑的 PowerShell 里执行，路径换成实际位置。',`scp 路径\\MVS-*aarch64*.deb ${d.ssh_user}@${HOST}:/tmp/`],
+   ['登录算力盒并安装','依次执行，提示时输入算力盒密码。',`ssh ${d.ssh_user}@${HOST}\nsudo dpkg -i /tmp/MVS-*aarch64*.deb`]]}),
+ NIC_CABLE:d=>({t:'接好相机网线',d:'算力盒连接相机的那个网口没有信号。',st:[
+   ['确认插的是"相机"网口','算力盒有两个网口。相机插在贴着"相机"标签的那个，另一个是连电脑用的。'],
+   ['检查网线两头','两头都插到底，听到"咔"一声。插好后网口旁的小灯会亮。'],
+   ['确认相机已通电','相机不通电时网口也没有信号。相机需要单独的 12V 供电。'],
+   ['换一根网线','使用超五类或六类网线，长度不超过 30 米。']]}),
+ NIC_NOT_CONFIGURED:d=>({t:'配置相机网口',d:'算力盒上还没有给相机准备好网口地址。',st:[
+   ['把相机网线插到算力盒空着的网口','另一个网口是连电脑用的，不要动。'],
+   ['登录算力盒执行配置命令','只需要做一次，提示时输入算力盒密码。',`ssh ${d.ssh_user}@${HOST}\ncd ${d.app_dir} && sudo ./deploy/setup_box.sh --camera-if auto`]]}),
+ CAMERA_UNREACHABLE:d=>({t:'让算力盒找到相机',d:'网线已经接好，但在约定的地址上找不到相机。',st:[
+   ['检查相机电源','相机需要单独的 12V 供电。通电后相机背面的指示灯会亮。'],
+   [`把相机地址改成 ${d.camera.ip}`,'相机网线临时插到电脑上，打开电脑上的海康 MVS 客户端，右键相机 → 修改 IP。',`IP 地址    ${d.camera.ip}\n子网掩码  255.255.255.0\n网关      0.0.0.0`],
+   ['网线插回算力盒的"相机"网口','插好后本页会自动重新检测。']]}),
+ CAMERA_BUSY:d=>({t:'释放被占用的相机',d:'找到了相机，但打不开。一般是另一个软件正在使用它。',st:[
+   ['关掉正在使用相机的软件','电脑或算力盒上如果开着海康 MVS 客户端，先断开相机并关闭客户端。'],
+   ['点上方"立即重新检测"','关闭后程序会自动重新连接相机。'],
+   ['还是不行','给相机断电 10 秒再通电，再重新检测。']]}),
+ CAMERA_OPEN_FAILED:(d,s)=>({t:'相机打不开',d:'能连通相机，但打开时出错：'+(s.detail||'未知原因'),st:[
+   ['给相机断电 10 秒再通电','通电后等指示灯稳定，再点上方"立即重新检测"。'],
+   ['关掉其它使用相机的软件','例如电脑或算力盒上的海康 MVS 客户端。'],
+   ['重启分选程序','登录算力盒后执行。',`ssh ${d.ssh_user}@${HOST}\nsudo systemctl restart oresorter`],
+   ['仍然不行','把上面这句出错信息拍照发给设备供应商。']]})
+};
+
+let data=null,sideKey='',busy=false,demoCode='CAMERA_UNREACHABLE';
+function fake(code){
+  const order=['program','sdk','nic','network','camera'],at={SDK_MISSING:1,NIC_CABLE:2,CAMERA_UNREACHABLE:3,CAMERA_BUSY:4}[code]??5;
+  const okT=['运行中','海康 MVS 已安装','已接线 · 192.168.10.1','能连通 192.168.10.10','MV-CL043-A1GC'],
+        badT={SDK_MISSING:'没有找到海康 MVS',NIC_CABLE:'没有检测到网线',CAMERA_UNREACHABLE:'连不上 192.168.10.10',CAMERA_BUSY:'相机被其它软件占用'};
+  return {camera_id:1,online:at===5,failed_step:at===5?null:at+1,autostart:true,mcu_connected:false,ssh_user:'nvidia',app_dir:'/home/nvidia/Haikang-KuangShi-main',version:'0.1.0',
+    camera:{model:'MV-CL043-A1GC',serial:'DA1234567',ip:'192.168.10.10',width:4096,line_rate_hz:9000},
+    steps:order.map((k,i)=>({key:k,title:['程序运行','相机软件','相机网口','相机网络','相机连接'][i],status:i<at?'ok':i===at?'fail':'wait',code:i===at?code:null,detail:i<at?okT[i]:i===at?badT[code]:'等待上一项'}))};
+}
+function down(){return {camera_id:1,online:false,failed_step:1,autostart:null,mcu_connected:null,ssh_user:data?.ssh_user||'nvidia',app_dir:data?.app_dir||'',version:data?.version||'',camera:data?.camera||{},
+  steps:['program','sdk','nic','network','camera'].map((k,i)=>({key:k,title:['程序运行','相机软件','相机网口','相机网络','相机连接'][i],status:i?'wait':'fail',code:i?null:'PROGRAM_DOWN',detail:i?'等待上一项':'程序没有响应'}))}}
+async function load(recheck){
+  if(busy)return;busy=true;$('auto').classList.add('busy');
+  try{
+    if(DEMO){data=fake(demoCode)}
+    else{const r=await fetch(API+'/diagnostics/camera'+(recheck?'/recheck':''),{method:recheck?'POST':'GET',cache:'no-store'});if(!r.ok)throw 0;data=await r.json()}
+  }catch(e){data=down()}
+  busy=false;$('auto').classList.remove('busy');render();
+}
+const cls=s=>s.status==='ok'?'done':s.status;
+function render(){
+  const d=data,ok=d.online,f=d.steps.find(s=>s.status==='fail');
+  app.classList.toggle('is-ok',ok);
+  $('h1').innerHTML=ok?'相机<em>在线</em>':f.code==='PROGRAM_DOWN'?'程序<em>没有响应</em>':'相机<em>未连接</em>';
+  $('sub').textContent=ok?'五项检查全部通过，相机正在正常工作，可以开始采集图像。':'卡在第 '+d.failed_step+' 步「'+f.title+'」。按下方向导处理，处理好后本页会自动变绿。';
+  $('cta').innerHTML=ok?ic('photo_camera')+'拍一张测试图':ic('refresh')+'立即重新检测';
+  $('track').innerHTML=d.steps.map(s=>`<div class="seg ${cls(s)}">${ic(STEP_IC[s.key])}<b>${SHORT[s.key]}</b><span>${s.status==='ok'?'正常':s.status==='fail'?'未通过':'等待'}</span></div>`).join('');
+  $('checks').innerHTML=d.steps.map(s=>`<div class="row ${cls(s)}"><div class="num">${ic(STEP_IC[s.key])}</div><div><p class="n">${esc(s.title)}</p><p class="v">${esc(s.detail)}</p></div><span class="state">${ic(s.status==='ok'?'check_circle':s.status==='fail'?'error':'hourglass_empty')}${s.status==='ok'?'通过':s.status==='fail'?'需要处理':'等待'}</span></div>`).join('');
+  $('foot').innerHTML=`<span>${ic('power_settings_new')}${d.autostart===true?'开机自启动已开启':d.autostart===false?'开机自启动未开启':'开机自启动状态未知'}</span>`+
+    (d.mcu_connected===null?'':`<span>${ic('cable')}${d.mcu_connected?'下位机已连接':'下位机未连接，不影响相机检测'}</span>`)+
+    `<span>${ic('memory')}算力盒 <code>${esc(HOST)}</code></span>`+(d.version?`<span>${ic('verified')}程序版本 <code>${esc(d.version)}</code></span>`:'');
+  const key=ok?'ok:'+d.camera.serial:f.code+':'+f.detail;
+  if(key!==sideKey){sideKey=key;
+    if(ok){const c=d.camera;$('side').className='card';
+      $('side').innerHTML=`<h2>相机画面</h2><p class="lead">拍一张测试图，确认画面清晰、亮度合适。</p>
+       <dl class="spec"><div><dt>型号</dt><dd>${esc(c.model||'—')}</dd></div><div><dt>序列号</dt><dd>${esc(c.serial||'—')}</dd></div><div><dt>每行像素</dt><dd>${esc(c.width)}</dd></div><div><dt>行频</dt><dd>${esc(c.line_rate_hz)} 行/秒</dd></div></dl>
+       <div class="shot" id="shot">还没有拍照</div><button class="primary" id="shoot" type="button">${ic('photo_camera')}拍一张测试图</button>`;
+      $('shoot').onclick=shoot;
+    }else{const g=(GUIDES[f.code]||GUIDES.CAMERA_OPEN_FAILED)(d,f);$('side').className='card guide';
+      $('side').innerHTML=`<h2>${esc(g.t)}</h2><p class="lead">${esc(g.d)}</p><ol>${g.st.map(([b,s,c],i)=>`<li><span>${i+1}</span><div><b>${esc(b)}</b><small>${esc(s)}</small>${c?`<div class="cmd"><code>${esc(c)}</code><button type="button">${ic('content_copy')}<span>复制</span></button></div>`:''}</div></li>`).join('')}</ol><p class="tip">${ic('refresh')}处理完不用刷新，本页每 5 秒自动检测一次。</p>`;
+      $('side').querySelectorAll('.cmd button').forEach(b=>b.onclick=()=>copy(b));}
+  }
+  document.querySelectorAll('.demo button').forEach(b=>b.classList.toggle('on',b.dataset.s===demoCode));
+}
+function copy(b){const t=b.previousElementSibling.textContent,l=b.querySelector('span');
+  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).catch(()=>{const r=document.createRange();r.selectNodeContents(b.previousElementSibling);const s=getSelection();s.removeAllRanges();s.addRange(r);try{document.execCommand('copy')}catch(e){}});
+  l.textContent='已复制';setTimeout(()=>l.textContent='复制',1400)}
+const ORE=['#c9c2b2','#8f8676','#e2ddd0','#6d6557','#b07a52','#a7a091'];
+function ore(g,x,y,r,seed,col){g.fillStyle=col;g.beginPath();for(let a=0;a<8;a++){const an=a/8*6.283,rr=r*(.72+((Math.sin(seed*12.9+a*78.2)*43758.5)%1+1)%1*.45);g.lineTo(x+Math.cos(an)*rr,y+Math.sin(an)*rr*.82)}g.closePath();g.fill()}
+async function shoot(){
+  const box=$('shot'),btn=$('shoot');if(!box)return;
+  if(DEMO){box.innerHTML='<canvas width="960" height="480"></canvas>';const g=box.firstChild.getContext('2d');g.fillStyle='#1b46c4';g.fillRect(0,0,960,480);for(let i=0;i<52;i++)ore(g,Math.random()*960,Math.random()*480,12+Math.random()*26,i+Math.random(),ORE[i%6]);return}
+  btn.disabled=true;box.textContent='正在拍照…';
+  try{
+    const r=await fetch(API+'/cameras/'+data.camera_id+'/snapshot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({height:1024,max_width:1600})}),j=await r.json();
+    if(!r.ok)throw new Error(j?.error?.message||'拍照失败');
+    const im=new Image();im.alt='相机测试图';im.onload=()=>{box.textContent='';box.appendChild(im)};im.onerror=()=>{box.textContent='图片加载失败，请再拍一次'};im.src=j.image_url+'?t='+Date.now();
+  }catch(e){box.textContent='拍照失败：'+(e.message||'请稍后再试')}
+  btn.disabled=false;
+}
+/* 现场画面：算力盒 —— 网线 —— 线阵相机，下方皮带与矿石；状态直接画在设备上 */
+const cv=$('cv'),g=cv.getContext('2d');let W=0,H=0;
+const rocks=Array.from({length:16},(_,i)=>({x:Math.random(),r:.5+Math.random()*.6,s:i*3.7,c:ORE[i%6]}));
+function size(){const r=cv.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);W=r.width;H=r.height;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
+function rr(x,y,w,h,r){g.beginPath();if(g.roundRect)g.roundRect(x,y,w,h,r);else g.rect(x,y,w,h)}
+function draw(now){
+  requestAnimationFrame(draw);if(!W)size();if(!W)return;
+  const still=matchMedia('(prefers-reduced-motion:reduce)').matches,t=still?0:now/1000,ok=!!data&&data.online,fs=data?data.failed_step:0;
+  g.clearRect(0,0,W,H);
+  const narrow=W<760,bx=narrow?W*.12:W*.56,cx=narrow?W*.74:W*.84,by=narrow?H*.47:H*.25,beltY=narrow?H*.70:H-140;
+  g.fillStyle='#1b3fb5';rr(narrow?-20:W*.46,beltY,W,18,9);g.fill();
+  g.fillStyle='rgba(255,255,255,.10)';for(let i=0;i<40;i++){const x=((i*46+(ok?t*70:0))%(W*.7))+(narrow?0:W*.44);g.fillRect(x,beltY+7,18,3)}
+  rocks.forEach(o=>{const span=W*(narrow?1.1:.62),x0=narrow?-30:W*.44,x=x0+((o.x*span+(ok?t*70:0))%span);ore(g,x,beltY-11*o.r,14*o.r,o.s,o.c)});
+  if(ok){const gr=g.createLinearGradient(0,by+40,0,beltY);gr.addColorStop(0,'rgba(120,200,255,.55)');gr.addColorStop(1,'rgba(120,200,255,.04)');g.fillStyle=gr;g.beginPath();g.moveTo(cx-6,by+46);g.lineTo(cx+6,by+46);g.lineTo(cx+46,beltY);g.lineTo(cx-46,beltY);g.closePath();g.fill();g.fillStyle='rgba(190,235,255,.9)';g.fillRect(cx-46,beltY-1.5,92,3)}
+  const y=by+12,x1=bx+64,x2=cx-34,cut=fs===3||fs===4,dimLink=!data||fs===1||fs===2;g.lineWidth=3;g.lineCap='round';
+  if(!cut){g.strokeStyle=dimLink?'rgba(255,255,255,.25)':'#34d399';g.beginPath();g.moveTo(x1,y);g.lineTo(x2,y);g.stroke();
+    if(!dimLink){g.fillStyle='#d1fae5';for(let i=0;i<4;i++){const p=((t*.45+i/4)%1);g.beginPath();g.arc(x2-(x2-x1)*p,y,3,0,7);g.fill()}}}
+  else{const m=(x1+x2)/2;g.strokeStyle='#f97066';g.setLineDash([2,9]);g.beginPath();g.moveTo(x1,y);g.lineTo(m-18,y);g.moveTo(m+18,y);g.lineTo(x2,y);g.stroke();g.setLineDash([]);g.lineWidth=2.5;g.beginPath();g.moveTo(m-7,y-7);g.lineTo(m+7,y+7);g.moveTo(m+7,y-7);g.lineTo(m-7,y+7);g.stroke()}
+  g.fillStyle='#0b1437';g.strokeStyle='rgba(255,255,255,.28)';g.lineWidth=1.5;rr(bx-64,by-22,128,68,12);g.fill();g.stroke();
+  g.fillStyle='rgba(255,255,255,.14)';for(let i=0;i<6;i++)g.fillRect(bx-46+i*12,by-10,5,26);
+  g.fillStyle=fs===1?'#f97066':fs===2?'#fdb022':'#34d399';g.beginPath();g.arc(bx+44,by+30,4,0,7);g.fill();
+  g.fillStyle='rgba(245,248,255,.92)';g.font='600 13px '+getComputedStyle(document.body).fontFamily;g.textAlign='center';g.fillText('算力盒',bx,by+66);
+  g.globalAlpha=ok?1:.75;g.fillStyle='#0b1437';g.strokeStyle=ok?'#7dd3fc':'rgba(255,255,255,.28)';rr(cx-34,by-20,68,54,10);g.fill();g.stroke();
+  g.fillStyle='#16224f';rr(cx-14,by+34,28,14,4);g.fill();g.stroke();
+  g.fillStyle=ok?'#7dd3fc':'#52607f';g.beginPath();g.arc(cx,by+7,9,0,7);g.fill();
+  g.fillStyle=ok?'#34d399':fs===5?'#fdb022':'#f97066';g.beginPath();g.arc(cx+22,by-9,3.5,0,7);g.fill();g.globalAlpha=1;
+  g.fillStyle='rgba(245,248,255,.92)';g.fillText('线阵相机',cx,by-32);
+}
+addEventListener('resize',size);requestAnimationFrame(draw);
+$('cta').innerHTML=ic('refresh')+'立即重新检测';
+$('cta').onclick=()=>{if(data&&data.online){shoot();$('shot')?.scrollIntoView({behavior:'smooth',block:'center'})}else load(true)};
+if(DEMO){$('demo').hidden=false;document.querySelectorAll('.demo button').forEach(b=>b.onclick=()=>{demoCode=b.dataset.s;load()})}
+setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString('zh-CN',{hour12:false}),1000);
+setInterval(()=>{if(!document.hidden)load()},5000);
+load();
+</script>
+</body>
+</html>

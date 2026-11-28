@@ -56,6 +56,88 @@
         "title": "BackupIn",
         "type": "object"
       },
+      "CameraDiagOut": {
+        "additionalProperties": true,
+        "properties": {
+          "autostart": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "开机自启动是否开启；未安装为系统服务时为 null",
+            "title": "Autostart"
+          },
+          "camera": {
+            "additionalProperties": true,
+            "title": "Camera",
+            "type": "object"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "checked_at": {
+            "title": "Checked At",
+            "type": "string"
+          },
+          "failed_step": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "没通过的那一步（1~5）；全部通过为 null",
+            "title": "Failed Step"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "mcu_connected": {
+            "title": "Mcu Connected",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "online": {
+            "title": "Online",
+            "type": "boolean"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/DiagStepOut"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "camera_id",
+          "name",
+          "kind",
+          "online",
+          "steps",
+          "camera",
+          "mcu_connected",
+          "version",
+          "checked_at"
+        ],
+        "title": "CameraDiagOut",
+        "type": "object"
+      },
       "CameraOut": {
         "additionalProperties": true,
         "properties": {
@@ -468,6 +550,58 @@
           "deleted"
         ],
         "title": "ClearedOut",
+        "type": "object"
+      },
+      "DiagStepOut": {
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "失败原因代码，页面据此显示处理办法",
+            "title": "Code"
+          },
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "key": {
+            "enum": [
+              "program",
+              "sdk",
+              "nic",
+              "network",
+              "camera"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "fail",
+              "wait"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "title",
+          "status"
+        ],
+        "title": "DiagStepOut",
         "type": "object"
       },
       "FaultOut": {
@@ -2314,6 +2448,127 @@
         "summary": "Put Classes",
         "tags": [
           "params"
+        ]
+      }
+    },
+    "/api/v1/diagnostics/camera": {
+      "get": {
+        "description": "相机连接五步检测：程序 → 相机软件 → 相机网口 → 相机网络 → 相机连接。",
+        "operationId": "diagnostics_camera_api_v1_diagnostics_camera_get",
+        "parameters": [
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CameraDiagOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Diagnostics Camera",
+        "tags": [
+          "diagnostics"
+        ]
+      }
+    },
+    "/api/v1/diagnostics/camera/recheck": {
+      "post": {
+        "description": "立即重新检测：跳过缓存，并马上重试打开还没连上的相机。",
+        "operationId": "diagnostics_camera_recheck_api_v1_diagnostics_camera_recheck_post",
+        "parameters": [
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RequestIdBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CameraDiagOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Diagnostics Camera Recheck",
+        "tags": [
+          "diagnostics"
         ]
       }
     },

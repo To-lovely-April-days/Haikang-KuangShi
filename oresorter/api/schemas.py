@@ -68,6 +68,30 @@ class HealthOut(BaseModel):
     version: str
 
 
+class DiagStepOut(BaseModel):
+    key: Literal["program", "sdk", "nic", "network", "camera"]
+    title: str
+    status: Literal["ok", "fail", "wait"]
+    code: str | None = Field(None, description="失败原因代码，页面据此显示处理办法")
+    detail: str = ""
+
+
+class CameraDiagOut(_Out):
+    camera_id: int
+    name: str
+    kind: str
+    online: bool
+    failed_step: int | None = Field(None, description="没通过的那一步（1~5）；全部通过为 null")
+    steps: list[DiagStepOut]
+    camera: dict[str, Any]
+    autostart: bool | None = Field(
+        None, description="开机自启动是否开启；未安装为系统服务时为 null"
+    )
+    mcu_connected: bool
+    version: str
+    checked_at: str
+
+
 class SavedOut(_Out):
     saved: bool = True
     backup_path: str | None = None

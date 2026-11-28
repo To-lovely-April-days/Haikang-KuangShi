@@ -117,6 +117,7 @@ logs/ captures/                    logs 下有 soak_test 的 soak_*.jsonl 与 so
 
 ```bash
 sudo ./deploy/install_jetson.sh            # 同步到 /opt/oresorter、建 venv、装依赖（优先 wheels/ 离线）、建 /data/oresorter、装 systemd 单元并启动
+sudo ./deploy/setup_box.sh --camera-if auto # 或：就地使用本目录与已有 .venv，设开机自启动并配置相机网口（解压覆盖更新后重跑即可）
 journalctl -u oresorter -f                 # 日志
 curl http://127.0.0.1:8000/api/v1/health
 ```
