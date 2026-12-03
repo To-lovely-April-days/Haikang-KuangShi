@@ -2,7 +2,7 @@
 // 外框：顶栏（状态色块 + 设备图标 + 方案）、侧栏导航、底栏。整屏按 1280×800 设计，等比缩放铺满窗口。
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { post } from "./api";
-import { S, cameraOk, captureJob, currentModel, deployedId, faultText, faults, mcuOk, runChecks, runState } from "./store";
+import { S, cameraOk, captureJob, currentModel, deployedId, faultText, faults, kioskSettingsUrl, mcuOk, runChecks, runState } from "./store";
 import { confirm, run } from "./ui";
 import Overlays from "./components/Overlays.vue";
 
@@ -68,6 +68,8 @@ const uptimeText = computed(() => {
   const s = Math.floor(S.state?.uptime_total_s ?? 0);
   return `${Math.floor(s / 86400)} 天 ${Math.floor((s % 86400) / 3600)} 时 ${Math.floor((s % 3600) / 60)} 分`;
 });
+
+const gotoBackendSettings = () => (location.href = kioskSettingsUrl);
 
 async function save() {
   await run(() => post("/system/save"), "已保存并备份");
@@ -137,9 +139,14 @@ const NAV = [
       </nav>
 
       <router-view v-if="S.ready" />
-      <main v-else class="main" style="display: flex; align-items: center; justify-content: center; font-size: 20px; color: #4a5260">
+      <main v-else class="main" style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; font-size: 20px; color: #4a5260">
         {{ S.connected ? "正在读取设备状态…" : "正在连接后端…" }}
+        <button v-if="!S.connected && kioskSettingsUrl" class="btn ghost" @click="gotoBackendSettings">更换后端地址</button>
       </main>
+      <div v-if="S.ready && !S.connected" class="offline-bar" role="alert">
+        <span>和后端的连接断开了，正在自动重连。检查算力盒是否开机、网线是否插好。</span>
+        <button v-if="kioskSettingsUrl" class="btn ghost sm" @click="gotoBackendSettings">更换后端地址</button>
+      </div>
 
       <footer class="foot">
         <span>{{ S.connected ? "后端已连接" : "后端未连接，正在重试" }}　v{{ S.state?.version ?? "—" }}</span>

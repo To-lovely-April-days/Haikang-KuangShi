@@ -29,6 +29,22 @@ export const S = reactive({
   captureCount: 0, // 当前采样任务已采张数（capture_sample 事件）
 });
 
+// 显示盒子的全屏启动页会带上 ?kiosk=<本地设置服务端口>；记在会话里，供"更换后端地址"入口使用
+function readKioskPort(): string {
+  try {
+    const q = new URLSearchParams(location.search).get("kiosk");
+    if (q && /^\d{1,5}$/.test(q)) sessionStorage.setItem("kiosk", q);
+    return sessionStorage.getItem("kiosk") ?? "";
+  } catch {
+    return "";
+  }
+}
+/** 本机"后端地址设置页"的地址；不是从显示盒子的全屏启动页进来的（比如电脑浏览器）则为空。 */
+export const kioskSettingsUrl = (() => {
+  const port = readKioskPort();
+  return port ? `http://127.0.0.1:${port}/?edit=1` : "";
+})();
+
 type Listener = (data: any) => void;
 const listeners: Record<string, Set<Listener>> = {};
 /** 订阅事件流里的某类事件；返回取消订阅函数。 */

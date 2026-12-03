@@ -2,7 +2,7 @@
 // 高级设置页：给料速度、设备检测、类别名称、系统信息、保存与电源。
 import { computed, onBeforeUnmount, ref } from "vue";
 import { get, post, put } from "../api";
-import { S, mcuOk, refreshClasses, refreshModels, refreshParams, runState, saveParams } from "../store";
+import { S, kioskSettingsUrl, mcuOk, refreshClasses, refreshModels, refreshParams, runState, saveParams } from "../store";
 import { confirm, run, toast, toastWarnings } from "../ui";
 import NumField from "../components/NumField.vue";
 
@@ -82,6 +82,12 @@ async function saveNames() {
       await refreshParams();
     });
   }
+}
+
+// ---- 更换后端地址（只在显示盒子的全屏界面里有）----
+async function changeBackend() {
+  if (!(await confirm("更换后端地址", "要去修改这台屏幕连接的后端地址吗？\n只影响这台屏幕，不会改后端盒子自己的地址。", { okText: "去修改" }))) return;
+  location.href = kioskSettingsUrl;
 }
 
 // ---- 保存与电源 ----
@@ -176,6 +182,7 @@ async function power(action: "shutdown" | "reboot") {
           <button class="btn danger" @click="power('shutdown')">关机</button>
         </div>
         <p class="hint" style="margin: 8px 0 0; font-size: 13px">参数每次修改都已自动保存；“保存备份”另存一份。</p>
+        <button v-if="kioskSettingsUrl" class="btn ghost" style="width: 100%; margin-top: 10px" @click="changeBackend">更换后端地址</button>
       </section>
     </div>
   </main>

@@ -44,3 +44,4 @@ textarea.textin{height:auto;padding:10px;resize:none}
 .slider::-moz-range-track{height:8px;border-radius:4px;background:#c5c9d0}
 .slider::-moz-range-thumb{width:28px;height:44px;border-radius:4px;background:#2f6fd6;border:0}
 .linkbtn{background:none;border:0;padding:0;color:#1a438f;font-size:13px;text-decoration:underline;min-height:44px}
+.offline-bar{position:absolute;left:96px;right:0;top:72px;z-index:40;background:#a3231b;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 22px;min-height:60px}
