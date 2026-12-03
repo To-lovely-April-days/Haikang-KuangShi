@@ -720,7 +720,7 @@ def test_models_crud_and_backup(client):
     assert r.status_code == 201
     m = r.json()
     assert m["id"] == 1 and m["name"] == "模型1" and m["created_at"] and m["trained_at"] is None
-    assert m["classes"][0] == {"name": "A", "sample_count": 0, "enabled": False}
+    assert m["classes"][0] == {"name": "A", "sample_count": 0, "enabled": False, "changed": False}
     assert client.post(f"{API}/models/1", json={"name": "x"}).status_code == 409
     r = client.post(f"{API}/models/99", json={"name": "x"})
     assert r.status_code == 400 and err(r)["code"] == "VALIDATION"

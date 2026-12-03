@@ -381,6 +381,7 @@ class ModelClassOut(BaseModel):
     name: str
     sample_count: int
     enabled: bool
+    changed: bool = Field(False, description="上次训练之后该类样本是否有增删")
 
 
 class ModelOut(_Out):
@@ -394,6 +395,7 @@ class ModelOut(_Out):
     image_size: int | None = None
     classes: list[ModelClassOut] = Field(default_factory=list)
     metrics_summary: dict[str, Any] | None = None
+    needs_retrain: bool = Field(False, description="已训练且训练后样本有改动，需要重新训练")
 
 
 class ModelCreateIn(RequestIdBody):

@@ -113,15 +113,17 @@ def test_list_returns_all_ids_with_placeholders(store: ModelStore):
     assert empty["name"] == "模型1" and empty["description"] == ""
     assert empty["algo"] is None and empty["image_size"] is None
     assert empty["metrics_summary"] is None and empty["trained_at"] is None
-    assert empty["classes"] == [{"name": c, "sample_count": 0, "enabled": False} for c in CLASSES]
+    assert empty["classes"] == [
+        {"name": c, "sample_count": 0, "enabled": False, "changed": False} for c in CLASSES
+    ]
 
     created = items[1]
     assert created["name"] == "second" and created["description"] == "d"
     assert created["created_at"] is not None and created["deployed"] is True
     assert created["classes"] == [
-        {"name": "A", "sample_count": 0, "enabled": False},
-        {"name": "B", "sample_count": 1, "enabled": True},
-        {"name": "C", "sample_count": 0, "enabled": False},
+        {"name": "A", "sample_count": 0, "enabled": False, "changed": False},
+        {"name": "B", "sample_count": 1, "enabled": True, "changed": False},
+        {"name": "C", "sample_count": 0, "enabled": False, "changed": False},
     ]
     assert set(created) == {
         "id",
@@ -134,6 +136,7 @@ def test_list_returns_all_ids_with_placeholders(store: ModelStore):
         "image_size",
         "classes",
         "metrics_summary",
+        "needs_retrain",
     }
 
 
@@ -557,7 +560,12 @@ def test_list_survives_corrupt_meta(store: ModelStore):
     assert [it["id"] for it in items] == [1, 2, 3]
     broken = items[0]
     assert broken["name"] == "模型1" and broken["created_at"] is not None, "损坏模型仍显示为已创建"
-    assert broken["classes"][0] == {"name": "A", "sample_count": 1, "enabled": True}
+    assert broken["classes"][0] == {
+        "name": "A",
+        "sample_count": 1,
+        "enabled": True,
+        "changed": False,
+    }
     assert items[1]["name"] == "b" and items[1]["deployed"] is True
     with _err("VALIDATION"):
         store.meta(1)
@@ -659,7 +667,12 @@ def test_set_class_names(store: ModelStore):
     for sub in ("samples/D", "samples/.trash/D", "thumbs/D"):
         assert (store.model_dir(1) / sub).is_dir()
     assert store.samples(1).counts() == {"A": 1, "B": 0, "C": 0, "D": 0}
-    assert store.describe(1)["classes"][3] == {"name": "D", "sample_count": 0, "enabled": False}
+    assert store.describe(1)["classes"][3] == {
+        "name": "D",
+        "sample_count": 0,
+        "enabled": False,
+        "changed": False,
+    }
     store.samples(1).add("D", _crop(), {"camera_id": 1})
     with _err("VALIDATION"):
         store.set_class_names([])

@@ -39,6 +39,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from oresorter.config import MlConfig
+from oresorter.data.samples import model_fingerprints
 from oresorter.fsutil import atomic_write_json, ensure_dir, read_json
 from oresorter.log import KVFormatter, get_logger
 from oresorter.ml import metrics, models
@@ -697,6 +698,9 @@ def _run_in_dir(
     # 1. 类别与样本校验
     class_list = _resolve_classes(mdir, classes, class_names)
     state["classes"] = class_list
+    # 样本指纹在列样本之前取（全部类别，含本次没参加训练的）：训练期间又有采样 / 删除时，
+    # 训练完指纹对不上，界面会提示"样本有改动，需重新训练"
+    fingerprints = model_fingerprints(mdir, list(class_names) if class_names else None)
     samples = list_model_samples(mdir, class_list)
     sample_counts = {c: len(v) for c, v in samples.items()}
     insufficient = {c: n for c, n in sample_counts.items() if n < int(cfg.min_samples_per_class)}
@@ -825,7 +829,7 @@ def _run_in_dir(
     atomic_write_json(train_dir / METRICS_FILE, metrics_doc)
 
     summary = metrics.summary(result.best_report)
-    _merge_meta(mdir / META_FILE, cfg, class_list, sample_counts, summary)
+    _merge_meta(mdir / META_FILE, cfg, class_list, sample_counts, summary, fingerprints)
 
     emit(
         1.0,
@@ -865,6 +869,7 @@ def _merge_meta(
     class_list: Sequence[str],
     sample_counts: dict[str, int],
     summary: dict[str, float],
+    fingerprints: dict[str, str] | None = None,
 ) -> None:
     """把训练结果合并进 ``meta.json``（read → merge → 原子写）。
 
@@ -887,6 +892,7 @@ def _merge_meta(
             "image_size": int(cfg.image_size),
             "classes": list(class_list),
             "sample_counts": counts,
+            "sample_fingerprints": dict(fingerprints) if fingerprints is not None else None,
             "metrics_summary": summary,
             "version": version + 1,
         }

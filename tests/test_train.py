@@ -230,6 +230,14 @@ def test_meta_json_updated(trained):
     assert meta["sample_counts"] == dict.fromkeys(CLASSES, 12)
     assert meta["metrics_summary"] == result["metrics_summary"]
     assert isinstance(meta["trained_at"], str) and meta["trained_at"][:2] == "20"
+    # 训练开始时记下全部类别的样本指纹（含没有样本的类别），供"样本有改动，需重新训练"判断
+    from oresorter.data.samples import model_fingerprints
+
+    assert meta["sample_fingerprints"] == model_fingerprints(
+        mdir, ["A", "B", "C", "D", "E", "F", "G"]
+    )
+    assert all(meta["sample_fingerprints"][c] for c in CLASSES)
+    assert meta["sample_fingerprints"]["G"] == ""
 
 
 def test_best_checkpoint_loads_and_predicts(trained):

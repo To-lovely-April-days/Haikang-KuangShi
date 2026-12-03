@@ -1101,6 +1101,12 @@
       },
       "ModelClassOut": {
         "properties": {
+          "changed": {
+            "default": false,
+            "description": "上次训练之后该类样本是否有增删",
+            "title": "Changed",
+            "type": "boolean"
+          },
           "enabled": {
             "title": "Enabled",
             "type": "boolean"
@@ -1255,6 +1261,12 @@
               }
             ],
             "title": "Name"
+          },
+          "needs_retrain": {
+            "default": false,
+            "description": "已训练且训练后样本有改动，需要重新训练",
+            "title": "Needs Retrain",
+            "type": "boolean"
           },
           "trained_at": {
             "anyOf": [

@@ -35,6 +35,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -219,6 +220,41 @@ def _parse_stem(stem: str) -> tuple[int | None, str | None, int | None]:
     if not m:
         return None, None, None
     return int(m.group(1)), m.group(2), int(m.group(3))
+
+
+def class_fingerprint(class_dir: str | Path) -> str:
+    """某类有效样本集合的指纹：全部 png 文件名（stem）排序后取 SHA-1；目录不存在或没有样本返回 ``""``。
+
+    只看"有哪些样本"，与顺序、时间无关：删 1 张再补 1 张（张数不变）指纹也会变；删除后原样恢复则不变。
+    训练开始时记一份（``meta.sample_fingerprints``），之后与当前值比较即可知道样本是否有改动。
+    """
+    d = Path(class_dir)
+    if not d.is_dir():
+        return ""
+    stems = sorted(q.stem for q in d.glob("*.png"))
+    if not stems:
+        return ""
+    return hashlib.sha1("\n".join(stems).encode("utf-8")).hexdigest()
+
+
+def model_fingerprints(
+    model_dir: str | Path, class_names: list[str] | None = None
+) -> dict[str, str]:
+    """模型目录下各类别的样本指纹 ``{类别: 指纹}``。
+
+    ``class_names`` 省略时取 ``samples/`` 下全部类别目录（不含 ``.trash`` 等点开头的目录）。
+    """
+    root = Path(model_dir) / "samples"
+    if class_names is None:
+        try:
+            names = sorted(
+                q.name for q in root.iterdir() if q.is_dir() and not q.name.startswith(".")
+            )
+        except OSError:
+            names = []
+    else:
+        names = list(class_names)
+    return {c: class_fingerprint(root / c) for c in names}
 
 
 def _now_iso() -> str:
@@ -668,6 +704,11 @@ class SampleRepo:
         """全部类别的样本数（按 ``class_names`` 顺序，所有类别都出现）。"""
         with self._lock:
             return {c: self.count(c, include_deleted) for c in self.class_names}
+
+    def fingerprints(self) -> dict[str, str]:
+        """全部类别的样本指纹（见 :func:`class_fingerprint`），按 ``class_names`` 顺序。"""
+        with self._lock:
+            return {c: class_fingerprint(self.class_dir(c, False)) for c in self.class_names}
 
     def iter_active(self, cls: str) -> Iterator[Path]:
         """按写入顺序迭代某类有效样本的 png 路径（训练用）。"""

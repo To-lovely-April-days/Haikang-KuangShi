@@ -69,6 +69,7 @@ PATCHABLE_META_FIELDS = frozenset(
         "image_size",
         "classes",
         "sample_counts",
+        "sample_fingerprints",
         "metrics_summary",
         "version",
     }
@@ -113,6 +114,8 @@ class ModelMeta(BaseModel):
     classes: list[str] = []
     """训练时的类别顺序（即模型输出维度顺序）。"""
     sample_counts: dict[str, int] = {}
+    sample_fingerprints: dict[str, str] | None = None
+    """训练开始时各类别的样本指纹；``None`` = 旧版本训练的模型（没有记录，改用张数比较）。"""
     metrics_summary: dict[str, Any] | None = None
     version: int = 0
 
@@ -331,8 +334,26 @@ class ModelStore:
             "deployed": False,
             "algo": None,
             "image_size": None,
-            "classes": [{"name": c, "sample_count": 0, "enabled": False} for c in self.class_names],
+            "classes": [
+                {"name": c, "sample_count": 0, "enabled": False, "changed": False}
+                for c in self.class_names
+            ],
             "metrics_summary": None,
+            "needs_retrain": False,
+        }
+
+    def _changed_classes(self, model_id: int, meta: ModelMeta, counts: dict[str, int]) -> set[str]:
+        """训练之后样本有改动的类别（未训练的模型恒为空集）。
+
+        有训练时记录的指纹就比指纹（张数不变的"删 1 补 1"也能发现）；旧模型没有指纹时退回比张数。
+        """
+        if meta.trained_at is None:
+            return set()
+        if meta.sample_fingerprints is None:
+            return {c for c in self.class_names if counts.get(c, 0) != meta.sample_counts.get(c, 0)}
+        now = self.samples(model_id).fingerprints()
+        return {
+            c for c in self.class_names if now.get(c, "") != meta.sample_fingerprints.get(c, "")
         }
 
     def describe(self, model_id: int, deployed_id: int | None = None) -> dict[str, Any]:
@@ -346,6 +367,7 @@ class ModelStore:
         try:
             meta = self._meta_lenient(model_id)
             counts = self.samples(model_id).counts()
+            changed = self._changed_classes(model_id, meta, counts)
         except StoreError as e:
             if e.code != "NOT_FOUND":  # 列表期间被删除 → 占位项
                 raise
@@ -360,10 +382,16 @@ class ModelStore:
             "algo": meta.algo,
             "image_size": meta.image_size,
             "classes": [
-                {"name": c, "sample_count": counts.get(c, 0), "enabled": counts.get(c, 0) > 0}
+                {
+                    "name": c,
+                    "sample_count": counts.get(c, 0),
+                    "enabled": counts.get(c, 0) > 0,
+                    "changed": c in changed,
+                }
                 for c in self.class_names
             ],
             "metrics_summary": meta.metrics_summary,
+            "needs_retrain": bool(changed),
         }
 
     def list(self, deployed_id: int | None = None) -> list[dict[str, Any]]:
@@ -492,6 +520,11 @@ class ModelStore:
             changed = True
         if old in meta.sample_counts:
             meta.sample_counts = {new if k == old else k: v for k, v in meta.sample_counts.items()}
+            changed = True
+        if meta.sample_fingerprints and old in meta.sample_fingerprints:
+            meta.sample_fingerprints = {
+                new if k == old else k: v for k, v in meta.sample_fingerprints.items()
+            }
             changed = True
         if changed:
             meta.save(self.meta_path(model_id))
