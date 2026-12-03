@@ -127,6 +127,21 @@ curl http://127.0.0.1:8000/api/v1/health
 - `oresorter.service` 为 `Type=notify` + `WatchdogSec=30`，主服务按 `WatchdogSec` 的一半喂狗（`WATCHDOG_USEC/2`，即 15 s），流水线不健康时停止喂狗由 systemd 拉起。
 - TensorRT 引擎（`model.plan`）绑定设备与 TensorRT 版本，在算力盒上由首次部署自动生成（或 `cli build-engine`），不要提交到仓库。
 
+## HMI 界面（`hmi/`）
+
+界面是 Vue 3 + TypeScript + Vite 工程，构建产物放在 `oresorter/api/web/hmi/`，由后端提供：浏览器打开 `http://<算力盒IP>:8000/hmi/` 就是整套界面（`/` 仍是设备检测页）。按 1280×800 设计，等比缩放铺满屏幕；数字输入用界面自带的屏幕键盘。
+
+```bash
+cd hmi
+npm install
+npm run dev      # 开发：http://127.0.0.1:5173 ，/api 与 /static 代理到本机 8000 端口的后端（HMI_BACKEND 可改）
+npm run build    # 类型检查 + 构建到 ../oresorter/api/web/hmi/ —— 产物要和源码一起提交
+```
+
+显示界面的那台盒子上开机自动全屏：`bash deploy/setup_hmi_kiosk.sh --url http://<后端IP>:8000`（用桌面登录用户运行，不要 sudo）。
+
+设计稿与页面对应关系：开始（运行 / 调用方案 / 运行条件 / 统计）、运行控制、图像（采样 / 采集设置 / 训练 / 方案管理）、调整、功能（相机）、高级设置。"远程协助"入口保留未实现。
+
 ## 与其他同事的接口
 
 - 前端（HMI）：契约 `docs/03_前端接口清单.md` + `docs/openapi.json`（`/api/v1/docs` 可在线查看）。**发给前端的只有** `docs/06_前端接口调用手册.md` 与 `docs/06_openapi_hmi.json`（去掉后端备注的 OpenAPI，随 `scripts/export_openapi.py` 一起导出）；`docs/05_前端对接指南.md` 为内部联调说明，联调配置 `config/hmi-dev.yaml`（放开 CORS）。

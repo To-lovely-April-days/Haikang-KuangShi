@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from oresorter.api.routes_system import get_ctx
 from oresorter.api.schemas import CameraDiagOut, RequestIdBody
@@ -20,6 +21,7 @@ from oresorter.runtime.diagnostics import camera_diagnostics
 router = APIRouter(tags=["diagnostics"])
 
 CHECK_PAGE = Path(__file__).parent / "web" / "check.html"
+HMI_DIR = Path(__file__).parent / "web" / "hmi"
 
 
 @router.get("/diagnostics/camera", response_model=CameraDiagOut)
@@ -53,3 +55,20 @@ def register(app: FastAPI, ctx: AppContext) -> None:
 
     app.add_api_route("/", check_page, methods=["GET"], include_in_schema=False)
     app.add_api_route("/check", check_page, methods=["GET"], include_in_schema=False)
+
+    # HMI 界面（hmi/ 下的 Vue 工程 `npm run build` 的产物，随后端一起发布；算力盒上不需要 Node）
+    if (HMI_DIR / "index.html").is_file():
+
+        def hmi_index() -> HTMLResponse:
+            return HTMLResponse(
+                (HMI_DIR / "index.html").read_text(encoding="utf-8"),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def hmi_redirect() -> RedirectResponse:
+            return RedirectResponse("/hmi/")
+
+        app.add_api_route("/hmi", hmi_redirect, methods=["GET"], include_in_schema=False)
+        app.add_api_route("/hmi/", hmi_index, methods=["GET"], include_in_schema=False)
+        # 带内容哈希的 js / css：文件名变了内容才变，可以长期缓存
+        app.mount("/hmi/assets", StaticFiles(directory=HMI_DIR / "assets"), name="hmi-assets")

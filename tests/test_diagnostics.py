@@ -149,3 +149,27 @@ def test_result_is_cached_briefly(client, monkeypatch):
     assert len(calls) == 1
     client.post("/api/v1/diagnostics/camera/recheck")
     assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------- HMI 界面静态文件
+
+
+def test_hmi_is_served_from_backend(client):
+    """hmi/ 的构建产物随后端发布：/hmi/ 返回入口页，入口页引用的 js / css 都能取到。"""
+    import re
+
+    r = client.get("/hmi", follow_redirects=False)
+    assert r.status_code in (302, 307) and r.headers["location"] == "/hmi/"
+
+    r = client.get("/hmi/")
+    assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+    assert r.headers.get("cache-control") == "no-store"  # 入口页不缓存，更新程序后立即生效
+    assert 'id="app"' in r.text
+
+    assets = re.findall(r'(?:src|href)="\./(assets/[^"]+)"', r.text)
+    assert any(a.endswith(".js") for a in assets) and any(a.endswith(".css") for a in assets)
+    for a in assets:
+        assert client.get(f"/hmi/{a}").status_code == 200, a
+
+    # 界面路由不进 OpenAPI（接口契约只描述 /api/v1）
+    assert not any(p.startswith("/hmi") for p in client.get("/api/v1/openapi.json").json()["paths"])
