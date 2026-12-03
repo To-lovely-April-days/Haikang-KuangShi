@@ -519,7 +519,7 @@ class Pipeline:
             self._bg_error = None
         except ValueError as exc:
             self._bg = None
-            self._bg_error = f"{exc}（请先用 learn-bg 学习相机 {self.camera.id} 的背景）"
+            self._bg_error = f"{exc}（请先学习相机 {self.camera.id} 的背景，或改用固定颜色背景）"
 
     def _require_background(self) -> tuple[CaptureSettings, Any]:
         with self._seg_lock:

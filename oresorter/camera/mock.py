@@ -241,7 +241,9 @@ class MockCamera(Camera):
                     total += img.shape[0]
                     idx += 1
                 return np.ascontiguousarray(np.concatenate(rows, axis=0)[:height])
-            n = max(1, round(self.m.particles_per_chunk * height / max(1, self._chunk_lines)))
+            # particles_per_chunk = 0 表示空皮带（学习背景 / 取背景色用）；否则单次采集至少画 1 颗
+            ppc = float(self.m.particles_per_chunk)
+            n = 0 if ppc <= 0 else max(1, round(ppc * height / max(1, self._chunk_lines)))
             img, _ = synth_block(
                 self._snap_rng,
                 width,

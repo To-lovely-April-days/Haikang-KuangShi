@@ -178,7 +178,9 @@ class MockCameraConfig(StrictModel):
     source_dir: str | None = Field(None, description="回放大图目录（png/jpg/bmp）；空则合成")
     speed: float = Field(0.0, ge=0, le=1000, description="回放速度倍率，0 = 不限速（尽快）")
     seed: int = Field(0, ge=0)
-    particles_per_chunk: float = Field(6.0, ge=0, description="合成模式下每块平均颗粒数")
+    particles_per_chunk: float = Field(
+        6.0, ge=0, description="合成模式下每块平均颗粒数（0 = 空皮带）"
+    )
     particle_px: list[int] = Field(
         default_factory=lambda: [40, 160], description="合成颗粒直径范围"
     )

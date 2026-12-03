@@ -1,4 +1,4 @@
-"""相机与喷阀检测：/cameras/*、/capture/preview、/valve/*（docs/03 §6、§7、§9）。"""
+"""相机与喷阀检测：/cameras/*（含分割背景）、/capture/preview、/valve/*（docs/03 §6、§7、§9）。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ from oresorter.api.routes_system import get_runtime
 from oresorter.api.schemas import (
     AcceptedOut,
     AppliedOut,
+    BackgroundColorIn,
+    BackgroundColorOut,
+    BackgroundLearnIn,
+    BackgroundLearnOut,
+    BackgroundOut,
     CameraOut,
     CameraParamsApplyOut,
     CameraParamsOut,
@@ -73,6 +78,32 @@ def snapshot(camera_id: int, request: Request, body: SnapshotIn | None = None) -
     body = body or SnapshotIn()
     height = body.height if body.height is not None else svc.cfg.camera(camera_id).height
     return svc.snapshot_image(camera_id, height, body.max_width, body.overlay)
+
+
+@router.get("/cameras/{camera_id}/background", response_model=BackgroundOut)
+def background_status(camera_id: int, request: Request) -> dict[str, Any]:
+    """分割背景状态：当前模式、固定背景色、逐列背景是否已学习。"""
+    return get_runtime(request).background_status(camera_id)
+
+
+@router.post("/cameras/{camera_id}/background/learn", response_model=BackgroundLearnOut)
+def background_learn(
+    camera_id: int, request: Request, body: BackgroundLearnIn | None = None
+) -> dict[str, Any]:
+    """拍若干帧空皮带学习逐列背景（仅 stopped / fault；皮带需空转、不能有物料）。"""
+    body = body or BackgroundLearnIn()
+    return get_runtime(request).learn_background(camera_id, body.frames, body.apply)
+
+
+@router.post("/cameras/{camera_id}/background/color", response_model=BackgroundColorOut)
+def background_color(
+    camera_id: int, request: Request, body: BackgroundColorIn | None = None
+) -> dict[str, Any]:
+    """拍一幅图，取选区（缺省整幅）的颜色作为固定背景色；选区内应只有空皮带。"""
+    body = body or BackgroundColorIn()
+    return get_runtime(request).sample_background_color(
+        camera_id, body.roi, body.height, body.apply
+    )
 
 
 @router.post("/capture/preview", response_model=CapturePreviewOut)

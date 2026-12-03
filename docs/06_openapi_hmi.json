@@ -25,6 +25,312 @@
         "title": "AppliedOut",
         "type": "object"
       },
+      "BackgroundColorIn": {
+        "additionalProperties": false,
+        "properties": {
+          "apply": {
+            "default": true,
+            "description": "把 capture.bg_mode 切到 color 并写入 bg_color",
+            "title": "Apply",
+            "type": "boolean"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "采集行数；缺省取相机配置 height",
+            "title": "Height"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "roi": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "[x0, y0, x1, y1] 原图像素坐标（左闭右开）；缺省整幅图",
+            "title": "Roi"
+          }
+        },
+        "title": "BackgroundColorIn",
+        "type": "object"
+      },
+      "BackgroundColorOut": {
+        "additionalProperties": true,
+        "properties": {
+          "applied": {
+            "title": "Applied",
+            "type": "boolean"
+          },
+          "bg_color": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Bg Color",
+            "type": "array"
+          },
+          "bg_mode": {
+            "title": "Bg Mode",
+            "type": "string"
+          },
+          "bg_threshold": {
+            "title": "Bg Threshold",
+            "type": "number"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "distance_p99": {
+            "title": "Distance P99",
+            "type": "number"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "image_url": {
+            "title": "Image Url",
+            "type": "string"
+          },
+          "roi": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Roi",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "camera_id",
+          "bg_color",
+          "applied",
+          "bg_mode",
+          "bg_threshold",
+          "distance_p99",
+          "roi",
+          "image_url",
+          "width",
+          "height"
+        ],
+        "title": "BackgroundColorOut",
+        "type": "object"
+      },
+      "BackgroundColumnOut": {
+        "properties": {
+          "frames": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Frames"
+          },
+          "learned": {
+            "title": "Learned",
+            "type": "boolean"
+          },
+          "learned_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Learned At"
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          }
+        },
+        "required": [
+          "learned"
+        ],
+        "title": "BackgroundColumnOut",
+        "type": "object"
+      },
+      "BackgroundLearnIn": {
+        "additionalProperties": false,
+        "properties": {
+          "apply": {
+            "default": true,
+            "description": "学习后把 capture.bg_mode 切到 column",
+            "title": "Apply",
+            "type": "boolean"
+          },
+          "frames": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "学习用的空皮带帧数；缺省取 capture.bg_learn_frames",
+            "title": "Frames"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "BackgroundLearnIn",
+        "type": "object"
+      },
+      "BackgroundLearnOut": {
+        "additionalProperties": true,
+        "properties": {
+          "bg_mode": {
+            "title": "Bg Mode",
+            "type": "string"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "frames": {
+            "title": "Frames",
+            "type": "integer"
+          },
+          "image_url": {
+            "title": "Image Url",
+            "type": "string"
+          },
+          "learned_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Learned At"
+          },
+          "seconds": {
+            "title": "Seconds",
+            "type": "number"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "camera_id",
+          "bg_mode",
+          "width",
+          "frames",
+          "seconds",
+          "image_url"
+        ],
+        "title": "BackgroundLearnOut",
+        "type": "object"
+      },
+      "BackgroundOut": {
+        "additionalProperties": true,
+        "properties": {
+          "bg_color": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Bg Color",
+            "type": "array"
+          },
+          "bg_mode": {
+            "title": "Bg Mode",
+            "type": "string"
+          },
+          "bg_threshold": {
+            "title": "Bg Threshold",
+            "type": "number"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "column": {
+            "$ref": "#/components/schemas/BackgroundColumnOut"
+          },
+          "ready": {
+            "description": "当前背景模式是否可用（column 模式需已学习）",
+            "title": "Ready",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "camera_id",
+          "bg_mode",
+          "bg_color",
+          "bg_threshold",
+          "ready",
+          "column"
+        ],
+        "title": "BackgroundOut",
+        "type": "object"
+      },
       "BackupIn": {
         "additionalProperties": false,
         "properties": {
@@ -2074,6 +2380,136 @@
           }
         },
         "summary": "Awb Once",
+        "tags": [
+          "camera"
+        ]
+      }
+    },
+    "/api/v1/cameras/{camera_id}/background": {
+      "get": {
+        "operationId": "background_status_api_v1_cameras__camera_id__background_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "camera_id",
+            "required": true,
+            "schema": {
+              "title": "Camera Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackgroundOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Background Status",
+        "tags": [
+          "camera"
+        ]
+      }
+    },
+    "/api/v1/cameras/{camera_id}/background/color": {
+      "post": {
+        "operationId": "background_color_api_v1_cameras__camera_id__background_color_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "camera_id",
+            "required": true,
+            "schema": {
+              "title": "Camera Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BackgroundColorIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackgroundColorOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Background Color",
+        "tags": [
+          "camera"
+        ]
+      }
+    },
+    "/api/v1/cameras/{camera_id}/background/learn": {
+      "post": {
+        "operationId": "background_learn_api_v1_cameras__camera_id__background_learn_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "camera_id",
+            "required": true,
+            "schema": {
+              "title": "Camera Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BackgroundLearnIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackgroundLearnOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Background Learn",
         "tags": [
           "camera"
         ]

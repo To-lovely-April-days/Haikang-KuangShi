@@ -77,7 +77,12 @@ from oresorter.runtime.tasks import (
     train_task,
     valve_test_cycle_task,
 )
-from oresorter.vision.background import make_background
+from oresorter.vision.background import (
+    ColorBackground,
+    ColumnBackground,
+    background_path,
+    make_background,
+)
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.segment import draw_overlay, segment
 
@@ -93,6 +98,8 @@ POWER_ENV = "ORESORTER_ALLOW_POWER"
 POWER_ACTION_DELAY_S = 2.0
 SNAPSHOT_JPEG_QUALITY = 85
 PREVIEW_MAX_WIDTH = 2000
+BG_LEARN_FRAMES_MAX = 1000  # 与 CaptureSettings.bg_learn_frames 上限一致
+BG_COLOR_SAMPLE_PX = 1_000_000  # 取背景色时参与统计的像素上限（超出则等间隔抽样）
 CAPTURE_WAIT_CANCEL_S = 3.0
 VALVE_TEST_WAIT_CANCEL_S = 2.0
 SNAPSHOT_COLLECT_MIN_S = 1.0
@@ -323,7 +330,7 @@ class RuntimeService:
             except ValueError as exc:
                 raise ApiError(
                     "CONFLICT",
-                    f"{exc}（请先用 learn-bg 学习相机 {cam_cfg.id} 的背景）",
+                    f"{exc}（请先学习相机 {cam_cfg.id} 的背景，或改用固定颜色背景）",
                     {
                         "state": self._sm.state.value,
                         "reasons": [BACKGROUND_NOT_LEARNED],
@@ -947,6 +954,168 @@ class RuntimeService:
             "count": len(particles),
             "width": int(image.shape[1]),
             "height": int(image.shape[0]),
+            "warnings": warnings,
+        }
+
+    # ---- 分割背景（学习逐列背景 / 取固定背景色）----
+    def background_status(self, camera_id: int) -> dict[str, Any]:
+        """``GET /cameras/{id}/background``：当前背景模式、固定背景色、逐列背景是否已学习。"""
+        self._camera(camera_id)
+        settings = self.cfg.capture
+        col = self.ctx.backgrounds.get(camera_id)
+        learned = col is not None and col.ready
+        return {
+            "camera_id": camera_id,
+            "bg_mode": settings.bg_mode,
+            "bg_color": list(settings.bg_color),
+            "bg_threshold": float(settings.bg_threshold),
+            "ready": settings.bg_mode == "color" or learned,
+            "column": {
+                "learned": learned,
+                "width": col.width if learned else None,
+                "frames": col.frames_used if learned else None,
+                "learned_at": col.learned_at if learned else None,
+            },
+        }
+
+    def learn_background(
+        self, camera_id: int, frames: int | None = None, apply: bool = True
+    ) -> dict[str, Any]:
+        """``POST /cameras/{id}/background/learn``：用空皮带帧学习逐列背景并保存、立即生效。
+
+        只允许 stopped / fault（running / paused / sampling → 409，与喷阀检测同口径）：学习期间画面里
+        不能有物料，且要独占相机单次采集。``apply=True`` 时同时把 ``capture.bg_mode`` 切到 ``column``。
+        """
+        n = self.cfg.capture.bg_learn_frames if frames is None else frames
+        if isinstance(n, bool) or not isinstance(n, int) or not (1 <= n <= BG_LEARN_FRAMES_MAX):
+            raise ConfigError(
+                "PARAM_OUT_OF_RANGE",
+                f"frames = {n} 超出范围 1~{BG_LEARN_FRAMES_MAX}",
+                {"field": "frames", "input": n, "range": [1, BG_LEARN_FRAMES_MAX]},
+            )
+        cam_cfg = self.cfg.camera(camera_id)
+        t0 = time.perf_counter()
+        bg = ColumnBackground()
+        last: list[np.ndarray] = []
+
+        def _frames():
+            for _ in range(n):
+                img = cam.snapshot(cam_cfg.height)
+                last[:] = [img]
+                yield img
+
+        with self._lock:
+            self._reject_if_busy("学习背景")
+            cam = self._require_online(camera_id)
+            try:
+                bg.learn(_frames())
+            except CameraDisconnected as exc:
+                raise DeviceOffline("camera", str(exc), camera_id=camera_id) from exc
+            except CameraError as exc:
+                raise ApiError("INTERNAL", f"相机 {camera_id} 采集失败: {exc}") from exc
+            except ValueError as exc:
+                raise ApiError("INTERNAL", f"学习背景失败: {exc}") from exc
+            path = background_path(self.ctx.data_dir, camera_id)
+            try:
+                ensure_dir(path.parent)
+                bg.save(path)
+            except OSError as exc:
+                raise ApiError("INTERNAL", f"保存背景失败: {exc}") from exc
+            self.ctx.backgrounds[camera_id] = bg
+        warnings: list[str] = []
+        if apply and self.cfg.capture.bg_mode != "column":
+            warnings += self.update_params("capture", {"bg_mode": "column"})["warnings"]
+        url = self._write_jpeg(
+            "snapshots", f"cam{camera_id}_{_now_stamp()}.jpg", last[0], PREVIEW_MAX_WIDTH
+        )
+        log.info(
+            "列背景已学习（接口）",
+            extra={"camera": camera_id, "frames": bg.frames_used, "width": bg.width},
+        )
+        return {
+            "camera_id": camera_id,
+            "bg_mode": self.cfg.capture.bg_mode,
+            "width": bg.width,
+            "frames": bg.frames_used,
+            "learned_at": bg.learned_at,
+            "seconds": round(time.perf_counter() - t0, 2),
+            "image_url": url,
+            "warnings": warnings,
+        }
+
+    def sample_background_color(
+        self,
+        camera_id: int,
+        roi: Sequence[int] | None = None,
+        height: int | None = None,
+        apply: bool = True,
+    ) -> dict[str, Any]:
+        """``POST /cameras/{id}/background/color``：拍一幅图，取选区（缺省整幅）的中位数颜色作固定背景色。
+
+        ``roi = [x0, y0, x1, y1]`` 为原图像素坐标（左闭右开），选区内应只有空皮带。``apply=True`` 时把
+        ``capture.bg_mode`` 切到 ``color`` 并写入 ``bg_color``（运行中热生效）。``distance_p99`` 是选区内
+        99% 像素与该颜色的 Lab 色差，明显大于 ``bg_threshold`` 说明选区不均匀。
+        """
+        cam_cfg = self.cfg.camera(camera_id)
+        h_req = cam_cfg.height if height is None else height
+        if (
+            isinstance(h_req, bool)
+            or not isinstance(h_req, int)
+            or not (1 <= h_req <= MAX_SENSOR_PX)
+        ):
+            raise ConfigError(
+                "PARAM_OUT_OF_RANGE",
+                f"height = {h_req} 超出范围 1~{MAX_SENSOR_PX}",
+                {"field": "height", "input": h_req, "range": [1, MAX_SENSOR_PX]},
+            )
+        image, warnings = self._grab_image(camera_id, h_req)
+        h, w = image.shape[:2]
+        if roi is None:
+            x0, y0, x1, y1 = 0, 0, w, h
+        else:
+            ok = (
+                len(roi) == 4
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in roi)
+                and 0 <= roi[0] < roi[2] <= w
+                and 0 <= roi[1] < roi[3] <= h
+            )
+            if not ok:
+                raise ConfigError(
+                    "PARAM_OUT_OF_RANGE",
+                    f"roi = {list(roi)} 无效：需要 [x0, y0, x1, y1]，且 0 ≤ x0 < x1 ≤ {w}、0 ≤ y0 < y1 ≤ {h}",
+                    {"field": "roi", "input": list(roi), "range": [0, 0, w, h]},
+                )
+            x0, y0, x1, y1 = (int(v) for v in roi)
+        region = image[y0:y1, x0:x1]
+        step = max(1, int(np.ceil(np.sqrt(region.shape[0] * region.shape[1] / BG_COLOR_SAMPLE_PX))))
+        region = np.ascontiguousarray(region[::step, ::step])
+        color = [int(v) for v in np.rint(np.median(region.reshape(-1, 3), axis=0))]
+        p99 = float(np.percentile(ColorBackground(color).distance(region), 99))
+        threshold = float(self.cfg.capture.bg_threshold)
+        warnings = list(warnings)
+        if p99 > threshold:
+            warnings.append(
+                f"选区内颜色不均匀（99% 像素色差 {p99:.1f}，大于背景阈值 {threshold:g}）："
+                "选区里可能有物料，或皮带明暗差异较大，可调大阈值或改用逐列背景"
+            )
+        if apply:
+            warnings += self.update_params("capture", {"bg_mode": "color", "bg_color": color})[
+                "warnings"
+            ]
+        url = self._write_jpeg(
+            "snapshots", f"cam{camera_id}_{_now_stamp()}.jpg", image, PREVIEW_MAX_WIDTH
+        )
+        return {
+            "camera_id": camera_id,
+            "bg_color": color,
+            "applied": bool(apply),
+            "bg_mode": self.cfg.capture.bg_mode,
+            "bg_threshold": threshold,
+            "distance_p99": round(p99, 2),
+            "roi": [x0, y0, x1, y1],
+            "image_url": url,
+            "width": int(w),
+            "height": int(h),
             "warnings": warnings,
         }
 

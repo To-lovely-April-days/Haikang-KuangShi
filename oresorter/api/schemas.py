@@ -272,6 +272,62 @@ class SnapshotOut(_Out):
     count: int | None = None
 
 
+class BackgroundColumnOut(BaseModel):
+    learned: bool
+    width: int | None = None
+    frames: int | None = None
+    learned_at: str | None = None
+
+
+class BackgroundOut(_Out):
+    camera_id: int
+    bg_mode: str
+    bg_color: list[int]
+    bg_threshold: float
+    ready: bool = Field(description="当前背景模式是否可用（column 模式需已学习）")
+    column: BackgroundColumnOut
+
+
+class BackgroundLearnIn(RequestIdBody):
+    frames: int | None = Field(
+        None, description="学习用的空皮带帧数；缺省取 capture.bg_learn_frames"
+    )
+    apply: bool = Field(True, description="学习后把 capture.bg_mode 切到 column")
+
+
+class BackgroundLearnOut(_Out):
+    camera_id: int
+    bg_mode: str
+    width: int
+    frames: int
+    learned_at: str | None = None
+    seconds: float
+    image_url: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+class BackgroundColorIn(RequestIdBody):
+    roi: list[int] | None = Field(
+        None, description="[x0, y0, x1, y1] 原图像素坐标（左闭右开）；缺省整幅图"
+    )
+    height: int | None = Field(None, description="采集行数；缺省取相机配置 height")
+    apply: bool = Field(True, description="把 capture.bg_mode 切到 color 并写入 bg_color")
+
+
+class BackgroundColorOut(_Out):
+    camera_id: int
+    bg_color: list[int]
+    applied: bool
+    bg_mode: str
+    bg_threshold: float
+    distance_p99: float
+    roi: list[int]
+    image_url: str
+    width: int
+    height: int
+    warnings: list[str] = Field(default_factory=list)
+
+
 class CapturePreviewIn(RequestIdBody):
     camera_id: int
     settings: dict[str, Any] | None = Field(None, description="临时覆盖的采集设置（不持久化）")
