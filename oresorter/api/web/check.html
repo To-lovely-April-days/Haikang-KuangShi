@@ -154,7 +154,7 @@ const GUIDES={
    ['换一根网线','使用超五类或六类网线，长度不超过 30 米。']]}),
  NIC_NOT_CONFIGURED:d=>({t:'配置相机网口',d:'算力盒上还没有给相机准备好网口地址。',st:[
    ['把相机网线插到算力盒空着的网口','另一个网口是连电脑用的，不要动。'],
-   ['登录算力盒执行配置命令','只需要做一次，提示时输入算力盒密码。',`ssh ${d.ssh_user}@${HOST}\ncd ${d.app_dir} && sudo ./deploy/setup_box.sh --camera-if auto`]]}),
+   ['登录算力盒执行配置命令','只需要做一次，提示时输入算力盒密码。',`ssh ${d.ssh_user}@${HOST}\ncd ${d.app_dir} && sudo bash deploy/setup_box.sh --camera-if auto`]]}),
  CAMERA_UNREACHABLE:d=>({t:'让算力盒找到相机',d:'网线已经接好，但在约定的地址上找不到相机。',st:[
    ['检查相机电源','相机需要单独的 12V 供电。通电后相机背面的指示灯会亮。'],
    [`把相机地址改成 ${d.camera.ip}`,'相机网线临时插到电脑上，打开电脑上的海康 MVS 客户端，右键相机 → 修改 IP。',`IP 地址    ${d.camera.ip}\n子网掩码  255.255.255.0\n网关      0.0.0.0`],

@@ -4,9 +4,9 @@
 # 适合"解压覆盖更新后重新生效"。可重复执行。
 #
 # 用法（在程序目录下）：
-#   sudo ./deploy/setup_box.sh                      # 设为开机自启动并立即启动
-#   sudo ./deploy/setup_box.sh --camera-if auto     # 同时把空闲的那个网口配置成相机网口
-#   sudo ./deploy/setup_box.sh --camera-if enP1p1s0 # 指定相机网口
+#   sudo bash deploy/setup_box.sh                      # 设为开机自启动并立即启动
+#   sudo bash deploy/setup_box.sh --camera-if auto     # 同时把空闲的那个网口配置成相机网口
+#   sudo bash deploy/setup_box.sh --camera-if enP1p1s0 # 指定相机网口
 # 选项：--config FILE（默认 config/jetson.yaml）  --camera-host-ip CIDR（默认 192.168.10.1/24）  --no-start
 set -euo pipefail
 
@@ -55,6 +55,8 @@ if [ -n "$CAMERA_IF" ]; then
     CANDS=()
     while IFS=: read -r dev type; do
       [ "$type" = "ethernet" ] || continue
+      # Jetson 的 USB 虚拟网卡（usb0 / usb1）也报 ethernet，只认真正的有线网口
+      case "$dev" in en* | eth*) ;; *) continue ;; esac
       if ip -4 -o addr show dev "$dev" 2>/dev/null | grep -q " 192\.168\.1\."; then continue; fi
       CANDS+=("$dev")
     done < <(nmcli -t -f DEVICE,TYPE device)
