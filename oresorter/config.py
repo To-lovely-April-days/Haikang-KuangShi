@@ -202,6 +202,10 @@ class CameraConfig(StrictModel):
     kind: Literal["mock", "hik"] = "mock"
     ip: str | None = None
     serial: str | None = None
+    auto_fix_ip: bool = Field(
+        True, description="相机当前 IP 与 ip 不符（断电后变回自动获取等）时，自动改回并写成固定 IP"
+    )
+    netmask: str = Field("255.255.255.0", description="自动改回相机 IP 时使用的子网掩码")
     model: str = "MV-CL043-A1GC"
     nozzles: int = Field(64, ge=1, le=1024)
     mock: MockCameraConfig = Field(default_factory=MockCameraConfig)

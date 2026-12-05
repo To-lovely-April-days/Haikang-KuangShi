@@ -6,7 +6,9 @@
 
 实现要点（docs/02 §3.2）：
 
-- 枚举 GigE 设备，按 ``cfg.ip`` / ``cfg.serial`` 匹配打开；``GevSCPSPacketSize`` 取
+- 枚举 GigE 设备，按 ``cfg.ip`` / ``cfg.serial`` 匹配打开；相机还在但地址不是 ``cfg.ip``（断电后变回
+  自动获取、落到 169.254.x.x 等）时，``cfg.auto_fix_ip`` 下用 ``MV_GIGE_ForceIpEx`` 改回，并在打开后
+  把地址写成固定 IP（``GevPersistentIPAddress`` 等），首次打开与后台重连都会做；``GevSCPSPacketSize`` 取
   ``MV_CC_GetOptimalPacketSize``；开启 GVSP 重传并加大图像缓存节点数。
 - 流式采集：把相机 ``Height`` 设为 ``chunk_lines``，每个 GVSP 帧即一个块；独立线程
   ``MV_CC_GetImageBuffer`` 拉取后 memmove 到 numpy ``(h, w, 3) uint8 RGB``，``MV_CC_FreeImageBuffer`` 归还；
@@ -69,6 +71,12 @@ TRIGGER_SELECTOR_LINE = "LineStart"  # 行触发；帧触发为 FrameBurstStart
 TRIGGER_SOURCE_ENCODER = "EncoderModuleOut"  # 编码器模块输出；需分频/倍频时改为 FrequencyConverter
 NODE_PACKET_SIZE = "GevSCPSPacketSize"
 NODE_DEVICE_SERIAL = "DeviceSerialNumber"
+# GigE Vision 标准的"固定 IP"节点：写入后相机断电重启仍使用这个地址
+NODE_IP_PERSISTENT_ENABLE = "GevCurrentIPConfigurationPersistentIP"
+NODE_IP_DHCP_ENABLE = "GevCurrentIPConfigurationDHCP"
+NODE_PERSISTENT_IP = "GevPersistentIPAddress"
+NODE_PERSISTENT_MASK = "GevPersistentSubnetMask"
+NODE_PERSISTENT_GATEWAY = "GevPersistentDefaultGateway"
 
 # 编码器行触发时顺带下发的编码器模块设置（按现场接线调整：A/B 相接的 Line 编号、计数方向）。
 # 这些节点缺失或拒绝时只告警不中断（可在 MVS 客户端设置后保存到 UserSet 代替）。
@@ -179,6 +187,8 @@ GRAB_TIMEOUT_MS = 1000
 """单次 MV_CC_GetImageBuffer 等待。"""
 RECONNECT_BACKOFF_S: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
 AWB_SETTLE_S = 0.5
+FORCE_IP_SETTLE_S = 1.5  # 强制改 IP 后等相机网络栈生效再重新枚举
+FORCE_IP_ENUM_TRIES = 4
 """流式采集中执行 Once 白平衡后等待相机完成的时间。"""
 OFFLINE_AFTER_S = 5.0
 """内触发下连续无帧超过该时间（且不少于 4 个块周期）视为掉线。"""
@@ -245,6 +255,15 @@ def _cstr(arr: Any) -> str:
 def _ip_str(ip: int) -> str:
     ip = int(ip) & _CODE_MASK
     return f"{(ip >> 24) & 255}.{(ip >> 16) & 255}.{(ip >> 8) & 255}.{ip & 255}"
+
+
+def _ip_int(ip: str) -> int:
+    """点分十进制 → 32 位整数；格式不对抛 CameraError。"""
+    parts = str(ip).strip().split(".")
+    if len(parts) != 4 or not all(p.isdigit() and int(p) <= 255 for p in parts):
+        raise CameraError(f"IP 地址格式不对: {ip!r}")
+    a, b, c, d = (int(p) for p in parts)
+    return (a << 24) | (b << 16) | (c << 8) | d
 
 
 def _describe_device(info: Any) -> dict[str, str]:
@@ -352,6 +371,8 @@ class HikCamera(Camera):
         self.awb_settle_s = AWB_SETTLE_S
         self.offline_after_s = OFFLINE_AFTER_S
         self.max_consecutive_errors = MAX_CONSECUTIVE_ERRORS
+        self.force_ip_settle_s = FORCE_IP_SETTLE_S
+        self._persist_warned = False
 
     # ------------------------------------------------------------------ 连接
     def open(self) -> None:
@@ -521,6 +542,7 @@ class HikCamera(Camera):
         self.device_info = desc
         try:
             self._setup_transport()
+            self._ensure_persistent_ip()
         except CameraError:
             self._release_device()
             raise
@@ -535,7 +557,7 @@ class HikCamera(Camera):
             self._check(init(), "初始化 SDK")
         setattr(sdk, _SDK_INIT_FLAG, True)
 
-    def _find_device(self) -> tuple[Any, Any, dict[str, str]]:
+    def _enum_devices(self) -> tuple[list[tuple[dict[str, str], Any]], Any]:
         sdk = self._sdk
         dev_list = sdk.MV_CC_DEVICE_INFO_LIST()
         self._check(sdk.MvCamera.MV_CC_EnumDevices(MV_GIGE_DEVICE, dev_list), "枚举 GigE 设备")
@@ -545,7 +567,21 @@ class HikCamera(Camera):
                 dev_list.pDeviceInfo[i], ctypes.POINTER(sdk.MV_CC_DEVICE_INFO)
             ).contents
             found.append((_describe_device(info), info))
+        return found, dev_list
+
+    def _find_device(self) -> tuple[Any, Any, dict[str, str]]:
+        found, dev_list = self._enum_devices()
         want_ip, want_sn = self.cfg.ip, self.cfg.serial
+        stray = self._pick_stray(found)
+        if stray is not None:
+            # 相机还在，但地址不是配置的那个（常见：断电后变回自动获取，落到 169.254.x.x）
+            self._force_ip(*stray)
+            for _ in range(FORCE_IP_ENUM_TRIES):
+                if self._closing.wait(self.force_ip_settle_s):
+                    break
+                found, dev_list = self._enum_devices()
+                if any(d["ip"] == want_ip for d, _ in found):
+                    break
         for desc, info in found:
             if (want_ip and desc["ip"] == want_ip) or (want_sn and desc["serial"] == want_sn):
                 if want_ip and want_sn and (desc["ip"] != want_ip or desc["serial"] != want_sn):
@@ -563,6 +599,81 @@ class HikCamera(Camera):
         raise CameraError(
             f"相机 {self.id} 未找到匹配设备（ip={want_ip} serial={want_sn}），当前枚举到: {seen}"
         )
+
+    def _pick_stray(
+        self, found: list[tuple[dict[str, str], Any]]
+    ) -> tuple[dict[str, str], Any] | None:
+        """找出"就是这台相机、但地址不对"的设备；拿不准（有歧义）时返回 None，不动任何相机。
+
+        - 配了 serial：序列号对得上而 IP 不是 ``cfg.ip`` 的那台。
+        - 没配 serial：没有任何设备在 ``cfg.ip`` 上，且**恰好一台**设备的地址落在 ``cfg.ip`` 所在
+          网段之外（同网段的设备可能是另一路相机，不碰）。
+        """
+        want_ip, want_sn = self.cfg.ip, self.cfg.serial
+        if not (self.cfg.auto_fix_ip and want_ip):
+            return None
+        if any(d["ip"] == want_ip for d, _ in found):
+            return None
+        if want_sn:
+            return next(((d, i) for d, i in found if d["serial"] == want_sn), None)
+        mask = _ip_int(self.cfg.netmask)
+        net = _ip_int(want_ip) & mask
+        outside = [(d, i) for d, i in found if (_ip_int(d["ip"]) & mask) != net]
+        return outside[0] if len(outside) == 1 else None
+
+    def _force_ip(self, desc: dict[str, str], info: Any) -> None:
+        """把相机当前地址强制改成 ``cfg.ip``（立即生效；写成断电不丢的固定 IP 在打开后进行）。"""
+        cam = self._sdk.MvCamera()
+        force = getattr(cam, "MV_GIGE_ForceIpEx", None)
+        if force is None:
+            raise CameraError(
+                f"相机 {self.id} 当前地址是 {desc['ip']}，不是配置的 {self.cfg.ip}；"
+                "这个版本的 MVS SDK 不支持自动改地址，请用 MVS 客户端把相机改成固定 IP"
+            )
+        log.warning(
+            "相机地址与配置不符，自动改回",
+            extra={"camera": self.id, "device": desc, "want_ip": self.cfg.ip},
+        )
+        self._check(cam.MV_CC_CreateHandle(info), "创建句柄")
+        try:
+            self._check(
+                force(_ip_int(self.cfg.ip), _ip_int(self.cfg.netmask), 0),
+                f"把相机地址从 {desc['ip']} 改为 {self.cfg.ip}",
+            )
+        finally:
+            self._ignore(cam.MV_CC_DestroyHandle(), "销毁句柄")
+
+    def _ensure_persistent_ip(self) -> None:
+        """把 ``cfg.ip`` 写成相机的固定 IP（断电重启后不再变）。已是固定 IP 时不重复写；失败只告警。"""
+        if not (self.cfg.auto_fix_ip and self.cfg.ip) or self.device_info.get("ip") != self.cfg.ip:
+            return
+        ip, mask = _ip_int(self.cfg.ip), _ip_int(self.cfg.netmask)
+        try:
+            flag = ctypes.c_bool(False)
+            self._check(
+                self._cam.MV_CC_GetBoolValue(NODE_IP_PERSISTENT_ENABLE, flag),
+                f"读取 {NODE_IP_PERSISTENT_ENABLE}",
+            )
+            if flag.value and self._get_int(NODE_PERSISTENT_IP) == ip:
+                return
+            self._set_int(NODE_PERSISTENT_IP, ip)
+            self._set_int(NODE_PERSISTENT_MASK, mask)
+            self._set_int(NODE_PERSISTENT_GATEWAY, 0)
+            self._check(
+                self._cam.MV_CC_SetBoolValue(NODE_IP_PERSISTENT_ENABLE, True),
+                f"设置 {NODE_IP_PERSISTENT_ENABLE}",
+            )
+            self._set_bool_optional(NODE_IP_DHCP_ENABLE, False)
+            log.info("已把相机地址写成固定 IP", extra={"camera": self.id, "ip": self.cfg.ip})
+        except CameraDisconnected:
+            raise
+        except CameraError as exc:
+            if not self._persist_warned:
+                self._persist_warned = True
+                log.warning(
+                    "没能把相机地址写成固定 IP（相机断电后地址可能再变，届时程序会再自动改回）",
+                    extra={"camera": self.id, "err": str(exc)},
+                )
 
     def _setup_transport(self) -> None:
         """GigE 包长取最优值、开启 GVSP 重传、加大缓存节点、注册断线回调（后三者失败只告警）。"""

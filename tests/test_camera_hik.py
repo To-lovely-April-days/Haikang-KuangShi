@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import queue
 import sys
 import threading
@@ -252,6 +253,7 @@ class FakeWorld:
         self.enum_fail_code = MV_OK
         self.open_fail_code = MV_E_ACCESS_DENIED
         self.open_fail_times = 0
+        self.force_ip_fail_code = MV_OK
         self.optimal_packet = 8164
         self.auto_emit = False
         self.pending: queue.Queue = queue.Queue()
@@ -350,6 +352,17 @@ class FakeMvCamera:
         self.world.calls.append(("DestroyHandle",))
         self._handle = None
         self.world.live_handles -= 1
+        return MV_OK
+
+    def MV_GIGE_ForceIpEx(self, ip, mask, gateway):
+        w = self.world
+        w.calls.append(("ForceIp", hik._ip_str(ip), hik._ip_str(mask), hik._ip_str(gateway)))
+        if w.force_ip_fail_code:
+            return w.force_ip_fail_code
+        cur = hik._describe_device(self._handle)
+        for d in w.devices:
+            if d["serial"] == cur["serial"]:
+                d["ip"] = hik._ip_str(ip)
         return MV_OK
 
     def MV_CC_OpenDevice(self, mode=1, key=0):
@@ -674,6 +687,126 @@ def test_open_no_match_lists_found_devices(world):
     assert "未找到" in str(ei.value)
     assert not cam.connected
     assert world.live_handles == 0
+
+
+# ------------------------------------------------------------------------- 相机地址自动改回
+def _ip_nodes(world, *, persistent: bool, ip: str = "0.0.0.0") -> None:
+    world.nodes.update(
+        {
+            "GevCurrentIPConfigurationPersistentIP": _BoolNode(persistent),
+            "GevCurrentIPConfigurationDHCP": _BoolNode(True),
+            "GevPersistentIPAddress": _IntNode(_ip_int(ip), 0, 0xFFFFFFFF),
+            "GevPersistentSubnetMask": _IntNode(0, 0, 0xFFFFFFFF),
+            "GevPersistentDefaultGateway": _IntNode(0, 0, 0xFFFFFFFF),
+        }
+    )
+
+
+def test_stray_ip_is_forced_back_and_made_persistent(world):
+    """断电后相机落到 169.254.x.x：自动改回配置的地址，并写成固定 IP。"""
+    world.devices = [dict(world.devices[0], ip="169.254.37.5")]
+    _ip_nodes(world, persistent=False)
+    cam = new_cam(world)
+    cam.force_ip_settle_s = 0.0
+    cam.open()
+    assert cam.connected and cam.device_info["ip"] == "192.168.10.10"
+    assert world.set_calls("ForceIp") == [("ForceIp", "192.168.10.10", "255.255.255.0", "0.0.0.0")]
+    assert world.live_handles == 1  # 改地址用的临时句柄已销毁
+    assert world.nodes["GevPersistentIPAddress"].cur == _ip_int("192.168.10.10")
+    assert world.nodes["GevPersistentSubnetMask"].cur == _ip_int("255.255.255.0")
+    assert world.nodes["GevCurrentIPConfigurationPersistentIP"].cur is True
+    assert world.nodes["GevCurrentIPConfigurationDHCP"].cur is False
+    cam.close()
+
+
+def test_correct_ip_not_persistent_gets_written(world, cam):
+    """地址对但只是临时的（上次用 MVS 临时改的）：补写成固定 IP，不触发强制改地址。"""
+    _ip_nodes(world, persistent=False)
+    cam.open()
+    assert world.set_calls("ForceIp") == []
+    assert world.nodes["GevCurrentIPConfigurationPersistentIP"].cur is True
+    assert world.nodes["GevPersistentIPAddress"].cur == _ip_int("192.168.10.10")
+
+
+def test_already_persistent_is_not_rewritten(world, cam):
+    _ip_nodes(world, persistent=True, ip="192.168.10.10")
+    cam.open()
+    assert not [
+        c for c in world.calls if c[0] in ("SetInt", "SetBool") and "Gev" in c[1] and "IP" in c[1]
+    ]
+    assert world.nodes["GevCurrentIPConfigurationDHCP"].cur is True  # 没动
+
+
+def test_missing_persistent_nodes_only_warn(world, cam, caplog):
+    with caplog.at_level(logging.WARNING, logger="oresorter"):
+        cam.open()
+    assert cam.connected
+    assert any("固定 IP" in r.getMessage() for r in caplog.records)
+
+
+def test_stray_by_serial_is_forced_even_inside_subnet(world):
+    cam = new_cam(world, ip="192.168.10.50", serial="DA7654321")
+    cam.force_ip_settle_s = 0.0
+    cam.open()
+    assert cam.device_info == dict(cam.device_info, ip="192.168.10.50", serial="DA7654321")
+    assert world.devices[0]["ip"] == "192.168.10.10"  # 另一台没被动
+    cam.close()
+
+
+def test_ambiguous_stray_devices_are_left_alone(world):
+    world.devices = [dict(d, ip=f"169.254.1.{i + 1}") for i, d in enumerate(world.devices)]
+    cam = new_cam(world)
+    with pytest.raises(CameraError, match="未找到"):
+        cam.open()
+    assert world.set_calls("ForceIp") == []
+
+
+def test_same_subnet_device_is_not_stolen(world):
+    """配置的地址上没有相机，但同网段另有一台（可能是另一路相机）：不抢它的地址。"""
+    cam = new_cam(world, ip="192.168.10.99")
+    world.devices = world.devices[:1]
+    with pytest.raises(CameraError, match="未找到"):
+        cam.open()
+    assert world.set_calls("ForceIp") == []
+
+
+def test_auto_fix_ip_can_be_disabled(world):
+    world.devices = [dict(world.devices[0], ip="169.254.37.5")]
+    cam = new_cam(world, auto_fix_ip=False)
+    with pytest.raises(CameraError, match=r"169\.254\.37\.5"):
+        cam.open()
+    assert world.set_calls("ForceIp") == []
+
+
+def test_force_ip_failure_reports_code(world):
+    world.devices = [dict(world.devices[0], ip="169.254.37.5")]
+    world.force_ip_fail_code = MV_E_ACCESS_DENIED
+    cam = new_cam(world)
+    with pytest.raises(CameraError, match=r"改为 192\.168\.10\.10"):
+        cam.open()
+    assert world.live_handles == 0 and not cam.connected
+
+
+def test_reconnect_fixes_ip_after_camera_power_cycle(world, cam):
+    """运行中相机断电重启、地址变了：后台重连时自动改回并恢复出图。"""
+    cam.force_ip_settle_s = 0.0
+    cam.open()
+    world.devices = world.devices[:1]
+    world.online = False
+    world.fire_exception(hik.MV_EXCEPTION_DEV_DISCONNECT)
+    wait_until(lambda: not cam.connected, what="掉线")
+    world.devices[0]["ip"] = "169.254.80.2"
+    world.online = True
+    wait_until(lambda: cam.connected, what="重连")
+    assert world.devices[0]["ip"] == "192.168.10.10"
+    assert len(world.set_calls("ForceIp")) == 1
+
+
+def test_ip_int_rejects_garbage():
+    assert hik._ip_int("192.168.10.10") == 0xC0A80A0A
+    for bad in ("192.168.10", "a.b.c.d", "1.2.3.256", ""):
+        with pytest.raises(CameraError):
+            hik._ip_int(bad)
 
 
 def test_open_device_failure_maps_error_code(world, cam):
