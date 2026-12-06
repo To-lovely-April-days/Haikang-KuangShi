@@ -1003,6 +1003,26 @@ def test_pixel_format_fallbacks(world, cam):
     np.testing.assert_array_equal(f2.image[:, :, 1], world.emitted[2][:, :, 0])
 
 
+def test_configured_bayer_format_is_applied_and_decoded(world):
+    """pixel_format=BayerRG8：下发给相机，取到的 Bayer 帧还原成 RGB（纯红场景 → 红通道最大）。"""
+    cam = new_cam(world, pixel_format="BayerRG8")
+    cam.open()
+    assert ("SetEnum", "PixelFormat", "BayerRG8") in world.calls
+    assert world.nodes["PixelFormat"].cur == PIX_BAYER_RG8
+    cam.close()
+    raw = np.zeros((8, 8), np.uint8)
+    raw[0::2, 0::2] = 200  # BayerRG：偶数行偶数列是 R
+    buf = (ctypes.c_ubyte * raw.size).from_buffer_copy(raw.tobytes())
+    rgb = hik._to_rgb(buf, raw.size, 8, 8, PIX_BAYER_RG8)
+    assert rgb.shape == (8, 8, 3)
+    assert rgb[2:6, 2:6, 0].min() > 150 and rgb[2:6, 2:6, 2].max() == 0
+
+
+def test_pixel_format_rejects_unknown_value():
+    with pytest.raises(ValueError):
+        hik_cfg(pixel_format="YUV422")
+
+
 def test_frames_iterator_and_timeout(world, cam):
     cam.open()
     cam.start_stream(64)

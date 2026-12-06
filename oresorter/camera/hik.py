@@ -10,6 +10,7 @@
   自动获取、落到 169.254.x.x 等）时，``cfg.auto_fix_ip`` 下用 ``MV_GIGE_ForceIpEx`` 改回，并在打开后
   把地址写成固定 IP（``GevPersistentIPAddress`` 等），首次打开与后台重连都会做；``GevSCPSPacketSize`` 取
   ``MV_CC_GetOptimalPacketSize``；开启 GVSP 重传并加大图像缓存节点数。
+- 像素格式按 ``cfg.pixel_format`` 下发（默认 RGB8Packed；现场用 BayerRG8 时由 ``_to_rgb`` 还原成 RGB）。
 - 流式采集：把相机 ``Height`` 设为 ``chunk_lines``，每个 GVSP 帧即一个块；独立线程
   ``MV_CC_GetImageBuffer`` 拉取后 memmove 到 numpy ``(h, w, 3) uint8 RGB``，``MV_CC_FreeImageBuffer`` 归还；
   ``nFrameNum`` 断号按丢失帧数补偿 ``line_start`` 并计 ``stats.dropped_chunks``。
@@ -979,7 +980,7 @@ class HikCamera(Camera):
         ``height`` 覆盖 Height 节点（开流时为 chunk_lines，此时返回值中的 height 仍为采样帧高）。
         """
         out = CameraParams(**p.to_dict())
-        self._set_enum(NODE_PIXEL_FORMAT, PIXEL_FORMAT_RGB8)
+        self._set_enum(NODE_PIXEL_FORMAT, self.cfg.pixel_format)
         # 几何：先把 OffsetX 归零再设 Width，避免 OffsetX+Width 越界被拒
         self._set_int(NODE_OFFSET_X, 0)
         out.width = self._set_int(NODE_WIDTH, p.width)

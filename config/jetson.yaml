@@ -17,6 +17,7 @@ cameras:
     kind: hik
     ip: 192.168.10.10
     serial: null
+    pixel_format: BayerRG8   # 现场实测比 RGB8Packed 清晰；后端还原成彩色
     nozzles: 64
     awb_mode: once
     exposure_us: 50

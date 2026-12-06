@@ -40,7 +40,7 @@ MVS_PYTHON_DIR=/opt/MVS/Samples/aarch64/Python/MvImport .venv/bin/python -c "fro
 
 | 代码常量 | 预置值 | 现场核对内容 |
 | --- | --- | --- |
-| `NODE_PIXEL_FORMAT` / `PIXEL_FORMAT_RGB8` | `PixelFormat` = `RGB8Packed` | 符号名是 `RGB8Packed` 还是 `RGB8`；设置后取到的 `enPixelType` 应为 `0x02180014` |
+| `NODE_PIXEL_FORMAT` / `cfg.pixel_format` | `PixelFormat` = 配置值（jetson.yaml 为 `BayerRG8`，默认 `RGB8Packed`） | 符号名是否与 MVS 属性树一致；`BayerRG8` 取到的 `enPixelType` 应为 `0x01080009`，`RGB8Packed` 为 `0x02180014`；还原后的颜色是否正确（红蓝不反） |
 | `NODE_WIDTH` / `NODE_OFFSET_X` | `Width` / `OffsetX` | 步进 `nInc`（代码向下对齐）、`OffsetX+Width ≤ 4096` 的拒绝码 |
 | `NODE_HEIGHT` | `Height` | 线阵相机一帧行数的 min/max/inc；512 / 128~1024 可设；取流中是否允许改（代码默认停流后改） |
 | `NODE_EXPOSURE_AUTO` | `ExposureAuto` = `Off` | 节点是否存在（可选，缺失只告警） |

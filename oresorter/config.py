@@ -206,6 +206,10 @@ class CameraConfig(StrictModel):
         True, description="相机当前 IP 与 ip 不符（断电后变回自动获取等）时，自动改回并写成固定 IP"
     )
     netmask: str = Field("255.255.255.0", description="自动改回相机 IP 时使用的子网掩码")
+    pixel_format: Literal["RGB8Packed", "BayerRG8", "BayerGB8", "BayerGR8", "BayerBG8"] = Field(
+        "RGB8Packed",
+        description="相机输出的像素格式；Bayer 格式由后端还原成彩色（数据量是 RGB 的 1/3）",
+    )
     model: str = "MV-CL043-A1GC"
     nozzles: int = Field(64, ge=1, le=1024)
     mock: MockCameraConfig = Field(default_factory=MockCameraConfig)
