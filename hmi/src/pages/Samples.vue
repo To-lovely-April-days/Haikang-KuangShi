@@ -79,7 +79,6 @@ function turn(d: number) {
 
 // ---- 采集 ----
 const myCapture = computed(() => (captureJob.value && captureJob.value.model_id === modelId.value && captureJob.value.meta?.class === cls.value ? captureJob.value : null));
-const maxSamples = computed(() => captureJob.value?.meta?.max_samples ?? 200);
 const canCapture = computed(() => created.value && !captureJob.value && ["stopped", "paused"].includes(runState.value));
 const captureBlock = computed(() => {
   if (!created.value) return "先新建这个方案";
@@ -89,14 +88,14 @@ const captureBlock = computed(() => {
   return "";
 });
 
-// 连续采集：采满 CAPTURE_MAX 张、手动停止或到时才结束。不按帧数截断——后端默认 50 帧只有约 3 秒，
-// 矿石还没放上皮带就结束了。
-const CAPTURE_MAX = 200;
-const CAPTURE_TIMEOUT_S = 600;
+// 连续采集只由操作员点“停止采集”结束：张数、时长都填后端允许的最大值，帧数不限
+//（后端默认 50 帧只有约 3 秒）。磁盘不足时后端仍会自己停下并报“保存出错”。
+const CAPTURE_MAX = 100000;
+const CAPTURE_TIMEOUT_S = 86400;
 
 async function startCapture() {
   if (!canCapture.value) return;
-  if (!(await confirm("连续采集", `确定开始采集吗？\n请确认皮带上只有“${cls.value}”这一类矿石。\n采到的图会存入 ${model.value?.name} › ${cls.value}。`, { okText: "开始采集" }))) return;
+  if (!(await confirm("连续采集", `确定开始采集吗？\n请确认皮带上只有“${cls.value}”这一类矿石。\n采到的图会存入 ${model.value?.name} › ${cls.value}。\n采集不会自动结束，采够了请点“停止采集”。`, { okText: "开始采集" }))) return;
   const r = await run(() => post(`/models/${modelId.value}/classes/${encodeURIComponent(cls.value)}/capture`, { camera_id: cameraId.value, max_samples: CAPTURE_MAX, max_frames: null, timeout_s: CAPTURE_TIMEOUT_S }));
   if (r) toast("开始采集");
 }
@@ -120,7 +119,7 @@ const offSample = onEvent("capture_sample", (d) => {
 const offJob = onEvent("job_done", (j) => {
   if (j.type === "capture") {
     const r = j.result ?? {};
-    const why: Record<string, string> = { max_samples: `本次已采满 ${CAPTURE_MAX} 张`, max_frames: "已达帧数上限", timeout: `已采 ${CAPTURE_TIMEOUT_S / 60} 分钟，自动停止`, cancelled: "已手动停止", store_error: "保存出错", pipeline_stopped: "采集中断" };
+    const why: Record<string, string> = { max_samples: "已达张数上限", max_frames: "已达帧数上限", timeout: "已连续采集 24 小时，自动停止", cancelled: "已手动停止", store_error: "保存出错", pipeline_stopped: "采集中断" };
     const n = r.count ?? 0;
     const reason = why[r.stop_reason] ?? r.stop_reason ?? j.status;
     if (n === 0 && j.status !== "failed" && r.stop_reason !== "store_error")
@@ -229,8 +228,8 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
     </div>
 
     <div v-if="captureJob" style="display: flex; align-items: center; gap: 14px; background: #ffefcc; border-radius: 4px; padding: 6px 12px">
-      <span style="font-size: 15px; color: #4a2e00; white-space: nowrap">正在采集 模型 {{ captureJob.model_id }} › {{ captureJob.meta?.class }}：已采 <b>{{ S.captureCount }}</b> / {{ maxSamples }} 张</span>
-      <div class="bar" style="flex: 1; background: #e8d3a0"><i :style="{ width: Math.min(100, Math.round((S.captureCount / maxSamples) * 100)) + '%', background: '#8a5a00' }"></i></div>
+      <span style="font-size: 15px; color: #4a2e00; white-space: nowrap">正在采集 模型 {{ captureJob.model_id }} › {{ captureJob.meta?.class }}：已采 <b>{{ S.captureCount }}</b> 张</span>
+      <span style="flex: 1; font-size: 14px; color: #4a2e00">采够了点右边“停止采集”</span>
       <button class="btn danger" @click="stopCapture">停止采集</button>
     </div>
 
