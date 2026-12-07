@@ -862,17 +862,25 @@ class RuntimeService:
             raise ApiError("INTERNAL", "JPEG 编码失败")
         target_dir = ensure_dir(self.ctx.data_dir / sub_dir)
         atomic_write_bytes(target_dir / name, buf.tobytes(), fsync=False)
-        self._prune_dir(target_dir, int(self.cfg.system.max_snapshots_kept))
+        self._prune_dir(target_dir, int(self.cfg.system.max_snapshots_kept), protect=name)
         return f"/static/{sub_dir}/{name}"
 
     @staticmethod
-    def _prune_dir(directory: Path, keep: int) -> None:
+    def _prune_dir(directory: Path, keep: int, protect: str | None = None) -> None:
+        """只保留文件名最新的 ``keep`` 张；``protect``（刚写入的那张）永不删除。
+
+        文件名带时间戳。算力盒没有联网对时，时钟可能回到 1970 年，新文件的名字反而排在最前面，
+        不保护的话刚写完就被当成"最旧的"删掉，界面拿到的地址打不开。
+        """
         try:
             files = sorted(
-                (p for p in directory.glob("*.jpg") if p.is_file()), key=lambda p: p.name
+                (p for p in directory.glob("*.jpg") if p.is_file() and p.name != protect),
+                key=lambda p: p.name,
             )
         except OSError:
             return
+        if protect is not None:
+            keep -= 1
         for p in files[: max(0, len(files) - keep)]:
             with contextlib.suppress(OSError):
                 p.unlink()
