@@ -89,10 +89,15 @@ const captureBlock = computed(() => {
   return "";
 });
 
+// 连续采集：采满 CAPTURE_MAX 张、手动停止或到时才结束。不按帧数截断——后端默认 50 帧只有约 3 秒，
+// 矿石还没放上皮带就结束了。
+const CAPTURE_MAX = 200;
+const CAPTURE_TIMEOUT_S = 600;
+
 async function startCapture() {
   if (!canCapture.value) return;
   if (!(await confirm("连续采集", `确定开始采集吗？\n请确认皮带上只有“${cls.value}”这一类矿石。\n采到的图会存入 ${model.value?.name} › ${cls.value}。`, { okText: "开始采集" }))) return;
-  const r = await run(() => post(`/models/${modelId.value}/classes/${encodeURIComponent(cls.value)}/capture`, { camera_id: cameraId.value, max_samples: 200 }));
+  const r = await run(() => post(`/models/${modelId.value}/classes/${encodeURIComponent(cls.value)}/capture`, { camera_id: cameraId.value, max_samples: CAPTURE_MAX, max_frames: null, timeout_s: CAPTURE_TIMEOUT_S }));
   if (r) toast("开始采集");
 }
 async function stopCapture() {
@@ -115,8 +120,12 @@ const offSample = onEvent("capture_sample", (d) => {
 const offJob = onEvent("job_done", (j) => {
   if (j.type === "capture") {
     const r = j.result ?? {};
-    const why: Record<string, string> = { max_samples: "已达张数上限", max_frames: "已达帧数上限", timeout: "超时", cancelled: "已手动停止", store_error: "保存出错", pipeline_stopped: "采集中断" };
-    toast(`采集结束：共 ${r.count ?? 0} 张（${why[r.stop_reason] ?? r.stop_reason ?? j.status}）`, j.status === "failed" ? "bad" : "ok", 5000);
+    const why: Record<string, string> = { max_samples: `本次已采满 ${CAPTURE_MAX} 张`, max_frames: "已达帧数上限", timeout: `已采 ${CAPTURE_TIMEOUT_S / 60} 分钟，自动停止`, cancelled: "已手动停止", store_error: "保存出错", pipeline_stopped: "采集中断" };
+    const n = r.count ?? 0;
+    const reason = why[r.stop_reason] ?? r.stop_reason ?? j.status;
+    if (n === 0 && j.status !== "failed" && r.stop_reason !== "store_error")
+      toast(`采集结束：一张也没采到（${reason}）。请确认皮带上有矿石，并到“采集设置”点“预览效果”看能不能检出。`, "bad", 8000);
+    else toast(`采集结束：共 ${n} 张（${reason}）`, j.status === "failed" ? "bad" : "ok", 5000);
     load(true);
   } else if (j.type === "backup") {
     toast(j.status === "succeeded" ? "备份完成" : "备份失败：" + (j.message || ""), j.status === "succeeded" ? "ok" : "bad");

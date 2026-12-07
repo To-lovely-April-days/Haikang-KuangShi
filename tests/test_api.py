@@ -843,6 +843,19 @@ def test_run_stop_during_sampling_cancels_capture(client):
     assert total == job["result"]["count"] >= 0
 
 
+def test_capture_without_frame_limit_runs_until_sample_limit(client):
+    """HMI 的"连续采集"发 ``max_frames: null``：不按帧数截断，采满张数才结束。"""
+    assert client.post(f"{API}/models/1").status_code == 201
+    r = client.post(
+        f"{API}/models/1/classes/A/capture",
+        json={"camera_id": 1, "max_samples": 12, "max_frames": None, "timeout_s": 600},
+    )
+    assert r.status_code == 200, r.text
+    job = wait_job(client, r.json()["job_id"], 40)
+    assert job["status"] == "succeeded", job
+    assert job["result"]["stop_reason"] == "max_samples" and job["result"]["count"] == 12
+
+
 # --------------------------------------------------------------------------------------
 # 关键链路：创建 → 采集 → 样本管理 → 训练 → 部署 → 运行 / 暂停 / 停止
 # --------------------------------------------------------------------------------------
