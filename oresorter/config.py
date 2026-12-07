@@ -210,6 +210,15 @@ class CameraConfig(StrictModel):
         "RGB8Packed",
         description="相机输出的像素格式；Bayer 格式由后端还原成彩色（数据量是 RGB 的 1/3）",
     )
+    color_shift_r_lines: float = Field(
+        0.0,
+        ge=-16,
+        le=16,
+        description="颜色行对齐：红色相对绿色要往后（图像下方）挪的行数，可为小数；0 = 不处理",
+    )
+    color_shift_b_lines: float = Field(
+        0.0, ge=-16, le=16, description="颜色行对齐：蓝色相对绿色要往后挪的行数（负数 = 往前挪）"
+    )
     model: str = "MV-CL043-A1GC"
     nozzles: int = Field(64, ge=1, le=1024)
     mock: MockCameraConfig = Field(default_factory=MockCameraConfig)

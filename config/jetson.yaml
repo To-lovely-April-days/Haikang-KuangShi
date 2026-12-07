@@ -18,6 +18,10 @@ cameras:
     ip: 192.168.10.10
     serial: null
     pixel_format: BayerRG8   # 现场实测比 RGB8Packed 清晰；后端还原成彩色
+    # 颜色行对齐：按现场样本实测，红色相对绿色靠前约 2.5 行、蓝色靠后约 2.5 行。
+    # 改了相机行频 / 扫描方向 / 皮带速度后要重新测；两项都填 0 = 不处理
+    color_shift_r_lines: 2.5
+    color_shift_b_lines: -2.5
     nozzles: 64
     awb_mode: once
     exposure_us: 50

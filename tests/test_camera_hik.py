@@ -1023,6 +1023,84 @@ def test_pixel_format_rejects_unknown_value():
         hik_cfg(pixel_format="YUV422")
 
 
+# ------------------------------------------------------------------------- 颜色行对齐
+def _misaligned(h: int = 40, w: int = 6, r_up: int = 2, b_down: int = 2) -> np.ndarray:
+    """三层本来相同的图案，R 整体靠前（上）r_up 行、B 靠后（下）b_down 行。"""
+    rng = np.random.default_rng(7)
+    p = rng.integers(0, 255, size=(h + 16, w), dtype=np.uint8)
+    img = np.empty((h, w, 3), np.uint8)
+    img[:, :, 0] = p[8 + r_up : 8 + r_up + h]
+    img[:, :, 1] = p[8 : 8 + h]
+    img[:, :, 2] = p[8 - b_down : 8 - b_down + h]
+    return img
+
+
+def test_color_aligner_brings_channels_together():
+    img = _misaligned()
+    assert not np.array_equal(img[:, :, 0], img[:, :, 1])
+    out = hik._ColorAligner(2, -2).apply(img)
+    body = out[8:]  # 开头几行没有"上一块"可用，不比较
+    np.testing.assert_array_equal(body[:, :, 0], body[:, :, 1])
+    np.testing.assert_array_equal(body[:, :, 2], body[:, :, 1])
+    # 整体只是往后延迟了 2 行，内容没变
+    np.testing.assert_array_equal(out[2:, :, 1], img[:-2, :, 1])
+
+
+def test_color_aligner_streaming_matches_whole_image():
+    img = _misaligned(h=64)
+    whole = hik._ColorAligner(2.5, -2.25).apply(img)
+    al = hik._ColorAligner(2.5, -2.25)
+    parts = [al.apply(img[i : i + 16]) for i in range(0, 64, 16)]
+    np.testing.assert_array_equal(np.concatenate(parts), whole)
+    al.reset()  # 丢块后不能再接上一块的末尾
+    np.testing.assert_array_equal(al.apply(img[:16]), whole[:16])
+
+
+def test_color_aligner_fractional_shift_interpolates():
+    img = np.zeros((10, 2, 3), np.uint8)
+    img[:, :, 0] = (np.arange(10) * 10)[:, None]  # R 是每行 +10 的斜坡
+    out = hik._ColorAligner(0.5, 0).apply(img)
+    np.testing.assert_array_equal(out[1:, 0, 0], np.arange(1, 10) * 10 - 5)
+    np.testing.assert_array_equal(out[:, :, 1:], img[:, :, 1:])
+
+
+def test_color_aligner_disabled_is_passthrough():
+    img = _misaligned()
+    al = hik._ColorAligner(0, 0)
+    assert not al.enabled and al.apply(img) is img
+
+
+def test_color_shift_applied_across_stream_chunks(world):
+    """流式采集：第二块开头的 R 接的是第一块末尾的行（跨块连续）。"""
+    cam = new_cam(world, color_shift_r_lines=2)
+    cam.open()
+    cam.start_stream(64)
+    world.emit(2)
+    f1, f2 = cam.get_frame(2.0), cam.get_frame(2.0)
+    assert f1.image.shape == f2.image.shape == (64, WIDTH, 3)
+    np.testing.assert_array_equal(f2.image[:4, 0, 0], [62, 63, 0, 1])
+    np.testing.assert_array_equal(f1.image[:4, 0, 0], [0, 0, 0, 1])  # 第一块没有上一块：用首行补
+    np.testing.assert_array_equal(f2.image[:, :, 1], world.emitted[2][:, :, 1])  # G 不动
+    cam.close()
+
+
+def test_color_shift_resets_after_dropped_chunk(world):
+    cam = new_cam(world, color_shift_r_lines=2)
+    cam.open()
+    cam.start_stream(64)
+    world.emit(1)
+    world.emit(1, skip=1)
+    cam.get_frame(2.0)
+    f2 = cam.get_frame(2.0)
+    np.testing.assert_array_equal(f2.image[:4, 0, 0], [0, 0, 0, 1])
+    cam.close()
+
+
+def test_color_shift_range_is_validated():
+    with pytest.raises(ValueError):
+        hik_cfg(color_shift_r_lines=40)
+
+
 def test_frames_iterator_and_timeout(world, cam):
     cam.open()
     cam.start_stream(64)

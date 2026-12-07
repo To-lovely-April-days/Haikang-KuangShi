@@ -11,6 +11,8 @@
   把地址写成固定 IP（``GevPersistentIPAddress`` 等），首次打开与后台重连都会做；``GevSCPSPacketSize`` 取
   ``MV_CC_GetOptimalPacketSize``；开启 GVSP 重传并加大图像缓存节点数。
 - 像素格式按 ``cfg.pixel_format`` 下发（默认 RGB8Packed；现场用 BayerRG8 时由 ``_to_rgb`` 还原成 RGB）。
+- 颜色行对齐：``cfg.color_shift_r_lines`` / ``color_shift_b_lines`` 非 0 时，``_ColorAligner`` 把 R / B
+  相对 G 沿扫描方向挪回去（消除运动矿石的彩边），流式跨块连续。
 - 流式采集：把相机 ``Height`` 设为 ``chunk_lines``，每个 GVSP 帧即一个块；独立线程
   ``MV_CC_GetImageBuffer`` 拉取后 memmove 到 numpy ``(h, w, 3) uint8 RGB``，``MV_CC_FreeImageBuffer`` 归还；
   ``nFrameNum`` 断号按丢失帧数补偿 ``line_start`` 并计 ``stats.dropped_chunks``。
@@ -311,6 +313,54 @@ def _to_rgb(buf_ptr: Any, nbytes: int, width: int, height: int, pixel_type: int)
     raise CameraError(f"不支持的像素格式 0x{pixel_type:08X}（请在相机侧设为 RGB8Packed）")
 
 
+class _ColorAligner:
+    """颜色行对齐：把 R / B 两层相对 G 沿扫描方向挪回去，消除运动物体边缘的彩边。
+
+    彩色线阵相机的几排感光线前后错开，矿石速度与行频不完全匹配时，三种颜色在行方向上叠不准
+    （现场实测 R、B 相对 G 各错开约 2.5 行、方向相反）。``shift_r`` / ``shift_b`` 是该颜色要往后
+    （图像下方）挪的行数，可为小数（相邻两行线性插值）。
+
+    流式采集时每块都要用到上一块末尾的几行，所以三层统一再往后延迟 ``-min(shift_r, 0, shift_b)`` 行，
+    只用"已经收到的行"；这点延迟（几行，不到 1 ms）对吹气时序没有影响。丢块 / 重新开流后调 ``reset``。
+    """
+
+    def __init__(self, shift_r: float, shift_b: float):
+        base = min(float(shift_r), 0.0, float(shift_b))
+        self.delays = (float(shift_r) - base, -base, float(shift_b) - base)  # R, G, B
+        self.pad = int(np.ceil(max(self.delays)))
+        self._tail: np.ndarray | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.pad > 0
+
+    def reset(self) -> None:
+        self._tail = None
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        """``(h, w, 3) uint8`` → 同形状；没有上一块时用本块第一行补齐。"""
+        pad = self.pad
+        if pad <= 0 or img.shape[0] == 0:
+            return img
+        h = img.shape[0]
+        tail = self._tail
+        if tail is None or tail.shape[1:] != img.shape[1:]:
+            tail = np.repeat(img[:1], pad, axis=0)
+        ext = np.concatenate([tail, img], axis=0)
+        self._tail = ext[-pad:].copy()
+        out = np.empty_like(img)
+        for c, d in enumerate(self.delays):
+            i = int(np.floor(d))
+            f = d - i
+            a = ext[pad - i : pad - i + h, :, c]
+            if f < 1e-6:
+                out[:, :, c] = a
+            else:
+                b = ext[pad - i - 1 : pad - i - 1 + h, :, c]
+                out[:, :, c] = cv2.addWeighted(a, 1.0 - f, b, f, 0.0)
+        return out
+
+
 class _SnapshotRequest:
     """流式采集中的快照请求：取帧线程把块复制一份喂进来，凑够行数即完成。"""
 
@@ -374,6 +424,7 @@ class HikCamera(Camera):
         self.max_consecutive_errors = MAX_CONSECUTIVE_ERRORS
         self.force_ip_settle_s = FORCE_IP_SETTLE_S
         self._persist_warned = False
+        self._aligner = _ColorAligner(cfg.color_shift_r_lines, cfg.color_shift_b_lines)
 
     # ------------------------------------------------------------------ 连接
     def open(self) -> None:
@@ -898,6 +949,10 @@ class HikCamera(Camera):
         width, height = int(info.nWidth), int(info.nHeight)
         img = _to_rgb(frame.pBufAddr, int(info.nFrameLen), width, height, int(info.enPixelType))
         fnum = int(info.nFrameNum)
+        if self._aligner.enabled:  # 只在取帧线程里用，不需要加锁
+            if self._last_frame_num is None or fnum != self._last_frame_num + 1:
+                self._aligner.reset()  # 刚开流 / 丢块：上一块的末尾接不上
+            img = self._aligner.apply(img)
         ts = time.monotonic()
         with self._lock:
             missed = 0
@@ -947,13 +1002,17 @@ class HikCamera(Camera):
             self._check(ret, "单帧取图")
             try:
                 info = frame.stFrameInfo
-                return _to_rgb(
+                img = _to_rgb(
                     frame.pBufAddr,
                     int(info.nFrameLen),
                     int(info.nWidth),
                     int(info.nHeight),
                     int(info.enPixelType),
                 )
+                # 单帧没有"上一块"，用一个临时的对齐器（不影响流式采集的状态）
+                return _ColorAligner(
+                    self.cfg.color_shift_r_lines, self.cfg.color_shift_b_lines
+                ).apply(img)
             finally:
                 self._ignore(cam.MV_CC_FreeImageBuffer(frame), "归还帧缓冲")
         finally:
