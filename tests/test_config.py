@@ -164,7 +164,7 @@ def test_limits_shape(tmp_path: Path):
     assert (
         cl["exposure_us"] == [3, 10000]
         and cl["px"] == [0, 4096]
-        and cl["line_rate_hz"] == [100, 9000]
+        and cl["line_rate_hz"] == [100, 30000]
     )
 
 

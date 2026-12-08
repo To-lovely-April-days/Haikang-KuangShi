@@ -232,7 +232,8 @@ class CameraConfig(StrictModel):
     runtime_chunk_lines: int = Field(512, ge=128, le=1024)
     start_px: int = Field(0, ge=0, le=MAX_SENSOR_PX)
     end_px: int = Field(MAX_SENSOR_PX, ge=0, le=MAX_SENSOR_PX)
-    line_rate_hz: int = Field(9000, ge=100, le=9000)
+    # 上限按 Bayer8 放宽（RGB8 时相机自身只到 9000）；驱动写入时按相机当前允许的范围对齐并读回实际值
+    line_rate_hz: int = Field(9000, ge=100, le=30000)
     trigger: Literal["internal", "encoder"] = "internal"
 
     @model_validator(mode="after")

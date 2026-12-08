@@ -17,19 +17,19 @@ cameras:
     kind: hik
     ip: 192.168.10.10
     serial: null
-    pixel_format: BayerRG8   # 现场实测比 RGB8Packed 清晰；后端还原成彩色
-    # 颜色行对齐：按现场样本实测，红色相对绿色靠前约 2.5 行、蓝色靠后约 2.5 行。
-    # 改了相机行频 / 扫描方向 / 皮带速度后要重新测；两项都填 0 = 不处理
-    color_shift_r_lines: 2.5
-    color_shift_b_lines: -2.5
+    pixel_format: BayerRG8   # 原厂软件用的格式；后端还原成彩色
+    # 颜色行对齐：行频与物料速度匹配（原厂 21500）时相机自己就对齐了，这里填 0 = 不处理。
+    # 只有行频不得不偏离原厂值、图上出现上下彩边时才填（当初行频 9000 时实测约 2.5 / -2.5）
+    color_shift_r_lines: 0
+    color_shift_b_lines: 0
     nozzles: 64
     awb_mode: once
-    exposure_us: 50
+    exposure_us: 30        # 原厂值；行频 21500 时一行只有 46 µs，曝光不能超过它
     width: 4096
     offset_x: 0
     height: 4096
     runtime_chunk_lines: 512
     start_px: 0
     end_px: 4096
-    line_rate_hz: 9000
+    line_rate_hz: 21500    # 原厂软件导出的值（2026-12-08）。注意：界面上改过的相机参数存在 data_dir/config.json，会盖过这里
     trigger: internal      # 现场有编码器后改 encoder
