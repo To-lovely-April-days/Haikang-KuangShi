@@ -730,3 +730,123 @@ def test_distance_at_matches_full_distance():
     assert np.allclose(
         cb.distance_at(np.ascontiguousarray(img[:, 7:90]), 7), cb.distance(img)[:, 7:90]
     )
+
+
+# --------------------------------------------------------------------------------------
+# 按轮廓凹口切开重叠的矿石
+# --------------------------------------------------------------------------------------
+
+
+def _overlap_pair(h: int = 420, w: int = 420) -> np.ndarray:
+    """一大一小两个椭圆叠在一起：连接处很宽（没有细腰），外轮廓上有一对相对的凹口。"""
+    m = np.zeros((h, w), np.uint8)
+    cv2.ellipse(m, (160, 160), (95, 130), 0, 0, 360, 255, -1)
+    cv2.ellipse(m, (240, 290), (110, 55), -35, 0, 360, 255, -1)
+    return m
+
+
+def _assert_partition(parts: list[np.ndarray], m: np.ndarray) -> None:
+    union = np.zeros(m.shape, bool)
+    for p in parts:
+        assert p.shape == m.shape and p.dtype == bool
+        assert not (union & p).any()
+        union |= p
+    assert np.array_equal(union, m > 0)
+
+
+def test_split_concave_separates_overlapping_pair():
+    m = _overlap_pair()
+    assert sg.split_touching_mask(m) is None  # 没有细腰，原来的拆粘连切不开
+    parts = sg.split_concave_mask(m, min_piece=400)
+    assert parts is not None and len(parts) == 2
+    _assert_partition(parts, m)
+    areas = sorted(int(p.sum()) for p in parts)
+    assert areas[0] > 12000 and areas[1] > 30000
+    for p in parts:  # 每块自己是连通的
+        assert cv2.connectedComponents(p.astype(np.uint8), connectivity=8)[0] == 2
+
+
+def test_split_concave_chain_of_three():
+    m = np.zeros((300, 700), np.uint8)
+    for cx in (130, 350, 570):
+        cv2.circle(m, (cx, 150), 125, 255, -1)
+    parts = sg.split_concave_mask(m, min_piece=400)
+    assert parts is not None and len(parts) == 3
+    _assert_partition(parts, m)
+
+
+@pytest.mark.parametrize("shape", ["ellipse", "box", "crescent", "bean", "bumpy", "ring", "tiny"])
+def test_split_concave_leaves_single_stones_alone(shape: str):
+    m = np.zeros((300, 400), np.uint8)
+    if shape == "ellipse":
+        cv2.ellipse(m, (200, 150), (150, 80), 20, 0, 360, 255, -1)
+    elif shape == "box":
+        cv2.rectangle(m, (0, 0), (399, 299), 255, -1)  # 贴满 bbox
+    elif shape == "crescent":  # 只有一个大凹口
+        cv2.circle(m, (200, 150), 120, 255, -1)
+        cv2.circle(m, (290, 150), 100, 0, -1)
+    elif shape == "bean":
+        cv2.ellipse(m, (200, 150), (160, 90), 0, 0, 360, 255, -1)
+        cv2.circle(m, (200, 20), 70, 0, -1)
+    elif shape == "bumpy":  # 椭圆 + 同一侧的几个凸起：凹口都朝同一边，不面对面
+        cv2.ellipse(m, (200, 170), (150, 70), 0, 0, 360, 255, -1)
+        for cx in (110, 200, 290):
+            cv2.circle(m, (cx, 105), 30, 255, -1)
+    elif shape == "ring":
+        cv2.circle(m, (200, 150), 120, 255, -1)
+        cv2.circle(m, (200, 150), 60, 0, -1)
+    else:
+        cv2.circle(m, (20, 20), 6, 255, -1)
+    assert sg.split_concave_mask(m, min_piece=400) is None
+
+
+def test_split_concave_rejects_bad_input():
+    with pytest.raises(ValueError, match="二维"):
+        sg.split_concave_mask(np.zeros((4, 4, 3), np.uint8))
+    assert sg.split_concave_mask(np.zeros((20, 20), np.uint8)) is None
+
+
+def _overlap_image(h: int, w: int, x: int, y: int, two_tone: bool) -> np.ndarray:
+    """蓝底上放一对叠在一起的椭圆；``two_tone`` 时两块颜色不同（交界线看得见）。"""
+    img = _canvas(h, w)
+    big = np.zeros((420, 420), np.uint8)
+    cv2.ellipse(big, (160, 160), (95, 130), 0, 0, 360, 255, -1)
+    small = np.zeros((420, 420), np.uint8)
+    cv2.ellipse(small, (240, 290), (110, 55), -35, 0, 360, 255, -1)
+    view = img[y : y + 420, x : x + 420]
+    view[small > 0] = (150, 150, 150) if two_tone else RED
+    view[big > 0] = RED  # 大的压在小的上面
+    return img
+
+
+def test_segment_split_concave_switch():
+    img = _overlap_image(480, 480, 30, 30, two_tone=True)
+    off = sg.segment(img, None, _settings())
+    assert len(off) == 1 and "split_from" not in off[0].extra
+    on = sg.segment(img, None, _settings(split_concave=True))
+    assert len(on) == 2
+    assert {p.extra["split_from"] for p in on} == {off[0].extra["label"]}
+    assert sum(p.area for p in on) == off[0].area
+    # 切线沿看得见的交界线走：大椭圆完整留在一块里（直线会切掉它鼓出来的部分）
+    big_area = int(np.count_nonzero(np.all(img == np.array(RED, np.uint8), axis=2)))
+    assert max(p.area for p in on) == pytest.approx(big_area, rel=0.03)
+    # 两个开关一起开：拆粘连切不开时退到按凹口切
+    both = sg.segment(img, None, _settings(split_touching=True, split_concave=True))
+    assert sorted(p.area for p in both) == sorted(p.area for p in on)
+    # 大图的先粗后细路径结果相同
+    big = _overlap_image(600, 1100, 300, 60, two_tone=True)
+    a = sg.segment(big, None, _settings(split_concave=True), coarse_scale=1)
+    b = sg.segment(big, None, _settings(split_concave=True), coarse_scale=4)
+    assert len(a) == 2 and sorted(map(_pkey, a)) == sorted(map(_pkey, b))
+
+
+def test_split_concave_needs_visible_boundary():
+    """同一个形状但颜色均匀（没有交界线）：当成一块花生形的石头，不切。"""
+    img = _overlap_image(480, 480, 30, 30, two_tone=False)
+    assert len(sg.segment(img, None, _settings(split_concave=True))) == 1
+    m = _overlap_pair()
+    flat = np.full((*m.shape, 3), 120, np.uint8)
+    assert sg.split_concave_mask(m, image=flat, min_piece=400) is None
+    assert sg.split_concave_mask(m, min_piece=400) is not None  # 不给图像：只看形状，走直线
+    with pytest.raises(ValueError, match="不一致"):
+        sg.split_concave_mask(m, image=flat[:10], min_piece=400)

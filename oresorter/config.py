@@ -125,6 +125,9 @@ class CaptureSettings(StrictModel):
     max_area_px: int = Field(2_000_000, ge=1, le=16_000_000, description="连通域最大面积")
     margin_px: int = Field(8, ge=0, le=200, description="裁切外扩")
     split_touching: bool = Field(False, description="分水岭拆粘连")
+    split_concave: bool = Field(
+        False, description="按轮廓凹口切开重叠的矿石（拆粘连切不开时再试；两者可同时开）"
+    )
     bg_learn_frames: int = Field(20, ge=1, le=1000, description="学习背景用的空皮带帧数")
     bg_adapt_rate: float = Field(
         0.0, ge=0, le=0.1, description="运行时逐列背景缓慢自适应速率（EMA，仅无颗粒的列）；0 = 关闭"

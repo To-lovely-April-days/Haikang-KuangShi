@@ -191,7 +191,10 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
             <div class="field" style="font-size: 15px"><span>最小面积</span><NumField title="最小面积（像素）" :width="84" :value="draft.min_area_px" :min="lim('min_area_px', [0, 16000000])[0]" :max="draft.max_area_px" @commit="(v) => (draft.min_area_px = v)" /></div>
             <div class="field" style="font-size: 15px"><span>最大面积</span><NumField title="最大面积（像素）" :width="84" :value="draft.max_area_px" :min="Math.max(1, draft.min_area_px)" :max="lim('max_area_px', [1, 16000000])[1]" style="font-size: 14px" @commit="(v) => (draft.max_area_px = v)" /></div>
           </div>
-          <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.split_touching" type="checkbox" class="check" /> 拆分粘连在一起的矿石</label>
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px">
+            <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.split_touching" type="checkbox" class="check" /> 拆分粘连的矿石</label>
+            <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.split_concave" type="checkbox" class="check" /> 切开重叠的矿石</label>
+          </div>
           <p class="hint" style="margin: 4px 0 0; font-size: 13px">矿石边缘被吃掉 → 阈值调小；皮带脏点被框出 → 阈值或最小面积调大。改完先预览，满意再保存。</p>
         </section>
       </div>

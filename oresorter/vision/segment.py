@@ -58,6 +58,49 @@ SPLIT_LOCAL_MAX_RADIUS_PX = 16
 使代价与颗粒大小无关（椭圆核膨胀的代价 ∝ 半径²，半径 150 时单次已要 400 ms）。"""
 
 
+CONCAVE_MIN_DEPTH_PX = 6.0
+"""按凹口切分：凹口深度的下限（像素），再小的是轮廓毛刺。"""
+
+CONCAVE_MIN_DEPTH_RATIO = 0.05
+"""按凹口切分：凹口深度不小于 该比例 × 等效直径（同面积圆的直径）才算数。"""
+
+CONCAVE_FACING_COS = 0.5
+"""按凹口切分：凹口的凹入方向与两凹口连线的夹角余弦下限（两个凹口要大致面对面）。"""
+
+CONCAVE_MAX_CUT_RATIO = 0.7
+"""按凹口切分：``切线长 / (切线长 + 两凹口深度之和)`` 的上限；越小越保守（越不容易误切）。"""
+
+CONCAVE_MAX_CUT_DIAM = 0.6
+"""按凹口切分：切线长度不超过 该比例 × 等效直径（从正中间横穿整块石头的不算粘连）。"""
+
+CONCAVE_MIN_INSIDE = 0.95
+"""按凹口切分：切线上落在石头内部的像素比例下限。"""
+
+CONCAVE_PATH_HALF_WIDTH = 0.6
+"""按凹口切分：沿交界线找切线时，允许偏离两凹口连线的最大距离（× 连线长）。"""
+
+CONCAVE_PATH_SLOPE = 2
+"""按凹口切分：切线每沿连线前进 1 像素，垂直方向最多偏移的像素数。"""
+
+CONCAVE_PATH_SIGMA = 2.0
+"""按凹口切分：求梯度前的高斯平滑（压掉石头表面的细纹理，留下交界线）。"""
+
+CONCAVE_PATH_MIN_BASE = 2.0
+"""按凹口切分：石头内部梯度中位数（Sobel 幅值，8 位灰度）的下限。"""
+
+CONCAVE_PATH_MIN_EDGE = 2.6
+"""按凹口切分：切线上的平均梯度至少是石头内部梯度中位数的几倍才算"有明显交界线"，否则不切。
+现场一张重叠样本实测：真交界线 3.3，花生形单块石头腰部的假切线 2.1。样本太少，待更多现场图校准。"""
+
+CONCAVE_MIN_PIECE_RATIO = 0.15
+"""按凹口切分：切出的较小一块至少占被切那块面积的比例；更小的是石头上的凸起，不是另一块石头。"""
+
+CONCAVE_MIN_PIECE_PX = 64
+"""按凹口切分：切出的每一块的最小面积下限（实际取它与 ``min_area_px`` 的较大者）。"""
+
+CONCAVE_MAX_PARTS = 6
+"""按凹口切分：一个连通域最多切成几块。"""
+
 COARSE_SCALE = 4
 """先粗后细：粗找阶段横竖各每隔多少像素抽一个。4 时粗找的像素数是原图的 1/16。"""
 
@@ -369,6 +412,271 @@ def split_touching_mask(
     return parts
 
 
+def _find_notches(
+    pts: np.ndarray, hull_idx: np.ndarray, min_depth: float
+) -> list[tuple[np.ndarray, float, np.ndarray]]:
+    """轮廓上的凹口列表 ``(最深点, 深度, 指向石头内部的单位方向)``。
+
+    不用 ``cv2.convexityDefects``：它每条凸包边只给一个最深点，而一条凸包边可以跨过好几个凹口
+    （三块石头排成一排、顶部共线时，中间那块的顶点不在凸包上，两个凹口只报一个）。这里对每条凸包边
+    下面的轮廓弧递归：取离弦最远的点作为凹口，再分别对"弦起点→凹口""凹口→弦终点"两段继续找。
+    """
+    n = len(pts)
+    order = np.sort(np.unique(hull_idx.astype(np.int64)))
+    out: list[tuple[np.ndarray, float, np.ndarray]] = []
+    for k in range(len(order)):
+        a = int(order[k])
+        b = int(order[(k + 1) % len(order)])
+        if b <= a:
+            b += n
+        if b - a < 3:
+            continue
+        arc = pts[np.arange(a, b + 1) % n]
+        side = 0.0  # 这条凸包边上"内部"在弦的哪一侧（叉积符号），由整段弧定一次
+        stack = [(0, len(arc) - 1)]
+        while stack:
+            i, j = stack.pop()
+            if j - i < 2:
+                continue
+            chord = arc[j] - arc[i]
+            length = float(np.hypot(*chord))
+            if length < 1e-6:
+                continue
+            rel = arc[i + 1 : j] - arc[i]
+            cross = (chord[0] * rel[:, 1] - chord[1] * rel[:, 0]) / length
+            if side == 0.0:
+                side = 1.0 if float(cross.sum()) >= 0 else -1.0
+            depth = cross * side
+            f = int(depth.argmax())
+            if depth[f] < min_depth:
+                continue
+            normal = np.array([-chord[1], chord[0]]) / length * side
+            out.append((arc[i + 1 + f].copy(), float(depth[f]), normal))
+            stack.append((i, i + 1 + f))
+            stack.append((i + 1 + f, j))
+    return out
+
+
+def _edge_path(
+    gray: np.ndarray, m: np.ndarray, p0: np.ndarray, p1: np.ndarray
+) -> np.ndarray | None:
+    """两个凹口之间沿"看得见的交界线"走的切线（折线点 ``(n, 2) float``）；交界线不明显返回 ``None``。
+
+    两块石头叠在一起时真实的边界是上面那块的轮廓，是弯的，直线会把它鼓出来的部分划给另一块。
+    做法：把连线两侧 ``CONCAVE_PATH_HALF_WIDTH × 连线长`` 的带状区域重采样成"沿连线 t × 垂直偏移 o"
+    的网格，代价取灰度梯度的倒数（梯度大 = 交界线 = 便宜），石头外面代价极高；从 ``o=0`` 出发、到
+    ``o=0`` 结束，相邻两步偏移变化不超过 ``CONCAVE_PATH_SLOPE``，动态规划求代价最小的路径。
+    路径上的平均梯度不到石头内部梯度中位数的 ``CONCAVE_PATH_MIN_EDGE`` 倍时认为没有明显交界线。
+    """
+    seg = p1 - p0
+    length = float(np.hypot(*seg))
+    n = round(length)
+    if n < 8:
+        return None
+    half = max(4, round(CONCAVE_PATH_HALF_WIDTH * length))
+    u = seg / length
+    v = np.array([-u[1], u[0]])
+    # 只在带状区域的外接框上算梯度
+    corners = np.array([p0 + v * half, p0 - v * half, p1 + v * half, p1 - v * half])
+    x0 = max(0, int(corners[:, 0].min()) - 8)
+    y0 = max(0, int(corners[:, 1].min()) - 8)
+    x1 = min(gray.shape[1], int(corners[:, 0].max()) + 9)
+    y1 = min(gray.shape[0], int(corners[:, 1].max()) + 9)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    g = cv2.GaussianBlur(gray[y0:y1, x0:x1], (0, 0), CONCAVE_PATH_SIGMA).astype(np.float32)
+    mag = cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1))
+    sub_m = m[y0:y1, x0:x1]
+    inner = cv2.erode(sub_m, np.ones((13, 13), np.uint8)) > 0  # 离外轮廓 ≥ 6 像素的内部
+    if not inner.any():
+        return None
+    # 下限：表面完全均匀（合成图、过曝）时中位数接近 0，任何一点梯度都会被放大成"明显交界线"
+    base = max(float(np.median(mag[inner])), CONCAVE_PATH_MIN_BASE)
+    t = np.arange(n + 1, dtype=np.float32)[None, :]
+    o = np.arange(-half, half + 1, dtype=np.float32)[:, None]
+    xs = (p0[0] - x0 + u[0] * t + v[0] * o).astype(np.float32)
+    ys = (p0[1] - y0 + u[1] * t + v[1] * o).astype(np.float32)
+    edge = cv2.remap(mag, xs, ys, cv2.INTER_LINEAR, borderValue=0)
+    inside = cv2.remap(sub_m, xs, ys, cv2.INTER_NEAREST, borderValue=0) > 0
+    cost = 1.0 / (1.0 + edge / base)
+    cost[~inside] = 50.0
+    rows = 2 * half + 1
+    acc = np.full(rows, np.inf, np.float32)
+    acc[half] = 0.0
+    back = np.zeros((n + 1, rows), np.int8)
+    for k in range(1, n + 1):
+        best = np.full(rows, np.inf, np.float32)
+        arg = np.zeros(rows, np.int8)
+        for d in range(-CONCAVE_PATH_SLOPE, CONCAVE_PATH_SLOPE + 1):
+            shifted = np.full(rows, np.inf, np.float32)
+            if d > 0:
+                shifted[d:] = acc[: rows - d]
+            elif d < 0:
+                shifted[:d] = acc[-d:]
+            else:
+                shifted[:] = acc
+            shifted += 0.02 * abs(d)
+            better = shifted < best
+            best[better] = shifted[better]
+            arg[better] = d
+        acc = best + cost[:, k]
+        back[k] = arg
+    idx = half
+    offs = np.empty(n + 1, np.int64)
+    for k in range(n, -1, -1):
+        offs[k] = idx
+        idx -= int(back[k, idx])
+    steps = np.arange(n + 1)
+    # 只统计离外轮廓有一点距离的路径点：两端贴着外轮廓，那里的梯度本来就大，会虚高
+    away = (
+        cv2.remap(inner.astype(np.uint8), xs, ys, cv2.INTER_NEAREST, borderValue=0)[offs, steps] > 0
+    )
+    if int(away.sum()) < max(4, n // 4):
+        return None
+    strength = float(edge[offs, steps][away].mean()) / base
+    log.debug("凹口切线", extra={"edge_strength": round(strength, 2), "length": n})
+    if strength < CONCAVE_PATH_MIN_EDGE:
+        return None
+    off = (offs - half).astype(np.float64)
+    return np.stack([p0[0] + u[0] * steps + v[0] * off, p0[1] + u[1] * steps + v[1] * off], axis=1)
+
+
+def _concave_cut(
+    m: np.ndarray, min_piece: int, gray: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """在一个连通域上找一条"凹口对凹口"的切线并切开；找不到合格的切线返回 ``None``。
+
+    ``m`` 是 uint8 (0/255) 掩码，``gray`` 是同尺寸灰度图（给出时切线沿看得见的交界线走，见
+    ``_edge_path``；没有或交界线不明显时用直线）。判据见 ``split_concave_mask``。
+    """
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return None
+    cnt = max(contours, key=cv2.contourArea)
+    area = float(cv2.countNonZero(m))
+    if len(cnt) < 8 or area < 2 * min_piece:
+        return None
+    hull_idx = cv2.convexHull(cnt, returnPoints=False)
+    if hull_idx is None or len(hull_idx) < 3:
+        return None
+    eq_diam = math.sqrt(4.0 * area / math.pi)
+    min_depth = max(CONCAVE_MIN_DEPTH_PX, CONCAVE_MIN_DEPTH_RATIO * eq_diam)
+    notches = _find_notches(cnt[:, 0, :].astype(np.float64), hull_idx.ravel(), min_depth)
+    if len(notches) < 2:
+        return None
+    best: tuple[float, np.ndarray, np.ndarray] | None = None
+    for i in range(len(notches)):
+        for j in range(i + 1, len(notches)):
+            pi, di, vi = notches[i]
+            pj, dj, vj = notches[j]
+            seg = pj - pi
+            length = float(np.hypot(*seg))
+            if length < 2.0:
+                continue
+            u = seg / length
+            # 两个凹口要"面对面"：各自的凹入方向都大致指向对方
+            if float(vi @ u) < CONCAVE_FACING_COS or float(vj @ -u) < CONCAVE_FACING_COS:
+                continue
+            ratio = length / (length + di + dj)
+            if ratio > CONCAVE_MAX_CUT_RATIO or length > CONCAVE_MAX_CUT_DIAM * eq_diam:
+                continue
+            if best is None or ratio < best[0]:
+                best = (ratio, pi, pj)
+    if best is None:
+        return None
+    _, pi, pj = best
+    a_pt = (round(pi[0]), round(pi[1]))
+    b_pt = (round(pj[0]), round(pj[1]))
+    # 切线必须基本都在石头内部（穿过背景说明这两个凹口并不相对）
+    line = np.zeros_like(m)
+    cv2.line(line, a_pt, b_pt, 255, 1)
+    on_line = cv2.countNonZero(line)
+    if on_line == 0 or cv2.countNonZero(cv2.bitwise_and(line, m)) < CONCAVE_MIN_INSIDE * on_line:
+        return None
+    cut = m.copy()
+    if gray is None:
+        cv2.line(cut, a_pt, b_pt, 0, 3)
+    else:
+        # 有图像时必须看得见交界线才切：花生形 / 哑铃形的单块石头也有一对相对的凹口，但中间没有交界线
+        path = _edge_path(gray, m, pi, pj)
+        if path is None:
+            return None
+        cv2.polylines(cut, [np.rint(path).astype(np.int32)], False, 0, 3)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cut, connectivity=4, ltype=cv2.CV_32S)
+    piece_floor = max(float(min_piece), CONCAVE_MIN_PIECE_RATIO * area)
+    big = [k for k in range(1, int(n)) if int(stats[k, cv2.CC_STAT_AREA]) >= min_piece]
+    if len(big) != 2 or any(int(stats[k, cv2.CC_STAT_AREA]) < piece_floor for k in big):
+        return None
+    # 被切线抹掉的像素和切出来的小碎屑按最近的一块归属，保证两块的并集等于原掩码
+    seeds = np.where(np.isin(labels, big), 0, 255).astype(np.uint8)
+    _, nearest = cv2.distanceTransformWithLabels(
+        seeds, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    owner = np.zeros(int(nearest.max()) + 1, np.int32)
+    zero = seeds == 0
+    owner[nearest[zero]] = labels[zero]
+    full = owner[nearest]
+    fg = m > 0
+    return (full == big[0]) & fg, (full == big[1]) & fg
+
+
+def split_concave_mask(
+    roi_mask: np.ndarray,
+    *,
+    image: np.ndarray | None = None,
+    min_piece: int = 0,
+    max_parts: int = CONCAVE_MAX_PARTS,
+) -> list[np.ndarray] | None:
+    """按轮廓凹口把重叠 / 粘在一起的矿石切开（``split_touching_mask`` 靠"细腰"，这里靠"凹口"）。
+
+    两块石头叠在一起时连接处可以很宽（没有细腰），但外轮廓上一定有一对相对的凹口。做法：
+
+    1. 取外轮廓与凸包，在每条凸包边下面的轮廓弧上找凹口（``_find_notches``）；深度不小于
+       ``max(CONCAVE_MIN_DEPTH_PX, CONCAVE_MIN_DEPTH_RATIO × 等效直径)`` 的才算凹口；
+    2. 两两配对，要求：两个凹口面对面（凹入方向与连线夹角余弦 ≥ ``CONCAVE_FACING_COS``）；
+       切线相对凹口深度足够短（``长 / (长 + 两凹口深度) ≤ CONCAVE_MAX_CUT_RATIO``）且不超过
+       ``CONCAVE_MAX_CUT_DIAM × 等效直径``；切线基本都在石头内部；取比值最小的一对；
+    3. 切开：给了 ``image``（与掩码同尺寸的 RGB 图）时，切线在两个凹口之间沿看得见的交界线走
+       （``_edge_path``，上面那块石头鼓出来的部分不会被划给下面那块），找不到明显的交界线就不切
+       （花生形 / 哑铃形的单块石头有凹口但没有交界线）；没给 ``image`` 时走直线。
+       必须恰好得到两块，且每块面积 ≥ ``min_piece``、≥ ``CONCAVE_MIN_PIECE_RATIO`` × 被切那块的
+       面积（太小的是石头上的凸起，不是另一块石头）；
+    4. 对切出的每一块递归，最多 ``max_parts`` 块。
+
+    只有一个凹口（如月牙形、豆形的单块石头）不会被切。
+
+    Returns:
+        若干 bool 掩码（与输入同形状、互不重叠、并集 = 输入）；不可切返回 ``None``。
+
+    Raises:
+        ValueError: 掩码不是二维。
+    """
+    m = np.asarray(roi_mask)
+    if m.ndim != 2:
+        raise ValueError(f"roi_mask 必须是二维掩码，得到 shape={m.shape}")
+    # 补一圈 0：贴着 bbox 边的轮廓也能正常求凸包缺陷
+    work = cv2.copyMakeBorder((m > 0).astype(np.uint8) * 255, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    gray = None
+    if image is not None:
+        if image.shape[:2] != m.shape:
+            raise ValueError(f"image 尺寸 {image.shape[:2]} 与掩码 {m.shape} 不一致")
+        g = image if image.ndim == 2 else cv2.cvtColor(image[:, :, :3], cv2.COLOR_RGB2GRAY)
+        gray = cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_REPLICATE)
+    floor = max(int(min_piece), CONCAVE_MIN_PIECE_PX)
+    done: list[np.ndarray] = []
+    todo = [work]
+    while todo:
+        cur = todo.pop()
+        pair = None if len(done) + len(todo) + 2 > max_parts else _concave_cut(cur, floor, gray)
+        if pair is None:
+            done.append(cur > 0)
+        else:
+            todo.extend(p.astype(np.uint8) * 255 for p in pair)
+    if len(done) < 2:
+        return None
+    return [np.ascontiguousarray(p[1:-1, 1:-1]) for p in done]
+
+
 def _component_from_mask(
     mask: np.ndarray, x_off: int, y_off: int, label: int, split_from: int | None
 ) -> _Component:
@@ -392,7 +700,9 @@ def _component_from_mask(
 # --------------------------------------------------------------------------------------
 
 
-def _find_components(mask: np.ndarray, settings: CaptureSettings) -> list[_Component]:
+def _find_components(
+    mask: np.ndarray, settings: CaptureSettings, image: np.ndarray | None = None
+) -> list[_Component]:
     """连通域 + 面积过滤 + 可选拆粘连。
 
     面积过滤顺序：``min_area_px`` 在拆分之前（太小的不值得拆），``max_area_px`` 在拆分 **之后**
@@ -413,9 +723,14 @@ def _find_components(mask: np.ndarray, settings: CaptureSettings) -> list[_Compo
         if area < min_area:
             continue
         roi_mask = labels[y : y + h, x : x + w] == lbl
-        if settings.split_touching:
+        if settings.split_touching or settings.split_concave:
+            parts = None
             try:
-                parts = split_touching_mask(roi_mask, max_area=max_area)
+                if settings.split_touching:
+                    parts = split_touching_mask(roi_mask, max_area=max_area)
+                if parts is None and settings.split_concave:
+                    roi_img = None if image is None else image[y : y + h, x : x + w]
+                    parts = split_concave_mask(roi_mask, image=roi_img, min_piece=min_area)
             except cv2.error as exc:
                 log.warning(
                     "拆粘连失败，按单个连通域处理",
@@ -481,7 +796,8 @@ def _find_components_coarse(
         cx, cy, cw, ch, carea = (int(v) for v in stats[k])
         if carea * s * s < min_area:
             continue
-        if not settings.split_touching and raw_count[k] * s * s > oversize:
+        splitting = settings.split_touching or settings.split_concave
+        if not splitting and raw_count[k] * s * s > oversize:
             continue
         # 候选区域在原图上的范围（不含上下文）与 ROI（含上下文，夹在图内）
         ax0, ay0 = cx * s, cy * s
@@ -495,7 +811,7 @@ def _find_components_coarse(
         allow = np.zeros(mask.shape, np.uint8)
         allow[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = own[: ay1 - ay0, : ax1 - ax0]
         mask[allow == 0] = 0
-        comps = _find_components(mask, settings)
+        comps = _find_components(mask, settings, roi)
         top = 0
         for c in comps:
             bx, by, bw, bh = c.bbox
@@ -564,7 +880,7 @@ def segment(
             raise ValueError(f"图像宽度 {img_w} 与背景列数 {bg.width} 不一致，请重新学习背景")
         comps = _find_components_coarse(image, bg, settings, scale)
     else:
-        comps = _find_components(mask_from_distance(bg.distance(image), settings), settings)
+        comps = _find_components(mask_from_distance(bg.distance(image), settings), settings, image)
     margin = int(settings.margin_px)
 
     particles: list[Particle] = []
