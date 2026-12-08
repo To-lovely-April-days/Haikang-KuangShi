@@ -1346,3 +1346,13 @@ def test_to_rgb_rejects_short_buffer():
         hik._to_rgb(buf, 10, 4, 4, PIX_RGB8)
     with pytest.raises(CameraError, match="不支持的像素格式"):
         hik._to_rgb(buf, 10, 2, 2, 0x12345678)
+
+
+def test_resulting_line_rate_reads_node(world):
+    cam = new_cam(world)
+    assert cam.resulting_line_rate() is None  # 未连接
+    cam.open()
+    assert cam.resulting_line_rate() is None  # 这台假相机没有该节点
+    world.nodes["ResultingLineRate"] = _IntNode(15970, 0, 100000, 1)
+    assert cam.resulting_line_rate() == 15970.0
+    cam.close()

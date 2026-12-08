@@ -226,6 +226,22 @@ class ColumnBackground:
             self._lab_block = expand_lab_rows(self._lab, DISTANCE_CHUNK_ROWS)
         return lab_distance(image, self._lab_block)
 
+    def distance_at(self, image: np.ndarray, x0: int = 0, step: int = 1) -> np.ndarray:
+        """图像的一部分与对应列背景的 Lab 距离：``image`` 的第 ``j`` 列对应原图第 ``x0 + j * step`` 列。
+
+        供分割的"先粗后细"使用：``step > 1`` 是隔列抽样的缩小图，``step == 1`` 是原图上的一块 ROI。
+
+        Raises:
+            ValueError: 未学习，或列范围超出背景宽度。
+        """
+        self._require_ready()
+        assert self._lab is not None
+        _, w = _check_image(image)
+        cols = self._lab[:, int(x0) :: int(step)][:, :w]
+        if x0 < 0 or step < 1 or cols.shape[1] != w:
+            raise ValueError(f"列范围 x0={x0} step={step} w={w} 超出背景宽度 {self._lab.shape[1]}")
+        return lab_distance(image, cols)
+
     def row_rgb(self, x0: int, x1: int) -> np.ndarray:
         """列区间 ``[x0, x1)`` 的背景 RGB ``(x1 - x0, 3) uint8``；越界列取最近的有效列。"""
         self._require_ready()
@@ -347,6 +363,11 @@ class ColorBackground:
             row = np.broadcast_to(self._lab[None, :], (w, 3))
             self._lab_block = expand_lab_rows(row, DISTANCE_CHUNK_ROWS)
         return lab_distance(image, self._lab_block)
+
+    def distance_at(self, image: np.ndarray, x0: int = 0, step: int = 1) -> np.ndarray:
+        """同 ``ColumnBackground.distance_at``；固定颜色背景与列无关，``x0`` / ``step`` 不起作用。"""
+        _, w = _check_image(image)
+        return lab_distance(image, np.broadcast_to(self._lab[None, None, :], (1, w, 3)))
 
     def row_rgb(self, x0: int, x1: int) -> np.ndarray:
         """``(x1 - x0, 3) uint8``，全部为 ``bg_color``。"""

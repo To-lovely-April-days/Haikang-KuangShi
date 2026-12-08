@@ -44,7 +44,19 @@ async function apply(patch: Record<string, any>, okText = "已下发") {
   fill({ ...P.value, ...r.applied });
   toastWarnings(r.warnings);
   if (!r.warnings?.length) toast(okText);
+  refreshActualRate();
 }
+// 实际行频：设定值和相机真正跑出来的可能不同（曝光太长时相机会自己降行频）
+async function refreshActualRate() {
+  try {
+    const p = await get(`/cameras/${cameraId.value}/params`);
+    if (P.value) P.value.actual_line_rate_hz = p.actual_line_rate_hz;
+  } catch {
+    /* 读不到就不显示 */
+  }
+}
+const actualRate = computed<number | null>(() => P.value?.actual_line_rate_hz ?? null);
+const rateLow = computed(() => actualRate.value != null && !!P.value && actualRate.value < P.value.line_rate_hz * 0.98);
 async function send() {
   if (!changed.value.length) return;
   if (!(await confirm("下发相机参数", "确定把修改下发到相机吗？", { okText: "下发" }))) return;
@@ -145,7 +157,7 @@ const edgePx = computed(() => Math.min(500, Math.floor((P.value?.width ?? 4096) 
         </select>
       </label>
       <div class="field" style="font-size: 15px"><span>曝光时间 <small>µs</small></span><NumField title="曝光时间（微秒）" decimal :value="draft.exposure_us" :min="lim('exposure_us', [3, 10000])[0]" :max="lim('exposure_us', [3, 10000])[1]" @commit="(v) => (draft.exposure_us = v)" /></div>
-      <div class="field" style="font-size: 15px"><span>行频 <small>Hz</small></span><NumField title="行频（Hz）" :value="draft.line_rate_hz" :min="lim('line_rate_hz', [100, 9000])[0]" :max="lim('line_rate_hz', [100, 9000])[1]" @commit="(v) => (draft.line_rate_hz = v)" /></div>
+      <div class="field" style="font-size: 15px"><span>行频 <small>Hz</small><small v-if="actualRate != null" :style="rateLow ? 'color:#8c1d14;font-weight:700' : 'color:#4a5260'">　实际 {{ Math.round(actualRate) }}</small></span><NumField title="行频（Hz）" :value="draft.line_rate_hz" :min="lim('line_rate_hz', [100, 9000])[0]" :max="lim('line_rate_hz', [100, 9000])[1]" @commit="(v) => (draft.line_rate_hz = v)" /></div>
       <label class="field" style="font-size: 15px">
         <span>触发</span>
         <select v-model="draft.trigger" class="sel" style="width: 120px">

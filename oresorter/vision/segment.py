@@ -17,7 +17,10 @@
    越界部分 RGB 用背景填充、alpha=0；alpha 只对 **本连通域** 的像素为 255；
 6. 返回按 ``trailing_y``（尾沿行）升序，同行按 x 升序。
 
-性能：所有逐颗粒操作只在 bbox ROI 上进行，不对整图重复运算。
+性能：所有逐颗粒操作只在 bbox ROI 上进行，不对整图重复运算。大图（≥ ``COARSE_MIN_PIXELS``）走
+"先粗后细"：第 1 步先在每 ``COARSE_SCALE`` 个像素抽一个的缩小图上找出可能有矿石的区域，第 1~4 步只在
+这些区域的原图上做（见 ``_find_components_coarse``）。掩码、裁切图仍然是原分辨率，代价只与矿石面积有关，
+空皮带部分几乎不花时间。
 """
 
 from __future__ import annotations
@@ -53,6 +56,17 @@ SPLIT_SADDLE_RATIO = 0.7
 SPLIT_LOCAL_MAX_RADIUS_PX = 16
 """拆粘连：局部极大搜索窗口在原分辨率上允许的最大半径；更大时先按整数倍 max-pool 下采样再搜索，
 使代价与颗粒大小无关（椭圆核膨胀的代价 ∝ 半径²，半径 150 时单次已要 400 ms）。"""
+
+
+COARSE_SCALE = 4
+"""先粗后细：粗找阶段横竖各每隔多少像素抽一个。4 时粗找的像素数是原图的 1/16。"""
+
+COARSE_MIN_PIXELS = 512 * 1024
+"""像素数不小于它的图才走先粗后细；小图直接整幅处理（粗找的固定开销不划算）。"""
+
+COARSE_OVERSIZE_FACTOR = 2.0
+"""粗找时一个区域的前景估计面积超过 ``max_area_px`` 的这个倍数就直接丢弃（背景没取对时整幅画面
+都是"前景"，不值得再到原图上细算；留 2 倍余量是因为抽样估计的面积有误差）。开了拆粘连时不丢弃。"""
 
 
 @dataclass(slots=True)
@@ -430,16 +444,85 @@ def _find_components(mask: np.ndarray, settings: CaptureSettings) -> list[_Compo
     return out
 
 
+def _find_components_coarse(
+    image: np.ndarray, bg: Background, settings: CaptureSettings, scale: int
+) -> list[_Component]:
+    """先粗后细的连通域：缩小图上找候选区域 → 只在候选区域的原图上算掩码与连通域。
+
+    1. 隔 ``scale`` 抽样得到缩小图，按同一个 ``bg_threshold`` 得到粗掩码，再膨胀
+       ``ceil((erode + dilate) / scale) + 1`` 格，使它盖住原分辨率掩码可能出现的范围；
+    2. 粗掩码的每个连通域是一个候选区域：膨胀后面积折算回原图仍小于 ``min_area_px`` 的丢弃；
+       未膨胀的前景估计面积超过 ``COARSE_OVERSIZE_FACTOR × max_area_px`` 的丢弃（未开拆粘连时）；
+    3. 候选区域的外接框向外多取 ``erode + dilate + 1`` 像素（形态学需要的上下文）作为 ROI，在原图上算
+       距离 → 掩码，再与"本候选区域"相与（相邻候选区域的外接框可以重叠，但各算各的像素），
+       最后复用 ``_find_components``。
+
+    与整幅处理的差别：只有粗找时一个抽样点都没踩中的细碎前景（宽度不足 ``scale`` 像素的细丝、噪点）
+    会被忽略；它们本来也过不了腐蚀或 ``min_area_px``。
+    """
+    h, w = image.shape[:2]
+    s = int(scale)
+    # 最近邻缩小（尺寸向上取整）；比 numpy 隔行隔列切片再拷贝快一个量级
+    sub = cv2.resize(image, (-(-w // s), -(-h // s)), interpolation=cv2.INTER_NEAREST)
+    raw = cv2.compare(bg.distance_at(sub, 0, s), float(settings.bg_threshold), cv2.CMP_GT)
+    ctx = int(settings.erode_px) + int(settings.dilate_px)
+    r = -(-ctx // s) + 1
+    grown = cv2.dilate(raw, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8, ltype=cv2.CV_32S)
+    if n <= 1:
+        return []
+    raw_count = np.bincount(labels[raw > 0], minlength=int(n))
+    min_area = int(settings.min_area_px)
+    oversize = COARSE_OVERSIZE_FACTOR * float(settings.max_area_px)
+    pad = ctx + 1
+    out: list[_Component] = []
+    base = 0
+    for k in range(1, int(n)):
+        cx, cy, cw, ch, carea = (int(v) for v in stats[k])
+        if carea * s * s < min_area:
+            continue
+        if not settings.split_touching and raw_count[k] * s * s > oversize:
+            continue
+        # 候选区域在原图上的范围（不含上下文）与 ROI（含上下文，夹在图内）
+        ax0, ay0 = cx * s, cy * s
+        ax1, ay1 = min(w, (cx + cw) * s), min(h, (cy + ch) * s)
+        x0, y0 = max(0, ax0 - pad), max(0, ay0 - pad)
+        x1, y1 = min(w, ax1 + pad), min(h, ay1 + pad)
+        roi = np.ascontiguousarray(image[y0:y1, x0:x1])
+        mask = mask_from_distance(bg.distance_at(roi, x0, 1), settings)
+        own = (labels[cy : cy + ch, cx : cx + cw] == k).astype(np.uint8)
+        own = cv2.resize(own, (cw * s, ch * s), interpolation=cv2.INTER_NEAREST)
+        allow = np.zeros(mask.shape, np.uint8)
+        allow[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = own[: ay1 - ay0, : ax1 - ax0]
+        mask[allow == 0] = 0
+        comps = _find_components(mask, settings)
+        top = 0
+        for c in comps:
+            bx, by, bw, bh = c.bbox
+            top = max(top, c.label, c.split_from or 0)
+            c.bbox = (bx + x0, by + y0, bw, bh)
+            c.cx += x0
+            c.cy += y0
+            c.label += base
+            if c.split_from is not None:
+                c.split_from += base
+        base += top
+        out.extend(comps)
+    return out
+
+
 def _make_crop(image: np.ndarray, comp: _Component, bg: Background, margin: int) -> np.ndarray:
     """按 bbox 外扩 ``margin`` 裁切成 RGBA；越界部分 RGB 用背景填充、alpha=0；alpha 只含本连通域。"""
     img_h, img_w = image.shape[:2]
     x, y, w, h = comp.bbox
     x0, y0, x1, y1 = x - margin, y - margin, x + w + margin, y + h + margin
     crop = np.empty((h + 2 * margin, w + 2 * margin, 4), np.uint8)
-    crop[:, :, :3] = bg.row_rgb(x0, x1)[None, :, :]
     crop[:, :, 3] = 0
     sx0, sy0 = max(x0, 0), max(y0, 0)
     sx1, sy1 = min(x1, img_w), min(y1, img_h)
+    if (sx0, sy0, sx1, sy1) != (x0, y0, x1, y1):
+        # 只有裁切框越出图像时才需要先铺背景色（常见情况是整个框都在图内，省掉一次整块填充）
+        crop[:, :, :3] = bg.row_rgb(x0, x1)[None, :, :]
     if sx1 > sx0 and sy1 > sy0:
         crop[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0, :3] = image[sy0:sy1, sx0:sx1]
     crop[margin : margin + h, margin : margin + w, 3] = comp.mask.astype(np.uint8) * 255
@@ -450,6 +533,8 @@ def segment(
     image: np.ndarray,
     bg: Background | None,
     settings: CaptureSettings,
+    *,
+    coarse_scale: int | None = None,
 ) -> list[Particle]:
     """把一幅 RGB 图分割成矿石列表（流程见模块 docstring）。
 
@@ -458,6 +543,8 @@ def segment(
         bg: 背景模型；``settings.bg_mode == "color"`` 时可为 None（用 ``settings.bg_color``），
             ``column`` 模式必须给出已学习的 ``ColumnBackground``。
         settings: 采集设置（阈值、形态学、面积过滤、margin、分水岭）。
+        coarse_scale: 先粗后细的抽样间隔；``None`` = 自动（大图用 ``COARSE_SCALE``，小图整幅处理），
+            ``1`` = 强制整幅处理。
 
     Returns:
         按 ``trailing_y`` 升序（同值按 x 升序）的 ``Particle`` 列表；``extra["label"]`` 为连通域编号，
@@ -469,8 +556,15 @@ def segment(
     t0 = time.perf_counter()
     img_h, img_w = _check_rgb(image)
     bg = resolve_background(bg, settings)
-    mask = mask_from_distance(bg.distance(image), settings)
-    comps = _find_components(mask, settings)
+    scale = COARSE_SCALE if coarse_scale is None else int(coarse_scale)
+    if coarse_scale is None and img_h * img_w < COARSE_MIN_PIXELS:
+        scale = 1
+    if scale > 1:
+        if isinstance(bg, ColumnBackground) and bg.width != img_w:
+            raise ValueError(f"图像宽度 {img_w} 与背景列数 {bg.width} 不一致，请重新学习背景")
+        comps = _find_components_coarse(image, bg, settings, scale)
+    else:
+        comps = _find_components(mask_from_distance(bg.distance(image), settings), settings)
     margin = int(settings.margin_px)
 
     particles: list[Particle] = []

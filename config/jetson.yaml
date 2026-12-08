@@ -11,6 +11,10 @@ system:
   log_level: INFO
   log_json: true
   allow_power_actions: true
+pipeline:
+  # 一颗矿石最长能占多少行。行频 21500 时矿石比 9000 时高 2.4 倍（大块约 600 行），256 不够用。
+  # 注意：这一段保存在 data_dir/config.json 里，已经跑过的盒子改这里不生效，要改那个文件
+  overlap_lines: 768
 cameras:
   - id: 1
     name: 相机1

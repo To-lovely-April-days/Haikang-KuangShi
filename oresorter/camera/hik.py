@@ -67,6 +67,7 @@ NODE_EXPOSURE = "ExposureTime"  # 单位 µs
 NODE_AWB = "BalanceWhiteAuto"  # Off / Once / Continuous
 NODE_LINE_RATE_ENABLE = "AcquisitionLineRateEnable"
 NODE_LINE_RATE = "AcquisitionLineRate"  # Hz
+NODE_RESULTING_LINE_RATE = "ResultingLineRate"  # Hz，只读：相机实际能达到的行频
 NODE_TRIGGER_SELECTOR = "TriggerSelector"
 NODE_TRIGGER_MODE = "TriggerMode"
 NODE_TRIGGER_SOURCE = "TriggerSource"
@@ -489,6 +490,21 @@ class HikCamera(Camera):
             )
             self._params = CameraParams(**p.to_dict())
             return p
+
+    def resulting_line_rate(self) -> float | None:
+        with self._lock:
+            if not self.connected:
+                return None
+            for getter in (self._get_int, self._get_float):
+                try:
+                    v = float(getter(NODE_RESULTING_LINE_RATE))
+                except CameraDisconnected:
+                    return None
+                except CameraError:
+                    continue  # 节点类型不符 / 机型没有这个节点
+                if v > 0:
+                    return v
+            return None
 
     def set_params(self, p: CameraParams) -> CameraParams:
         with self._lock:

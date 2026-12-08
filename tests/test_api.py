@@ -1060,3 +1060,24 @@ def test_openapi_export_is_in_sync():
     ]
     assert section["name"] == "section" and section["schema"]["enum"] == list(PARAM_SECTIONS)
     assert set(PARAM_SECTIONS) == {"valve", "clean", "feed", "outputs", "blow", "capture"}
+
+
+def test_camera_exposure_must_fit_line_period(client):
+    """内触发时曝光不能长于一行的时间，否则相机会自己降低实际行频。"""
+    r = client.get(f"{API}/cameras/1/params")
+    assert r.status_code == 200 and "actual_line_rate_hz" in r.json()
+    # 行频 21500 → 一行 46.5 µs
+    r = client.put(f"{API}/cameras/1/params", json={"line_rate_hz": 21500, "exposure_us": 50})
+    assert r.status_code == 400 and err(r)["code"] == "PARAM_OUT_OF_RANGE"
+    assert "46.5" in err(r)["message"]
+    r = client.put(f"{API}/cameras/1/params", json={"line_rate_hz": 21500, "exposure_us": 30})
+    assert r.status_code == 200
+    # 只改曝光也按已保存的行频检查
+    r = client.put(f"{API}/cameras/1/params", json={"exposure_us": 47})
+    assert r.status_code == 400 and err(r)["code"] == "PARAM_OUT_OF_RANGE"
+    # 编码器触发时行频由编码器决定，不检查
+    r = client.put(f"{API}/cameras/1/params", json={"trigger": "encoder", "exposure_us": 47})
+    assert r.status_code == 200
+    # 没动曝光 / 行频 / 触发的请求不受旧组合影响
+    r = client.put(f"{API}/cameras/1/params", json={"start_px": 16})
+    assert r.status_code == 200

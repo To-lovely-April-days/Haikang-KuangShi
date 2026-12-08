@@ -46,6 +46,7 @@ from oresorter.config import (
     MAX_SENSOR_PX,
     MCU_SECTIONS,
     AppConfig,
+    CameraConfig,
     CaptureSettings,
     ConfigError,
     camera_limits,
@@ -723,9 +724,49 @@ class RuntimeService:
                 "runtime_chunk_lines": cam_cfg.runtime_chunk_lines,
                 "nozzles": cam_cfg.nozzles,
                 "limits": camera_limits(),
+                "actual_line_rate_hz": self._actual_line_rate(cam),
             }
         )
         return d
+
+    @staticmethod
+    def _actual_line_rate(cam: Camera) -> float | None:
+        """相机实际行频（读不到为 None）；读取失败不影响参数查询。"""
+        try:
+            v = cam.resulting_line_rate()
+        except CameraError:
+            return None
+        return None if v is None else round(float(v), 1)
+
+    @staticmethod
+    def _check_exposure_fits(before: CameraConfig, patch: dict[str, Any], camera_id: int) -> None:
+        """内触发时曝光时间必须短于一行的时间（1e6 / 行频 µs），否则相机会自己把实际行频降下来。
+
+        只在本次请求改了曝光 / 行频 / 触发时检查，已存在的旧组合不妨碍改别的参数。
+        """
+        if not any(k in patch for k in ("exposure_us", "line_rate_hz", "trigger")):
+            return
+        trigger = patch.get("trigger", before.trigger)
+        try:
+            exposure = float(patch.get("exposure_us", before.exposure_us))
+            rate = float(patch.get("line_rate_hz", before.line_rate_hz))
+        except (TypeError, ValueError):
+            return  # 类型不对交给后面的模型校验报错
+        if trigger != "internal" or rate <= 0:
+            return
+        line_us = 1e6 / rate
+        if exposure >= line_us:
+            raise ConfigError(
+                "PARAM_OUT_OF_RANGE",
+                f"曝光时间 {exposure:g} µs 超过了行频 {rate:g} Hz 下一行的时间 {line_us:.1f} µs，"
+                f"相机会自动降低实际行频。请把曝光改到 {int(line_us * 0.9)} µs 以下，或降低行频",
+                {
+                    "camera_id": camera_id,
+                    "errors": [
+                        {"field": "exposure_us", "value": exposure, "max": round(line_us, 1)}
+                    ],
+                },
+            )
 
     def update_camera_params(self, camera_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         """``PUT /cameras/{id}/params``：校验持久化 → 在线则下发相机 → 起止像素/offset 变化热更新喷头映射。"""
@@ -733,6 +774,7 @@ class RuntimeService:
         if not isinstance(patch, dict):
             raise ConfigError("VALIDATION", "请求体必须是对象", {"camera_id": camera_id})
         before = self.cfg.camera(camera_id)
+        self._check_exposure_fits(before, patch, camera_id)
         applied_cfg, warnings = self.ctx.config.update_camera(camera_id, patch)
         warnings = list(warnings)
         device_changed = any(k in patch for k in DEVICE_PARAM_FIELDS)

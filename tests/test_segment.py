@@ -633,3 +633,100 @@ def test_cli_main_accepts_logging_reserved_class_names(tmp_path: Path, capsys):
     capsys.readouterr()
     for cls in ("name", "msg", "args"):
         assert len(list((tmp_path / "s" / "samples" / cls).glob("*.png"))) == 1
+
+
+# --------------------------------------------------------------------------------------
+# 先粗后细（大图只在有矿石的区域做原分辨率分割）
+# --------------------------------------------------------------------------------------
+
+
+def _busy_image(h: int = 900, w: int = 2048, seed: int = 3) -> np.ndarray:
+    """蓝底 + 若干大小不一的椭圆"矿石" + 轻微噪声（含贴边、相邻、细小噪点）。"""
+    rng = np.random.default_rng(seed)
+    img = _canvas(h, w)
+    for _ in range(14):
+        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+        ax, ay = int(rng.integers(15, 120)), int(rng.integers(15, 120))
+        color = tuple(int(c) for c in rng.integers(120, 255, 3))
+        cv2.ellipse(img, (cx, cy), (ax, ay), float(rng.integers(0, 180)), 0, 360, color, -1)
+    for _ in range(40):  # 小噪点：过不了腐蚀 / 最小面积
+        x, y = int(rng.integers(0, w - 2)), int(rng.integers(0, h - 2))
+        img[y : y + 2, x : x + 2] = (255, 255, 255)
+    noise = rng.integers(-3, 4, img.shape, dtype=np.int16)
+    return np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+
+def _pkey(p: sg.Particle):
+    return (p.bbox, p.area)
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("mode", ["color", "column"])
+def test_coarse_to_fine_matches_full_frame(mode: str, split: bool):
+    img = _busy_image()
+    if mode == "column":
+        bg = ColumnBackground()
+        bg.learn([_canvas(64, img.shape[1])])
+        st = CaptureSettings(bg_mode="column", split_touching=split)
+    else:
+        bg, st = None, _settings(split_touching=split)
+    exact = sorted(sg.segment(img, bg, st, coarse_scale=1), key=_pkey)
+    fast = sorted(sg.segment(img, bg, st, coarse_scale=4), key=_pkey)
+    assert len(exact) >= 5
+    assert [_pkey(p) for p in fast] == [_pkey(p) for p in exact]
+    for a, b in zip(fast, exact, strict=True):
+        assert np.array_equal(a.crop_rgba, b.crop_rgba)
+        assert a.touches_top == b.touches_top and a.touches_bottom == b.touches_bottom
+        assert a.centroid_x == pytest.approx(b.centroid_x) and a.centroid_y == pytest.approx(
+            b.centroid_y
+        )
+    labels = [p.extra["label"] for p in fast]
+    assert len(set(labels)) == len(labels)  # 各候选区域的编号不能撞
+
+
+def test_coarse_auto_only_for_large_images(monkeypatch):
+    calls: list[int] = []
+    real = sg._find_components_coarse
+
+    def spy(image, bg, settings, scale):
+        calls.append(scale)
+        return real(image, bg, settings, scale)
+
+    monkeypatch.setattr(sg, "_find_components_coarse", spy)
+    small = _canvas(200, 400)
+    cv2.circle(small, (200, 100), 30, RED, -1)
+    assert len(sg.segment(small, None, _settings())) == 1 and calls == []
+    big = _canvas(512, 1024)
+    cv2.circle(big, (500, 250), 30, RED, -1)
+    assert len(sg.segment(big, None, _settings())) == 1 and calls == [sg.COARSE_SCALE]
+
+
+def test_coarse_skips_whole_frame_foreground():
+    """背景色没取对：整幅都是"前景"，粗找阶段直接丢弃，不再到原图上细算。"""
+    img = _canvas(600, 1024)
+    st = _settings(bg_color=[200, 200, 200], max_area_px=50_000)
+    assert sg.segment(img, None, st, coarse_scale=4) == []
+    assert sg.segment(img, None, st, coarse_scale=1) == []
+
+
+def test_coarse_column_background_width_mismatch():
+    bg = ColumnBackground()
+    bg.learn([_canvas(16, 512)])
+    with pytest.raises(ValueError, match="不一致"):
+        sg.segment(_canvas(600, 1024), bg, CaptureSettings(bg_mode="column"))
+
+
+def test_distance_at_matches_full_distance():
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 255, (40, 300, 3), dtype=np.uint8)
+    bg = ColumnBackground()
+    bg.learn([rng.integers(0, 255, (30, 300, 3), dtype=np.uint8)])
+    full = bg.distance(img)
+    assert np.allclose(bg.distance_at(np.ascontiguousarray(img[:, 50:120]), 50), full[:, 50:120])
+    assert np.allclose(bg.distance_at(np.ascontiguousarray(img[::4, ::4]), 0, 4), full[::4, ::4])
+    with pytest.raises(ValueError, match="超出背景宽度"):
+        bg.distance_at(np.ascontiguousarray(img[:, :100]), 250)
+    cb = ColorBackground(BLUE)
+    assert np.allclose(
+        cb.distance_at(np.ascontiguousarray(img[:, 7:90]), 7), cb.distance(img)[:, 7:90]
+    )

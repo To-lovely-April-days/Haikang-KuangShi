@@ -165,6 +165,14 @@ class Camera(ABC):
     def get_params(self) -> CameraParams:
         """从相机实时读取参数。"""
 
+    def resulting_line_rate(self) -> float | None:
+        """相机当前实际能达到的行频（Hz）；读不到 / 不支持返回 ``None``。
+
+        行频设定值与实际值可能不同：曝光时间比一行的时间还长时，相机会自己降低实际行频，
+        而设定值节点仍然读回原来的数。
+        """
+        return None
+
     @abstractmethod
     def set_params(self, p: CameraParams) -> CameraParams:
         """下发参数，返回相机实际接受的值（相机可能对齐步进）。"""
