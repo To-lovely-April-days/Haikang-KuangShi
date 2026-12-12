@@ -107,7 +107,7 @@ def test_connect_status_heartbeat_and_auto_push(make_link, server):
     assert st.reconnects == 0 and st.ack_timeouts == 0 and st.faults == []
     expected = P.params_from_config(lk.cfg)
     assert wait_for(lambda: all(server.model.params.get(k) == v for k, v in expected.items()))
-    assert server.model.reset_link_count >= 1
+    assert wait_for(lambda: server.model.reset_link_count >= 1)  # 参数之后隔一个帧间隔才发
     assert wait_for(lambda: lk.status.rtt_ms is not None and lk.status.rtt_ms < 200, 1.0)
     d = st.to_dict()
     assert d["connected"] is True and d["state"] == "stopped"
@@ -846,3 +846,71 @@ def test_boot_id_counting_up_is_not_a_reboot(link: SerialMcuLink, server):
     finally:
         stop.set()
         t.join(1.0)
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_bus_gating_keeps_frames_apart(tmp_path, baseline, gated):
+    """下位机处理一帧期间收到的字节会被它丢掉（简单固件的常见写法）。
+
+    主机等上一帧的应答回来再发下一帧时，下位机一个字节都不丢；不等（对照组）就会丢帧、靠重发补。
+    """
+    import select
+
+    master, slave = os.openpty()
+    model = McuModel()
+    stop = threading.Event()
+    tests_rx: list[int] = []
+    dropped = [0]
+
+    def mcu_side() -> None:
+        while not stop.is_set():
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                return
+            frames = P.FrameParser().feed(data)
+            time.sleep(0.003)  # 处理这一帧要 3 ms，期间到的数据全部丢掉
+            while select.select([master], [], [], 0)[0]:
+                dropped[0] += len(os.read(master, 4096))
+            dropped[0] += len(frames[1:])  # 一次只认一帧
+            for fr in frames[:1]:
+                result, payload = model.handle(fr.cmd, fr.payload)
+                if fr.cmd == P.Cmd.HEARTBEAT:
+                    os.write(master, P.encode_ack(fr, result, payload))
+                elif fr.cmd == P.Cmd.VALVE_TEST_SINGLE:
+                    tests_rx.append(fr.seq)
+                    os.write(master, P.encode_ack(fr, result))
+
+    t = threading.Thread(target=mcu_side, name="pty-mcu-naive")
+    t.start()
+    # 应答等待放宽到 1 s：测的是"等应答回来再发"，不让机器忙时的调度延迟影响结论
+    opts = dict(FAST, heartbeat_interval=0.004, heartbeat_timeout=2.0, ack_timeout=1.0)
+    opts.update(bus_reply_wait=1.0) if gated else opts.update(bus_reply_wait=0.0, frame_gap=0.0)
+    lk = SerialMcuLink(_basic_cfg(tmp_path), port=os.ttyname(slave), baudrate=_pty_baud(), **opts)
+    try:
+        lk.connect()
+        assert wait_for(lambda: lk.connected, 3.0)
+        dropped[0] = 0
+        n = 60 if gated else 300
+        for i in range(n):
+            try:
+                lk.valve_test_single(1 + i % 8)
+            except (McuTimeout, McuDisconnected):
+                assert not gated  # 对照组：连重发也被丢光了
+                break
+            if dropped[0] and not gated:
+                break
+        if gated:
+            assert dropped[0] == 0 and len(tests_rx) == n
+            assert lk.debug_counters()["bus_wait_expired"] == 0
+        else:
+            assert dropped[0] > 0
+    finally:
+        lk.close()
+        stop.set()
+        t.join(2.0)
+        os.close(master)
+        os.close(slave)

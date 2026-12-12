@@ -463,6 +463,8 @@ class SerialMcuLink(McuLink):
         backoff_max: float = 5.0,
         auto_push_params: bool = True,
         recv_timeout: float = 0.2,
+        bus_reply_wait: float = 0.01,
+        frame_gap: float = 0.001,
     ):
         super().__init__(cfg)
         self.port = port or cfg.system.mcu_serial_port
@@ -478,6 +480,8 @@ class SerialMcuLink(McuLink):
         self.backoff_max = float(backoff_max)
         self.auto_push_params = bool(auto_push_params)
         self.recv_timeout = float(recv_timeout)
+        self.bus_reply_wait = float(bus_reply_wait)
+        self.frame_gap = float(frame_gap)
 
         self._lock = threading.RLock()  # 保护连接句柄、等待者表、状态缓存与计数
         self._send_lock = threading.Lock()  # 串行化 SEQ 分配 + 写出
@@ -490,6 +494,12 @@ class SerialMcuLink(McuLink):
         self._conn: _Conn | None = None
         self._seq = 0
         self._waiters: dict[int, _Waiter] = {}
+        # 总线占用（协议 1.5：等应答期间不发别的帧）。以下三项只在持有 _send_lock 时改写
+        self._bus_idle = threading.Event()
+        self._bus_idle.set()
+        self._bus_deadline = 0.0  # 上一帧的应答最晚等到什么时候
+        self._bus_next_tx = 0.0  # 上一帧发完并留出帧间隔之后，最早什么时候能发下一帧
+        self._bus_wait_expired = 0
 
         self._ever_connected = False
         self._reconnects = 0
@@ -738,6 +748,7 @@ class SerialMcuLink(McuLink):
                 if data is None:
                     continue
                 for frame in parser.feed(data):
+                    self._bus_idle.set()  # 收到了应答，总线空出来了
                     self._log_frame("rx", frame.cmd, frame.seq, frame.payload)
                     self._dispatch(frame)
                 if parser.crc_errors != crc_seen:
@@ -971,6 +982,29 @@ class SerialMcuLink(McuLink):
             }
         )
 
+    def _bus_acquire(self) -> None:
+        """发送前等总线空闲：上一帧的应答回来（最长 ``bus_reply_wait``），并留出帧间隔。
+
+        调用方须持有 ``_send_lock``。不这样做的话，心跳和别的指令可能紧挨着发出去，下位机正在
+        处理 / 应答前一帧时收到后一帧，容易把后一帧丢掉（表现为指令偶尔要重发、动作卡顿）。
+        """
+        if not self._bus_idle.is_set():
+            remaining = self._bus_deadline - time.monotonic()
+            if remaining <= 0 or not self._bus_idle.wait(remaining):
+                self._bus_wait_expired += 1
+            self._bus_idle.set()
+        gap = self._bus_next_tx - time.monotonic()
+        if gap > 0:
+            time.sleep(gap)
+
+    def _bus_occupy(self, nbytes: int, *, expect_reply: bool) -> None:
+        """登记即将写出的一帧占用总线多久；须在写出 **之前** 调（应答可能在写函数返回前就到）。"""
+        t_end = time.monotonic() + nbytes * 10 / self.baudrate  # 每字节 10 位
+        self._bus_next_tx = t_end + self.frame_gap
+        if expect_reply:
+            self._bus_deadline = t_end + self.bus_reply_wait
+            self._bus_idle.clear()
+
     def _write(self, conn: _Conn, data: bytes) -> None:
         try:
             conn.tr.write(data)
@@ -1009,6 +1043,7 @@ class SerialMcuLink(McuLink):
         t0 = time.monotonic()
         waiter: _Waiter | None = None
         with self._send_lock:
+            self._bus_acquire()
             seq = self._alloc_seq()
             if payload is None:  # 心跳：时钟在这里取
                 payload = P.pack_heartbeat(host_ticks())
@@ -1021,6 +1056,7 @@ class SerialMcuLink(McuLink):
                 if need_ack:
                     waiter = _Waiter(seq, cmd)
                     self._waiters[seq] = waiter
+            self._bus_occupy(len(data), expect_reply=cmd != P.Cmd.EJECT)
             try:
                 self._write(conn, data)
             except McuDisconnected:
@@ -1047,6 +1083,8 @@ class SerialMcuLink(McuLink):
                     extra={"cmd": f"0x{cmd:02X}", "seq": seq, "attempt": attempt},
                 )
                 with self._send_lock:
+                    self._bus_acquire()
+                    self._bus_occupy(len(data), expect_reply=True)
                     self._write(conn, data)  # 失败直接抛 McuDisconnected
         finally:
             with self._lock:
@@ -1105,6 +1143,7 @@ class SerialMcuLink(McuLink):
         if not batch:
             return
         with self._send_lock:
+            self._bus_acquire()
             with self._lock:
                 conn = self._conn
                 offset, _, _ = self._sync_state()
@@ -1130,8 +1169,10 @@ class SerialMcuLink(McuLink):
                 payload = P.pack_eject(chunk)
                 frames.append(P.encode(P.Cmd.EJECT, payload, seq=seq))
                 self._log_frame("tx", P.Cmd.EJECT, seq, payload)
+            blob = b"".join(frames)
+            self._bus_occupy(len(blob), expect_reply=False)
             try:
-                self._write(conn, b"".join(frames))
+                self._write(conn, blob)
             except McuDisconnected:
                 self.eject_dropped_offline += len(batch)
                 return
@@ -1187,6 +1228,7 @@ class SerialMcuLink(McuLink):
                 "heartbeat_nack_result": self._hb_nack_result,
                 "backoff_s": self._backoff,
                 "late_acks": self._late_acks,
+                "bus_wait_expired": self._bus_wait_expired,
                 "crc_errors": self._crc_errors,
                 "hb_sent": self._hb_sent,
                 "status_recv": self._status_recv,

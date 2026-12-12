@@ -463,11 +463,18 @@ def valve_test_cycle_task(
         handle.set_progress(0.0, f"cycle {frm}-{to} @ {interval_ms}ms")
         if not mcu.supports(P.Cmd.VALVE_TEST_CYCLE):
             # 下位机没有循环检测指令：由主机按间隔逐个发单阀检测，效果一样
+            # 按固定节拍发（下一次的时刻 = 上一次的时刻 + 间隔），等应答花掉的时间不会累加到间隔里
+            period = interval_ms / 1000.0
             hole = frm
+            t_next = time.monotonic()
             while not handle.cancel_event.is_set():
                 mcu.valve_test_single(hole, duration_ms)
                 hole = frm if hole >= to else hole + 1
-                if handle.cancel_event.wait(interval_ms / 1000.0):
+                t_next += period
+                now = time.monotonic()
+                if t_next < now:  # 已经落后了：从现在重新起拍，不连发追赶
+                    t_next = now
+                if handle.cancel_event.wait(t_next - now):
                     break
             return {"stopped": True}
         mcu.valve_test_cycle(frm, to, interval_ms, duration_ms)
