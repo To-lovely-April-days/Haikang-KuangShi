@@ -468,7 +468,8 @@ def valve_test_cycle_task(
             hole = frm
             t_next = time.monotonic()
             while not handle.cancel_event.is_set():
-                mcu.valve_test_single(hole, duration_ms)
+                # 不等应答：应答偶尔坏一帧时不停顿，也不会重发让同一个阀多吹一次
+                mcu.valve_test_single(hole, duration_ms, wait_ack=False)
                 hole = frm if hole >= to else hole + 1
                 t_next += period
                 now = time.monotonic()

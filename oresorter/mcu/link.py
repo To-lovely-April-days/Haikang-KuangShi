@@ -239,10 +239,18 @@ class McuLink(ABC):
         """重连后/启动时全量下发配置中的下位机参数。"""
         return self.set_params(P.params_from_config(self.cfg))
 
-    def valve_test_single(self, hole: int, duration_ms: float | None = None) -> Ack:
-        """喷嘴 ``hole`` 立即吹一次；``duration_ms`` 缺省取 ``valve.test_blow``。"""
+    def valve_test_single(
+        self, hole: int, duration_ms: float | None = None, *, wait_ack: bool = True
+    ) -> Ack:
+        """喷嘴 ``hole`` 立即吹一次；``duration_ms`` 缺省取 ``valve.test_blow``。
+
+        ``wait_ack=False``：发出去就返回，不等应答、不重发（连续轮吹用：应答偶尔坏一帧时不停顿，
+        也不会因为重发让同一个阀多吹一次）。
+        """
         ticks = _ms_to_ticks(self.cfg.valve.test_blow if duration_ms is None else duration_ms)
-        return self.send(P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(hole, ticks))
+        return self.send(
+            P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(hole, ticks), need_ack=wait_ack
+        )
 
     def valve_test_cycle(
         self, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
@@ -494,6 +502,9 @@ class SerialMcuLink(McuLink):
         self._conn: _Conn | None = None
         self._seq = 0
         self._waiters: dict[int, _Waiter] = {}
+        self._unwaited: deque[int] = deque(
+            maxlen=64
+        )  # 不等应答就返回的帧的 SEQ（应答到了不算"迟到"）
         # 总线占用（协议 1.5：等应答期间不发别的帧）。以下三项只在持有 _send_lock 时改写
         self._bus_idle = threading.Event()
         self._bus_idle.set()
@@ -534,6 +545,7 @@ class SerialMcuLink(McuLink):
         self._skipped_unsupported = 0
         self._warn_short_status = True
         self._last_status_raw = b""  # 最近一帧 STATUS 的原始负载（调试页显示）
+        self._last_bad_frame = b""  # 最近一个校验不过的帧（调试用）
 
     # ---- 生命周期 ----
     def connect(self) -> None:
@@ -752,11 +764,17 @@ class SerialMcuLink(McuLink):
                     self._log_frame("rx", frame.cmd, frame.seq, frame.payload)
                     self._dispatch(frame)
                 if parser.crc_errors != crc_seen:
+                    self._bus_idle.set()  # 应答到了，只是校验不过；总线也空出来了
                     with self._lock:
                         self._crc_errors += parser.crc_errors - crc_seen
+                        self._last_bad_frame = parser.last_bad
                     log.warning(
                         "下位机帧 CRC 错误",
-                        extra={"crc_errors": parser.crc_errors, "resyncs": parser.resyncs},
+                        extra={
+                            "crc_errors": parser.crc_errors,
+                            "resyncs": parser.resyncs,
+                            "hex": parser.last_bad[:64].hex(" ").upper(),
+                        },
                     )
                     crc_seen = parser.crc_errors
 
@@ -878,7 +896,7 @@ class SerialMcuLink(McuLink):
                 w = None
             if w is not None:
                 del self._waiters[seq]
-            elif cmd != P.Report.STATUS:
+            elif cmd != P.Report.STATUS and seq not in self._unwaited:
                 self._late_acks += 1  # 重发超时后迟到的 ACK，或下位机多发
         if w is not None:
             w.result = result
@@ -1056,6 +1074,8 @@ class SerialMcuLink(McuLink):
                 if need_ack:
                     waiter = _Waiter(seq, cmd)
                     self._waiters[seq] = waiter
+                elif cmd not in (P.Cmd.HEARTBEAT, P.Cmd.EJECT):
+                    self._unwaited.append(seq)
             self._bus_occupy(len(data), expect_reply=cmd != P.Cmd.EJECT)
             try:
                 self._write(conn, data)
@@ -1254,6 +1274,7 @@ class SerialMcuLink(McuLink):
             "status_len": len(raw),
             "status_expect_len": 1 + _STATUS_SIZE,
             "status_hex": raw.hex(" ").upper(),
+            "last_bad_frame_hex": self._last_bad_frame[:64].hex(" ").upper(),
             "sync": {
                 "synced": offset is not None,
                 "samples": n,

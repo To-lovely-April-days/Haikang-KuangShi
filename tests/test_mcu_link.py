@@ -192,6 +192,22 @@ def test_corrupt_ack_is_discarded_and_retransmitted(link: SerialMcuLink, server)
     assert link.debug_counters()["crc_errors"] >= 1
 
 
+def test_valve_test_without_waiting_ack_ignores_bad_reply(link: SerialMcuLink, server):
+    """轮吹用的"不等应答"：应答坏了一帧不停顿、不重发（阀只吹一次），也不算迟到的应答。"""
+    n0 = len(server.model.valve_tests)
+    server.corrupt_next_ack()
+    t0 = time.monotonic()
+    ack = link.valve_test_single(3, 5, wait_ack=False)
+    assert ack.ok and time.monotonic() - t0 < link.ack_timeout
+    link.valve_test_single(4, 5, wait_ack=False)
+    assert wait_for(lambda: len(server.model.valve_tests) == n0 + 2)
+    assert wait_for(lambda: link.debug_counters()["crc_errors"] >= 1)
+    time.sleep(link.ack_timeout * 1.5)
+    assert len(server.model.valve_tests) == n0 + 2, "没有重发"
+    assert link.debug_counters()["late_acks"] == 0 and link.connected
+    assert link.debug_info()["last_bad_frame_hex"].startswith("AA 55 02")
+
+
 def test_ack_delay_beyond_timeout_retries(link: SerialMcuLink, server):
     server.ack_delay_s = 0.15
     ack = link.clean_now()

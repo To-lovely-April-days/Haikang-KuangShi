@@ -579,6 +579,7 @@ class FrameParser:
         self.header_errors = 0
         self.resyncs = 0
         self.bytes_dropped = 0
+        self.last_bad = b""  # 最近一个校验不过的帧的原始字节（排障用）
 
     def reset(self) -> None:
         """清空缓冲与计数器（重连后调用）。"""
@@ -632,6 +633,7 @@ class FrameParser:
             (crc_rx,) = struct.unpack_from("<H", buf, HEADER_LEN + length)
             if crc_calc != crc_rx:
                 self.crc_errors += 1
+                self.last_bad = bytes(buf[:total])
                 self._drop(len(SOF))
                 continue
             payload = bytes(buf[HEADER_LEN : HEADER_LEN + length])
