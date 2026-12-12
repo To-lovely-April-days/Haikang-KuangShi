@@ -16,6 +16,7 @@ from oresorter.api.schemas import (
     BackgroundLearnIn,
     BackgroundLearnOut,
     BackgroundOut,
+    BlowRangeIn,
     CameraOut,
     CameraParamsApplyOut,
     CameraParamsOut,
@@ -118,19 +119,33 @@ def capture_preview(request: Request, body: CapturePreviewIn) -> dict[str, Any]:
 @router.post("/valve/test/single", response_model=AcceptedOut)
 def valve_test_single(request: Request, body: ValveTestSingleIn) -> dict[str, Any]:
     """单阀检测；孔位范围见 ``limits.valve_test.hole``。"""
-    return get_runtime(request).valve_test_single(body.hole)
+    return get_runtime(request).valve_test_single(body.hole, body.duration_ms)
 
 
 @router.post("/valve/test/cycle", response_model=JobIdOut)
 def valve_test_cycle(request: Request, body: ValveTestCycleIn) -> dict[str, Any]:
     """循环检测（后台任务，可取消 / ``/valve/test/stop``）。"""
-    return get_runtime(request).valve_test_cycle(body.from_, body.to, body.interval_ms)
+    return get_runtime(request).valve_test_cycle(
+        body.from_, body.to, body.interval_ms, body.duration_ms
+    )
 
 
 @router.post("/valve/test/stop", response_model=StoppedOut)
 def valve_test_stop(request: Request, body: RequestIdBody | None = None) -> dict[str, Any]:
     """停止喷阀检测。"""
     return get_runtime(request).valve_test_stop()
+
+
+@router.get("/mcu/debug")
+def mcu_debug(request: Request) -> dict[str, Any]:
+    """吹气调试页：下位机状态、时钟同步、计数、最近收发的帧、喷阀参数。"""
+    return get_runtime(request).mcu_debug()
+
+
+@router.post("/mcu/debug/blow")
+def mcu_debug_blow(request: Request, body: BlowRangeIn) -> dict[str, Any]:
+    """手动吹气：第 first~last 号喷嘴各吹一次（只能在已停止时）。"""
+    return get_runtime(request).blow_range(body.first, body.last, body.duration_ms)
 
 
 @router.post("/valve/reset", response_model=ValveResetOut)

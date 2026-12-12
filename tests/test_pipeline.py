@@ -242,7 +242,14 @@ def test_process_frame_sync_path_nozzle_mapping_and_dropped(ctx: AppContext):
                 assert d.cls == "C" and d.reason == D.REASON_BLOW
                 x0, x1 = p.x_range
                 assert nm.global_span(x0, x1, 0) == (item.nozzle_first, item.nozzle_last)
-                assert item.line == p.trailing_line >= 0
+                assert p.trailing_line >= 0
+                # 开阀时刻 = 头部行的时刻 + 延时 − 提前量；时长覆盖到尾部行并加滞后量
+                clock, valve = pipe.sink.line_clock, ctx.cfg.valve
+                head = p.trailing_line - p.bbox[3] + 1
+                assert item.t_open == pytest.approx(
+                    clock.time_of(head) + valve.delay / 1000 - valve.lead / 1000
+                )
+                assert valve.min_blow / 1000 <= item.duration <= valve.max_blow / 1000
                 assert (
                     item.nozzle_first <= nm.pixel_to_nozzle(int(p.centroid_x)) <= item.nozzle_last
                 )

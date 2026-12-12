@@ -362,6 +362,48 @@
         "title": "BackupIn",
         "type": "object"
       },
+      "BlowRangeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "first": {
+            "title": "First",
+            "type": "integer"
+          },
+          "last": {
+            "title": "Last",
+            "type": "integer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "first",
+          "last"
+        ],
+        "title": "BlowRangeIn",
+        "type": "object"
+      },
       "CameraDiagOut": {
         "additionalProperties": true,
         "properties": {
@@ -2311,6 +2353,17 @@
       "ValveTestCycleIn": {
         "additionalProperties": false,
         "properties": {
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
           "from": {
             "title": "From",
             "type": "integer"
@@ -2347,6 +2400,17 @@
       "ValveTestSingleIn": {
         "additionalProperties": false,
         "properties": {
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
           "hole": {
             "title": "Hole",
             "type": "integer"
@@ -3225,6 +3289,74 @@
         "summary": "Cancel Job",
         "tags": [
           "models"
+        ]
+      }
+    },
+    "/api/v1/mcu/debug": {
+      "get": {
+        "description": "吹气调试页：下位机状态、时钟同步、计数、最近收发的帧、喷阀参数。",
+        "operationId": "mcu_debug_api_v1_mcu_debug_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mcu Debug Api V1 Mcu Debug Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Mcu Debug",
+        "tags": [
+          "camera"
+        ]
+      }
+    },
+    "/api/v1/mcu/debug/blow": {
+      "post": {
+        "description": "手动吹气：第 first~last 号喷嘴各吹一次（只能在已停止时）。",
+        "operationId": "mcu_debug_blow_api_v1_mcu_debug_blow_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlowRangeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mcu Debug Blow Api V1 Mcu Debug Blow Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mcu Debug Blow",
+        "tags": [
+          "camera"
         ]
       }
     },

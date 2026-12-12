@@ -52,12 +52,31 @@ class StrictModel(BaseModel):
 
 
 class ValveParams(StrictModel):
-    """喷阀参数 → 下位机。单位待定（docs/04 TBD）。"""
+    """喷阀参数（docs/04 v0.2）。
 
-    open_time: int = Field(255, ge=0, le=255, description="开阀时间")
-    hold: int = Field(255, ge=0, le=255, description="阀门维持")
-    reblow: int = Field(20, ge=0, le=50, description="阀门重吹")
-    delay: int = Field(376, ge=0, le=800, description="相机到喷阀的延时")
+    ``open_time / hold / reblow / max_blow`` 下发下位机（前三项的硬件含义待下位机一方确认）；
+    ``delay / lead / lag / min_blow / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
+    """
+
+    open_time: int = Field(255, ge=0, le=255, description="开阀时间（下位机驱动参数）")
+    hold: int = Field(255, ge=0, le=255, description="阀门维持（下位机驱动参数）")
+    reblow: int = Field(20, ge=0, le=50, description="阀门重吹（下位机驱动参数）")
+    delay: int = Field(376, ge=0, le=800, description="物料从相机扫描线到喷嘴的时间（ms）")
+    lead: float = Field(3.0, ge=0, le=50, description="开阀提前量（ms），补偿电磁阀开启响应")
+    lag: float = Field(2.0, ge=0, le=50, description="关阀滞后量（ms）")
+    min_blow: float = Field(5.0, ge=0.1, le=200, description="最短吹气时间（ms）")
+    max_blow: float = Field(200.0, ge=1, le=500, description="单次开阀时长上限（ms），下发下位机")
+    test_blow: float = Field(
+        20.0, ge=0.1, le=500, description="喷阀检测 / 手动吹气的开阀时长（ms）"
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> ValveParams:
+        if self.min_blow > self.max_blow:
+            raise ValueError(f"min_blow({self.min_blow}) 不能大于 max_blow({self.max_blow})")
+        if self.test_blow > self.max_blow:
+            raise ValueError(f"test_blow({self.test_blow}) 不能大于 max_blow({self.max_blow})")
+        return self
 
 
 class ValveTestParams(StrictModel):
@@ -263,9 +282,15 @@ class SystemConfig(StrictModel):
     data_dir: Path = Path("/data/oresorter")
     api_host: str = "0.0.0.0"
     api_port: int = Field(8000, ge=1, le=65535)
-    mcu_kind: Literal["tcp", "mock"] = "tcp"
-    mcu_host: str = "192.168.1.30"
-    mcu_port: int = Field(5000, ge=1, le=65535)
+    mcu_kind: Literal["serial", "mock"] = "serial"
+    mcu_serial_port: str = Field(
+        "/dev/ttyUSB0", description="下位机串口设备（USB 转 RS422 / RS485）"
+    )
+    mcu_baudrate: Literal[115200, 230400, 460800, 921600] = 921600
+    mcu_profile: Literal["full", "basic"] = Field(
+        "full",
+        description="下位机实现了哪些指令：full = 全部；basic = 只有心跳、喷阀、单阀检测（其余指令主机不发）",
+    )
     auto_run_on_boot: bool = True
     preview_max_fps: int = Field(10, ge=1, le=15)
     preview_jpeg_quality: int = Field(70, ge=10, le=100)

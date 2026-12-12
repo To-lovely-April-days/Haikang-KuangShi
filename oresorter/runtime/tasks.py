@@ -21,6 +21,7 @@ import yaml
 from oresorter.data.samples import StoreError
 from oresorter.fsutil import atomic_write_text, ensure_dir, read_json
 from oresorter.log import get_logger
+from oresorter.mcu import protocol as P
 from oresorter.mcu.link import McuError
 from oresorter.ml.train import TrainError
 from oresorter.runtime.jobs import JobCancelled, JobConflict, JobHandle
@@ -452,13 +453,24 @@ def backup_task(ctx: AppContext, src: int, dst: int, overwrite: bool) -> TaskFn:
     return fn
 
 
-def valve_test_cycle_task(ctx: AppContext, frm: int, to: int, interval_ms: int) -> TaskFn:
+def valve_test_cycle_task(
+    ctx: AppContext, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
+) -> TaskFn:
     """喷阀循环检测：下发 VALVE_TEST_CYCLE，等待取消，结束时下发 VALVE_TEST_STOP。"""
 
     def fn(handle: JobHandle) -> dict[str, Any]:
         mcu = ctx.mcu
-        mcu.valve_test_cycle(frm, to, interval_ms)
         handle.set_progress(0.0, f"cycle {frm}-{to} @ {interval_ms}ms")
+        if not mcu.supports(P.Cmd.VALVE_TEST_CYCLE):
+            # 下位机没有循环检测指令：由主机按间隔逐个发单阀检测，效果一样
+            hole = frm
+            while not handle.cancel_event.is_set():
+                mcu.valve_test_single(hole, duration_ms)
+                hole = frm if hole >= to else hole + 1
+                if handle.cancel_event.wait(interval_ms / 1000.0):
+                    break
+            return {"stopped": True}
+        mcu.valve_test_cycle(frm, to, interval_ms, duration_ms)
         try:
             while not handle.cancel_event.wait(0.2):
                 pass

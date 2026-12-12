@@ -69,7 +69,7 @@ async function toggle(key: string, label: string) {
           <div class="field"><span>阀门重吹 <small>{{ L.valve.reblow[0] }}~{{ L.valve.reblow[1] }}</small></span><NumField title="阀门重吹" :value="P.valve.reblow" :min="L.valve.reblow[0]" :max="L.valve.reblow[1]" @commit="(v) => save('valve', { reblow: v })" /></div>
         </section>
         <section class="panel" style="flex: 1; display: flex; flex-direction: column; gap: 10px">
-          <h2 class="ptitle">延时 <span class="hint">相机到喷阀，{{ L.valve.delay[0] }}~{{ L.valve.delay[1] }}</span></h2>
+          <h2 class="ptitle">延时 <span class="hint">相机到喷嘴的时间，毫秒，{{ L.valve.delay[0] }}~{{ L.valve.delay[1] }}</span></h2>
           <div style="display: flex; justify-content: center; margin-top: 8px">
             <Stepper big title="延时" :value="P.valve.delay" :min="L.valve.delay[0]" :max="L.valve.delay[1]" @commit="(v) => save('valve', { delay: v })" />
           </div>

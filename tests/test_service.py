@@ -27,7 +27,7 @@ from oresorter.data.store import ModelStore
 from oresorter.fsutil import atomic_write_json, read_json
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import McuNack
-from oresorter.mcu.mock import MockMcuServer
+from oresorter.mcu.mock import MockMcuServer, SocketTransport
 from oresorter.ml import train as T
 from oresorter.ml.train import TrainError
 from oresorter.runtime import service as SVC
@@ -196,7 +196,7 @@ def test_start_requires_deployed_model(ctx: AppContext):
     err = ei.value
     assert err.code == "CONFLICT" and S.NO_MODEL_DEPLOYED in err.reasons
     assert err.detail["reasons"] == [S.NO_MODEL_DEPLOYED] and err.detail["state"] == "stopped"
-    assert ctx.run_state == "stopped" and ctx.mcu.model.sync_count == 0  # type: ignore[attr-defined]
+    assert ctx.run_state == "stopped" and ctx.mcu.model.state == P.McuState.STOPPED  # type: ignore[attr-defined]
     # pause 在 stopped 非法；stop 幂等
     with pytest.raises(IllegalTransition):
         svc.pause()
@@ -241,7 +241,6 @@ def test_deploy_then_run_pause_stop(ctx: AppContext, trained_model_dir: Path, ev
     out = svc.start()
     assert out == {"run_state": "running", "mcu_ack": True}
     assert ctx.run_state == "running" and model.state == P.McuState.RUNNING
-    assert model.sync_count >= 1, "RUN 前先 SYNC"
     assert ctx.pipeline is not None and ctx.pipeline.running and ctx.pipeline.blow_enabled
     wait_until(lambda: ctx.pipeline.stats()["chunks"] >= 2, timeout=15)
     assert svc.start() == {"run_state": "running", "mcu_ack": True}, "幂等"
@@ -279,10 +278,8 @@ def test_deploy_then_run_pause_stop(ctx: AppContext, trained_model_dir: Path, ev
             "reasons": [S.ALREADY_RUNNING],
         }
     assert model.state == P.McuState.PAUSED and ctx.jobs.running(JobType.valve_test) is None
-    sync_before = model.sync_count
     assert svc.start() == {"run_state": "running", "mcu_ack": True}
     assert model.state == P.McuState.RUNNING and pipe.blow_enabled is True
-    assert model.sync_count == sync_before, "paused → running 不再 SYNC"
     stats = svc.run_stats()
     assert "since_start" in stats and stats["since_start"]["chunks_total"] >= 2
     assert set(stats["since_start"]) >= {"particles_total", "blown_total", "per_class_total"}
@@ -337,10 +334,12 @@ def test_update_params_mcu_sync_and_offline(ctx: AppContext, events: list[dict])
     assert params["limits"]["valve"]["open_time"] == [0, 255]
     assert params["limits"]["valve_test"]["hole"] == [1, 64]
 
-    out = svc.update_params("valve", {"open_time": 100, "delay": 300})
+    out = svc.update_params("valve", {"open_time": 100, "delay": 300, "max_blow": 150})
     assert out["applied"]["open_time"] == 100 and out["applied"]["delay"] == 300
     assert out["mcu_ack"] is True and out["warnings"] == []
-    assert model.params[P.ParamId.VALVE_OPEN_TIME] == 100 and model.params[P.ParamId.DELAY] == 300
+    assert model.params[P.ParamId.VALVE_OPEN_TIME] == 100
+    assert model.params[P.ParamId.MAX_BLOW] == 1500, "max_blow 150 ms → 下位机单位 0.1 ms"
+    assert ctx.cfg.valve.delay == 300, "延时只在算力盒上用，不下发"
     sync = [e["data"] for e in events if e["type"] == "param_sync"]
     assert sync[-1] == {"section": "valve", "mcu_ack": True, "error": None}
     assert read_json(ctx.data_dir / "config.json")["valve"]["open_time"] == 100
@@ -405,7 +404,7 @@ def test_valve_test_and_cycle_job(ctx: AppContext):
     with pytest.raises(ConfigError):
         svc.valve_test_single(65)
     assert svc.valve_test_single(5) == {"accepted": True}
-    assert ("single", (5,)) in model.valve_tests
+    assert ("single", (5, 200)) in model.valve_tests
     assert ctx.cfg.valve_test.hole == 5
 
     with pytest.raises(ConfigError):
@@ -532,7 +531,7 @@ def test_capture_from_paused_resumes_sort_pipeline_on_same_line_axis(
     sort_pipe = deployed.pipeline
     assert sort_pipe is not None and sort_pipe.running
     line_before = sort_pipe.latest_frame.line_start
-    assert line_before > 0 and model.sync_count == 1
+    assert line_before > 0
     resets: list[int] = []
     orig_reset = cam.reset_line_counter
     monkeypatch.setattr(cam, "reset_line_counter", lambda: (resets.append(1), orig_reset()))
@@ -545,13 +544,13 @@ def test_capture_from_paused_resumes_sort_pipeline_on_same_line_axis(
     new_pipe = deployed.pipeline
     assert new_pipe is not None and new_pipe is not sort_pipe and new_pipe.mode == "sort"
     assert new_pipe.running and new_pipe.blow_enabled is False
-    assert resets == [] and model.sync_count == 1, "恢复流水线：不重置行号、不 SYNC"
+    assert resets == [], "恢复流水线：不重置行号"
     wait_until(lambda: new_pipe.latest_frame is not None, timeout=5)
     assert new_pipe.latest_frame.line_start > line_before, "行号续用同一时间轴"
 
     rx_before = model.eject_rx
     assert svc.start()["run_state"] == "running" and new_pipe.blow_enabled is True
-    assert resets == [] and model.sync_count == 1, "paused → running 也不 SYNC / 不重置"
+    assert resets == [], "paused → running 也不重置"
     wait_until(lambda: model.eject_rx > rx_before, timeout=15)
     assert new_pipe.latest_frame.line_start > line_before
     svc.stop()
@@ -782,7 +781,7 @@ def test_start_failure_reasons_are_specific(deployed: AppContext, monkeypatch: p
         svc.start()
     assert ai.value.status == 409 and ai.value.detail["reasons"] == [SVC.BACKGROUND_NOT_LEARNED]
     assert ai.value.detail["camera_id"] == 1 and "背景" in ai.value.message
-    assert model.sync_count == 0, "背景预检在 SYNC 之前"
+    assert model.state == P.McuState.STOPPED, "背景预检不过就不发 RUN"
     assert deployed.run_state == "stopped" and deployed.pipeline is None
     with deployed.suppress_param_sync():
         deployed.config.update("capture", {"bg_mode": "color"})
@@ -840,17 +839,19 @@ def test_deploy_and_train_are_mutually_exclusive_per_model(
         wait_job(ctx, backup_job.job_id, 5)
 
 
-def test_auto_run_on_boot_waits_for_tcp_mcu(tmp_path: Path, trained_model_dir: Path):
-    """真机形态：TCP 下位机开机后几百毫秒才连上 → 先 fault（MCU_DISCONNECTED），恢复后仍要自动运行。"""
+def test_auto_run_on_boot_waits_for_serial_mcu(tmp_path: Path, trained_model_dir: Path):
+    """真机形态：下位机开机后几百毫秒才开始应答 → 先 fault（MCU_DISCONNECTED），恢复后仍要自动运行。"""
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
     cfg = svc_cfg(tmp_path, **{"system.auto_run_on_boot": True})
     data = cfg.model_dump(mode="json")
-    data["system"].update(mcu_kind="tcp", mcu_host="127.0.0.1", mcu_port=port)
+    data["system"].update(mcu_kind="serial", mcu_serial_port="/nonexistent")
     cfg = AppConfig.model_validate(data)
     c = build_ctx(cfg, trained_model_dir, deployed=True)
+    # 用回环传输代替真实串口
+    c.mcu._transport_factory = lambda: SocketTransport("127.0.0.1", port)  # type: ignore[attr-defined]
     server = MockMcuServer(host="127.0.0.1", port=port)
     c.start()
     try:
@@ -861,7 +862,7 @@ def test_auto_run_on_boot_waits_for_tcp_mcu(tmp_path: Path, trained_model_dir: P
         server.start()
         wait_until(lambda: c.mcu.connected, timeout=10)
         wait_until(lambda: c.run_state == "running", timeout=10)
-        assert server.model.sync_count >= 1 and server.model.state == P.McuState.RUNNING
+        assert server.model.state == P.McuState.RUNNING
         assert c.faults.active() == [] and c._auto_run_deadline is None
         wait_until(lambda: c.pipeline is not None and c.pipeline.stats()["chunks"] >= 1, timeout=10)
     finally:
@@ -1123,3 +1124,27 @@ def test_pipeline_derived_faults_are_clearable(ctx: AppContext):
     out = ctx.runtime.stop()
     assert not ctx.faults.has(PIPELINE_ERROR_FAULT) and not ctx.faults.has(timeout_code)
     assert out["run_state"] in {"fault", "stopped"} and ctx.run_state == "stopped"
+
+
+def test_valve_cycle_falls_back_to_singles_on_basic_firmware(tmp_path: Path):
+    """下位机没有循环检测指令（mcu_profile = basic）：由主机按间隔逐个发单阀检测。"""
+    cfg = svc_cfg(tmp_path, **{"system.mcu_profile": "basic"})
+    c = build_ctx(cfg)
+    c.start()
+    try:
+        svc = c.runtime
+        model = c.mcu.model  # type: ignore[attr-defined]
+        job_id = svc.valve_test_cycle(3, 5, 20, 4.0)["job_id"]
+        wait_until(lambda: len(model.valve_tests) >= 5, timeout=5)
+        svc.valve_test_stop()
+        wait_job(c, job_id, 5)
+        holes = [args[0] for kind, args in model.valve_tests if kind == "single"]
+        assert holes[:5] == [3, 4, 5, 3, 4], "到头后回到起始喷嘴"
+        assert all(args[1] == 40 for kind, args in model.valve_tests if kind == "single")
+        assert not [
+            k for k, _ in model.valve_tests if k in ("cycle", "stop")
+        ], "没发下位机不认识的指令"
+        # 运行 / 停止照常走（RUN、STOP 不会真的发出去）
+        assert c.mcu.run().ok and model.state == P.McuState.STOPPED
+    finally:
+        c.stop()

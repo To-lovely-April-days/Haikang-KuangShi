@@ -312,7 +312,7 @@ def test_main_returns_1_on_bad_args_without_running(soak, tmp_path: Path, capsys
 def test_build_config_forces_mock_and_speed(soak, tmp_path: Path):
     cfg_path = write_cfg(tmp_path)
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    data["system"]["mcu_kind"] = "tcp"
+    data["system"]["mcu_kind"] = "serial"
     data["system"]["auto_run_on_boot"] = True
     data["capture"] = {"bg_mode": "column"}
     cfg_path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")

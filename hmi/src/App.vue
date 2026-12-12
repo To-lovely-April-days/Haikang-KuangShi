@@ -86,6 +86,7 @@ const NAV = [
   { to: "/samples", label: "图像", icon: "M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 5" },
   { to: "/adjust", label: "调整", icon: "M6 4v16M12 4v16M18 4v16M4 9h4M10 15h4M16 8h4" },
   { to: "/camera", label: "功能", icon: "M3 7h13v10H3zM16 10l5-3v10l-5-3" },
+  { to: "/blow", label: "吹气调试", icon: "M3 8h10a3 3 0 10-3-3M3 12h15a3 3 0 11-3 3M3 16h6" },
   { to: "/advanced", label: "高级设置", icon: "M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" },
 ];
 </script>

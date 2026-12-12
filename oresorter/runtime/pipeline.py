@@ -19,7 +19,7 @@
 
 行号时间轴（docs/01 §5.5）：``start()`` **不会** 自行重置相机行号；SYNC + ``reset_line_counter`` 只在
 ``RuntimeService.start()``（stopped → running）一处完成，采样结束恢复分选流水线等场合以
-``start(reset_lines=False)``（缺省）续用原行号，保证 ``EjectItem.line`` 与下位机编码器同一零点。
+``start(reset_lines=False)``（缺省）续用原行号。喷阀指令按时间下发（行号经 ``LineClock`` 换成时刻），不依赖行号零点。
 
 ``process_frame(frame)`` 是不起线程的同步路径（push → segment → sink），供测试与 ``cli replay`` 复用。
 """
@@ -36,11 +36,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 import numpy as np
 
 from oresorter.camera.base import Camera, CameraDisconnected, CameraError, Frame
-from oresorter.config import BlowParams, CaptureSettings
+from oresorter.config import BlowParams, CaptureSettings, ValveParams
 from oresorter.data.samples import SampleRepo, StoreError
 from oresorter.log import get_logger
 from oresorter.mcu.link import EjectItem, McuError
-from oresorter.runtime.decision import Decision, decide_batch, eject_items_counted
+from oresorter.runtime.decision import Decision, LineClock, decide_batch, eject_items_counted
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor_batch
@@ -162,6 +162,8 @@ class ClassifySink:
         classifier: 已部署的分类器；None 时全部颗粒 ``reason=no_classifier``、不吹。
         nozzle_map: 该相机的喷头映射。
         blow: 吹气参数。
+        valve: 取当前喷阀参数的函数（延时 / 提前量等可在运行中改，每块取一次）。
+        line_rate_hz: 相机标称行频，行时钟起步用。
         offset_x: 相机 ``offset_x``（图像列号 + offset_x = 传感器坐标）。
         expand: 喷头区间向两侧各扩展个数。
         max_area_px: 粒度归一化面积上限（``capture.max_area_px``）。
@@ -175,6 +177,8 @@ class ClassifySink:
         nozzle_map: NozzleMap,
         *,
         blow: BlowParams,
+        valve: Callable[[], ValveParams],
+        line_rate_hz: float,
         offset_x: int,
         expand: int = 0,
         max_area_px: int,
@@ -189,6 +193,8 @@ class ClassifySink:
         self._classifier = classifier
         self._nozzle_map = nozzle_map
         self._blow = blow
+        self._valve = valve
+        self.line_clock = LineClock(line_rate_hz)
         self._offset_x = int(offset_x)
         self._expand = int(expand)
         self._max_area_px = int(max_area_px)
@@ -261,6 +267,7 @@ class ClassifySink:
             max_area_px = self._max_area_px
             enabled = self._blow_enabled
             blow_truncated = self._blow_truncated
+        self.line_clock.update(frame)  # 每块都喂，哪怕这一块没有颗粒
         n = len(particles)
         if n == 0:
             return SinkResult(decisions=[])
@@ -301,7 +308,13 @@ class ClassifySink:
         if not enabled:
             return SinkResult(n_particles=n, per_class=dict(per_class), decisions=decisions)
         items, skipped = eject_items_counted(
-            particles, decisions, nozzle_map, offset_x=offset_x, expand=expand
+            particles,
+            decisions,
+            nozzle_map,
+            offset_x=offset_x,
+            line_time=self.line_clock.time_of,
+            valve=self._valve(),
+            expand=expand,
         )
         blown = sum(1 for d in decisions if d.blow)
         return SinkResult(
@@ -475,6 +488,8 @@ class Pipeline:
                 ctx.classifier,
                 self.nozzle_map,
                 blow=cfg.blow,
+                valve=lambda: ctx.cfg.valve,
+                line_rate_hz=self.cam_cfg.line_rate_hz,
                 offset_x=self.cam_cfg.offset_x,
                 expand=pcfg.nozzle_expand,
                 max_area_px=cfg.capture.max_area_px,
@@ -986,6 +1001,7 @@ class Pipeline:
         )
         if isinstance(self.sink, ClassifySink):
             d["predict_errors"] = self.sink.predict_errors
+            d["line_rate_est"] = round(self.sink.line_clock.rate, 1)
             d["consecutive_predict_errors"] = self.sink.consecutive_predict_errors
         if isinstance(self.sink, CaptureSink):
             d["samples"] = self.sink.count

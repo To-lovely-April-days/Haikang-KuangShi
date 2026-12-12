@@ -349,12 +349,20 @@ class CapturePreviewOut(_Out):
 
 class ValveTestSingleIn(RequestIdBody):
     hole: int
+    duration_ms: float | None = None
+
+
+class BlowRangeIn(RequestIdBody):
+    first: int
+    last: int
+    duration_ms: float | None = None
 
 
 class ValveTestCycleIn(RequestIdBody):
     from_: int = Field(..., alias="from")
     to: int
     interval_ms: int = 200
+    duration_ms: float | None = None
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 

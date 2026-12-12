@@ -396,7 +396,6 @@ class RuntimeService:
             # 故障抖动后反应线程可能尚未回收旧流水线：先停掉，避免两条流水线共用一台相机
             self._stop_pipelines()
             self.ctx.stats.reset()
-            self.ctx.mcu.sync(clear_encoder=True)
             for cam in self.ctx.cameras.values():
                 cam.reset_line_counter()
             try:
@@ -630,17 +629,88 @@ class RuntimeService:
             )
         return hole
 
-    def valve_test_single(self, hole: int) -> dict[str, Any]:
+    def _check_blow_ms(self, duration_ms: float | None) -> float | None:
+        """手动吹气 / 喷阀检测的开阀时长（ms）；None 表示用 ``valve.test_blow``。"""
+        if duration_ms is None:
+            return None
+        hi = float(self.cfg.valve.max_blow)
+        if (
+            isinstance(duration_ms, bool)
+            or not isinstance(duration_ms, (int, float))
+            or not (0.1 <= float(duration_ms) <= hi)
+        ):
+            raise ConfigError(
+                "PARAM_OUT_OF_RANGE",
+                f"duration_ms = {duration_ms} 超出范围 0.1~{hi:g}（上限是喷阀参数里的单次开阀时长上限）",
+                {"field": "duration_ms", "input": duration_ms, "range": [0.1, hi]},
+            )
+        return float(duration_ms)
+
+    def valve_test_single(self, hole: int, duration_ms: float | None = None) -> dict[str, Any]:
         """``POST /valve/test/single``（running / paused / sampling → 409）。"""
         with self._lock:
             self._reject_if_busy("单阀检测")
             self._check_hole(hole)
-            self.ctx.mcu.valve_test_single(hole)
+            self.ctx.mcu.valve_test_single(hole, self._check_blow_ms(duration_ms))
         with contextlib.suppress(ConfigError), self.ctx.suppress_param_sync():
             self.ctx.config.update("valve_test", {"hole": hole})
         return {"accepted": True}
 
-    def valve_test_cycle(self, frm: int, to: int, interval_ms: int) -> dict[str, Any]:
+    def blow_range(self, first: int, last: int, duration_ms: float | None = None) -> dict[str, Any]:
+        """``POST /mcu/debug/blow``：第 ``first``~``last`` 号喷嘴各吹一次（running / paused / sampling → 409）。
+
+        用单阀检测指令逐个下发（下位机在停止状态下不执行 EJECT），所以各喷嘴先后差一个应答的时间，
+        不是严格同时。
+        """
+        with self._lock:
+            self._reject_if_busy("手动吹气")
+            self._check_hole(first, "first")
+            self._check_hole(last, "last")
+            if first > last:
+                raise ConfigError(
+                    "VALIDATION",
+                    f"first({first}) 不能大于 last({last})",
+                    {"first": first, "last": last},
+                )
+            ms = self._check_blow_ms(duration_ms)
+            for hole in range(first, last + 1):
+                self.ctx.mcu.valve_test_single(hole, ms)
+        return {"accepted": True, "count": last - first + 1}
+
+    def mcu_debug(self) -> dict[str, Any]:
+        """``GET /mcu/debug``：吹气调试页用的下位机链路快照。"""
+        mcu = self.ctx.mcu
+        pipe = self.ctx.pipeline
+        pstats = None
+        if pipe is not None:
+            st = pipe.stats()
+            pstats = {
+                k: st[k]
+                for k in (
+                    "mode",
+                    "running",
+                    "blown",
+                    "eject_sent",
+                    "eject_failed",
+                    "eject_skipped",
+                    "send_dropped",
+                    "last_latency_ms",
+                    "line_rate_est",
+                )
+                if k in st
+            }
+        return {
+            "run_state": self.ctx.run_state,
+            "status": mcu.status.to_dict(),
+            "link": mcu.debug_info(),
+            "valve": self.cfg.valve.model_dump(),
+            "nozzles": self.cfg.total_nozzles,
+            "pipeline": pstats,
+        }
+
+    def valve_test_cycle(
+        self, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
+    ) -> dict[str, Any]:
         """``POST /valve/test/cycle``：后台任务，``valve_test_stop`` / 取消任务结束（running / paused / sampling → 409）。"""
         with self._lock:
             self._reject_if_busy("循环检测")
@@ -660,9 +730,10 @@ class RuntimeService:
                     f"interval_ms = {interval_ms} 超出范围 1~65535",
                     {"field": "interval_ms", "input": interval_ms, "range": [1, 65535]},
                 )
+            ms = self._check_blow_ms(duration_ms)
             job = self.ctx.jobs.submit(
                 JobType.valve_test,
-                valve_test_cycle_task(self.ctx, frm, to, interval_ms),
+                valve_test_cycle_task(self.ctx, frm, to, interval_ms, ms),
                 meta={"from": frm, "to": to, "interval_ms": interval_ms},
             )
         return {"job_id": job.job_id}

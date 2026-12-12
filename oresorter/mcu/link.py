@@ -1,18 +1,24 @@
-"""下位机链路抽象 ``McuLink`` 与数据类型（docs/02 §3.6），以及 TCP 实现 ``TcpMcuLink``。
+"""下位机链路抽象 ``McuLink`` 与数据类型（docs/02 §3.6），以及串口实现 ``SerialMcuLink``。
 
-- ``McuLink``：接口、类型与基于 ``send`` 的高层便捷方法，Mock 与 TCP 实现共用；
-- ``TcpMcuLink``：三个后台线程（连接管理 / 读取 / 心跳），指数退避重连、按 SEQ 匹配 ACK、
-  超时重发同一 SEQ、心跳看门狗、链路故障事件（docs/01 §7.2、docs/04 §1 §3.3 §8）。
+- ``McuLink``：接口、类型与基于 ``send`` 的高层便捷方法，Mock 与串口实现共用；
+- ``SerialTransport``：用标准库 ``termios`` 打开串口（不依赖 pyserial，算力盒上不用额外装包）；
+- ``SerialMcuLink``：三个后台线程（连接管理 / 读取 / 心跳），指数退避重连、按 SEQ 匹配 ACK、
+  超时重发同一 SEQ、心跳看门狗、时钟同步、读取下位机事件（协议见 docs/04_下位机协议_v0.2_定义稿.md）。
+
+时间：协议里的时刻都以下位机时钟（0.1 ms）表示。主机侧统一用 ``time.monotonic()`` 秒，
+``SerialMcuLink`` 在发送时按心跳测得的时钟差换算。
 """
 
 from __future__ import annotations
 
 import contextlib
-import socket
+import os
+import select
 import struct
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -64,15 +70,15 @@ class Ack:
 
 @dataclass(slots=True)
 class EjectItem:
-    """一条喷阀指令：颗粒尾沿行号 + 全局喷头区间（1 起）。"""
+    """一条喷阀指令：开阀时刻 + 开阀时长 + 全局喷头区间（1 起，含两端）。
 
-    line: int
+    ``t_open`` 是主机时钟（``time.monotonic()``，秒），``duration`` 是秒；链路发送时换算成下位机时钟。
+    """
+
+    t_open: float
+    duration: float
     nozzle_first: int
     nozzle_last: int
-    flags: int = 0
-
-    def as_tuple(self) -> tuple[int, int, int, int]:
-        return (self.line, self.nozzle_first, self.nozzle_last, self.flags)
 
 
 @dataclass
@@ -81,23 +87,26 @@ class McuStatus:
 
     connected: bool = False
     state: str = "unknown"
-    encoder_count: int = 0
     last_heartbeat_ms: float | None = None
     rtt_ms: float | None = None
     faults: list[str] = field(default_factory=list)
     queue_len: int = 0
-    belt_speed: int = 0
     pressure: int | None = None
     counters: dict[str, int] = field(default_factory=dict)
     reconnects: int = 0
     ack_timeouts: int = 0
+    port: str = ""
+    synced: bool = False
+    """是否已完成时钟同步（未同步时喷阀指令发不出去）。"""
+    sync_jitter_ms: float | None = None
+    """最近一段时间时钟差测量值的波动（最大 − 最小），反映同步误差的量级。"""
+    boot_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        if d["last_heartbeat_ms"] is not None:
-            d["last_heartbeat_ms"] = round(d["last_heartbeat_ms"], 1)
-        if d["rtt_ms"] is not None:
-            d["rtt_ms"] = round(d["rtt_ms"], 1)
+        for k in ("last_heartbeat_ms", "rtt_ms", "sync_jitter_ms"):
+            if d[k] is not None:
+                d[k] = round(d[k], 2)
         return d
 
 
@@ -111,6 +120,17 @@ class LinkEvent:
 
 
 EventCallback = Callable[[LinkEvent], None]
+
+_M32 = 0xFFFFFFFF
+
+
+def host_ticks(now: float | None = None) -> int:
+    """主机时钟换成协议时间单位（0.1 ms，u32 回绕）。"""
+    return int((time.monotonic() if now is None else now) * 1000 * P.TICKS_PER_MS) & _M32
+
+
+def _ms_to_ticks(ms: float) -> int:
+    return max(1, min(0xFFFF, round(float(ms) * P.TICKS_PER_MS)))
 
 
 class McuLink(ABC):
@@ -127,7 +147,7 @@ class McuLink(ABC):
     # ---- 连接 ----
     @abstractmethod
     def connect(self) -> None:
-        """建立连接（TCP 实现为启动后台连接/心跳线程，不阻塞等待成功）。"""
+        """建立连接（串口实现为启动后台连接/心跳线程，不阻塞等待成功）。"""
 
     @abstractmethod
     def close(self) -> None: ...
@@ -146,12 +166,24 @@ class McuLink(ABC):
         self, cmd: int, payload: bytes = b"", *, need_ack: bool = True, timeout: float | None = None
     ) -> Ack:
         """发送一帧。``need_ack`` 时阻塞等待 ACK（含重发），超时抛 McuTimeout，被拒抛 McuNack，
-        未连接抛 McuDisconnected。``timeout=None`` 用实现自己的默认 ACK 超时（TCP 为 ``ack_timeout``）。
+        未连接抛 McuDisconnected。``timeout=None`` 用实现自己的默认 ACK 超时（串口为 ``ack_timeout``）。
         ``need_ack=False`` 立即返回 ``Ack(ok=True, result=0)``。"""
 
     @abstractmethod
     def send_eject(self, batch: list[EjectItem]) -> None:
-        """发送喷阀批（不等 ACK；超过 100 条自动拆帧）。未连接时静默丢弃并计数。"""
+        """发送喷阀批（不等 ACK；超过 100 条自动拆帧）。未连接 / 未完成时钟同步时静默丢弃并计数。"""
+
+    def debug_info(self) -> dict[str, Any]:
+        """调试页用的链路内部信息（计数、时钟同步、最近收发的帧）。"""
+        return {}
+
+    def supports(self, cmd: int) -> bool:
+        """下位机是否实现了这条指令（``system.mcu_profile``）。
+
+        不支持的指令 ``send`` 不会真的发出去，直接返回成功——这样下位机固件只写了一部分时，
+        运行 / 停止 / 下发参数这些流程照常走，不会因为等不到应答而报链路故障。
+        """
+        return self.cfg.system.mcu_profile == "full" or int(cmd) in P.BASIC_COMMANDS
 
     # ---- 事件 ----
     def on_event(self, cb: EventCallback) -> Callable[[], None]:
@@ -176,14 +208,11 @@ class McuLink(ABC):
                 log.exception("下位机事件回调异常", extra={"kind": kind})
 
     # ---- 高层便捷方法（基于 send）----
-    def heartbeat(self, host_ms: int | None = None, timeout: float = 0.2) -> P.StatusPayload:
-        if host_ms is None:
-            host_ms = int(time.monotonic() * 1000)
-        ack = self.send(P.Cmd.HEARTBEAT, P.pack_heartbeat(host_ms), timeout=timeout)
+    def heartbeat(self, host_time: int | None = None, timeout: float = 0.2) -> P.StatusPayload:
+        if host_time is None:
+            host_time = host_ticks()
+        ack = self.send(P.Cmd.HEARTBEAT, P.pack_heartbeat(host_time), timeout=timeout)
         return P.StatusPayload.unpack(ack.data)
-
-    def sync(self, clear_encoder: bool = True) -> Ack:
-        return self.send(P.Cmd.SYNC, P.pack_sync(clear_encoder))
 
     def run(self) -> Ack:
         return self.send(P.Cmd.RUN)
@@ -201,6 +230,8 @@ class McuLink(ABC):
         return self.send(P.Cmd.SET_PARAM, P.pack_set_param(params))
 
     def get_params(self, ids: list[int]) -> dict[int, int]:
+        if not self.supports(P.Cmd.GET_PARAM):
+            return {}
         ack = self.send(P.Cmd.GET_PARAM, P.pack_get_param(ids))
         return P.unpack_param_values(ack.data)
 
@@ -208,11 +239,24 @@ class McuLink(ABC):
         """重连后/启动时全量下发配置中的下位机参数。"""
         return self.set_params(P.params_from_config(self.cfg))
 
-    def valve_test_single(self, hole: int) -> Ack:
-        return self.send(P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(hole))
+    def valve_test_single(self, hole: int, duration_ms: float | None = None) -> Ack:
+        """喷嘴 ``hole`` 立即吹一次；``duration_ms`` 缺省取 ``valve.test_blow``。"""
+        ticks = _ms_to_ticks(self.cfg.valve.test_blow if duration_ms is None else duration_ms)
+        return self.send(P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(hole, ticks))
 
-    def valve_test_cycle(self, frm: int, to: int, interval_ms: int) -> Ack:
-        return self.send(P.Cmd.VALVE_TEST_CYCLE, P.pack_valve_test_cycle(frm, to, interval_ms))
+    def valve_test_cycle(
+        self, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
+    ) -> Ack:
+        ticks = _ms_to_ticks(self.cfg.valve.test_blow if duration_ms is None else duration_ms)
+        return self.send(
+            P.Cmd.VALVE_TEST_CYCLE, P.pack_valve_test_cycle(frm, to, interval_ms, ticks)
+        )
+
+    def read_events(self) -> list[P.EventPayload]:
+        """取走下位机缓存的事件（下位机没实现这条指令时返回空）。"""
+        if not self.supports(P.Cmd.READ_EVENTS):
+            return []
+        return P.unpack_events(self.send(P.Cmd.READ_EVENTS).data)
 
     def valve_test_stop(self) -> Ack:
         return self.send(P.Cmd.VALVE_TEST_STOP)
@@ -228,13 +272,124 @@ class McuLink(ABC):
 
 
 # --------------------------------------------------------------------------------------
-# TCP 实现
+# 传输层
+# --------------------------------------------------------------------------------------
+
+
+class Transport(ABC):
+    """字节流传输：串口，或测试里连 ``MockMcuServer`` 的回环。"""
+
+    name: str = ""
+
+    @abstractmethod
+    def read(self, timeout: float) -> bytes | None:
+        """读到的字节；``timeout`` 内没有数据返回 ``None``；对端关闭 / 设备被拔出抛 ``OSError``。"""
+
+    @abstractmethod
+    def write(self, data: bytes) -> None:
+        """全部写出；失败抛 ``OSError``。"""
+
+    @abstractmethod
+    def close(self) -> None:
+        """关闭；可重复调用，会唤醒阻塞在 ``read`` 的线程。"""
+
+
+class SerialTransport(Transport):
+    """串口（8N1，原始模式），只用标准库 ``termios``。
+
+    读线程阻塞在 ``select`` 时由另一线程关闭：用一条自唤醒管道叫醒它，由读线程先退出再关描述符，
+    避免"描述符被关闭后编号又被别处复用"。
+    """
+
+    WRITE_TIMEOUT_S = 1.0
+
+    def __init__(self, port: str, baudrate: int):
+        import termios
+
+        self.name = port
+        self.baudrate = int(baudrate)
+        speed = getattr(termios, f"B{self.baudrate}", None)
+        if speed is None:
+            raise OSError(f"本系统不支持波特率 {self.baudrate}")
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            attrs = termios.tcgetattr(fd)
+            attrs[0] = 0  # iflag：不做任何输入转换
+            attrs[1] = 0  # oflag
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL  # 8 数据位、无校验、1 停止位
+            attrs[3] = 0  # lflag：非规范模式、无回显
+            attrs[4] = attrs[5] = speed
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            termios.tcflush(fd, termios.TCIOFLUSH)
+        except termios.error as exc:
+            os.close(fd)
+            raise OSError(f"串口 {port} 配置失败: {exc}") from exc
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        self._wake_r, self._wake_w = os.pipe()
+        self._closed = False
+        self._io_lock = threading.Lock()  # 读线程持有期间描述符不会被关
+
+    def read(self, timeout: float) -> bytes | None:
+        with self._io_lock:
+            if self._closed:
+                raise OSError("串口已关闭")
+            ready, _, _ = select.select([self._fd, self._wake_r], [], [], timeout)
+            if self._closed or self._wake_r in ready:
+                raise OSError("串口已关闭")
+            if not ready:
+                return None
+            data = os.read(self._fd, 65536)
+        if not data:
+            raise OSError("串口无数据返回（设备可能已拔出）")
+        return data
+
+    def write(self, data: bytes) -> None:
+        if self._closed:
+            raise OSError("串口已关闭")
+        view = memoryview(data)
+        deadline = time.monotonic() + self.WRITE_TIMEOUT_S
+        while view:
+            try:
+                n = os.write(self._fd, view)
+            except BlockingIOError:
+                n = 0
+            view = view[n:]
+            if view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OSError("串口写超时")
+                select.select([], [self._fd], [], remaining)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            os.write(self._wake_w, b"x")
+        with self._io_lock:
+            for fd in (self._fd, self._wake_r, self._wake_w):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+TransportFactory = Callable[[], Transport]
+
+# --------------------------------------------------------------------------------------
+# 串口链路
 # --------------------------------------------------------------------------------------
 
 _STATUS_SIZE = struct.calcsize(P.StatusPayload.FMT)
-_RECV_CHUNK = 65536
 _THREAD_JOIN_S = 2.0
 _RTT_SANE_MS = 60_000
+_SYNC_WINDOW = 30  # 时钟同步取最近多少次心跳（100 ms 一次 → 3 s）
+_SYNC_MIN_SAMPLES = 3  # 至少这么多次才认为同步完成
+_FRAME_LOG_SIZE = 200
+_FRAME_LOG_HEX_BYTES = 48
 
 
 class _Waiter:
@@ -252,89 +407,83 @@ class _Waiter:
 
 
 class _Conn:
-    """一次 TCP 连接的句柄（socket + 建立时刻），用身份比较判断是否仍是当前连接。"""
+    """一次连接的句柄（传输 + 建立时刻），用身份比较判断是否仍是当前连接。"""
 
-    __slots__ = ("sock", "t_connected")
+    __slots__ = ("t_connected", "tr")
 
-    def __init__(self, sock: socket.socket):
-        self.sock = sock
+    def __init__(self, tr: Transport):
+        self.tr = tr
         self.t_connected = time.monotonic()
 
 
-def _close_socket(sock: socket.socket) -> None:
-    """先 shutdown 再 close：shutdown 能可靠唤醒阻塞在 recv 的线程。"""
-    with contextlib.suppress(OSError):
-        sock.shutdown(socket.SHUT_RDWR)
-    with contextlib.suppress(OSError):
-        sock.close()
-
-
-class TcpMcuLink(McuLink):
-    """TCP 下位机链路（算力盒作 client，下位机作 server）。
+class SerialMcuLink(McuLink):
+    """串口下位机链路（算力盒为主机，RS422 全双工 / RS485）。
 
     线程模型（全部 daemon，``close()`` 在 2 s 内 join）：
 
-    - ``mcu-conn`` 连接管理：未连接时 ``create_connection``（带超时），失败按 ``backoff_min→backoff_max``
-      指数退避；连上后发 ``connected`` 事件，``auto_push_params`` 时全量下发参数 + RESET_LINK；
-      之后等待断开通知，断开后等 ``backoff_min`` 再重连。
-    - ``mcu-reader`` 读取：``recv``（socket 超时 ``recv_timeout`` 以便可中断）→ ``FrameParser`` →
-      分发：ACK 按 SEQ 匹配等待者；STATUS 同时更新状态与心跳时刻；EVENT / COUNTERS 发事件。
-      ``recv`` 返回空或异常 → 断开。
-    - ``mcu-heartbeat`` 心跳：每 ``heartbeat_interval`` 发一帧 HEARTBEAT。**心跳不等 ACK、不重发**
-      （下一拍自然补上；STATUS 由读线程匹配），若距上次收到 STATUS 超过 ``heartbeat_timeout`` →
-      ``fault(code=MCU_HEARTBEAT_TIMEOUT)`` 并断开，交给连接管理线程重连。
+    - ``mcu-conn`` 连接管理：未连接时打开串口，失败按 ``backoff_min→backoff_max`` 指数退避；打开后发
+      ``connected`` 事件，``auto_push_params`` 时全量下发参数 + RESET_LINK；之后等待断开通知。
+      串口"打开成功"不代表下位机在线：收不到 STATUS 时由心跳看门狗判超时、关闭并重开。
+    - ``mcu-reader`` 读取：``Transport.read`` → ``FrameParser`` → 分发：ACK 按 SEQ 匹配等待者；
+      STATUS 同时更新状态、心跳时刻与时钟同步。读失败 → 断开。
+    - ``mcu-heartbeat`` 心跳：每 ``heartbeat_interval``（100 ms）发一帧 HEARTBEAT。**心跳不等 ACK、
+      不重发**；距上次收到 STATUS 超过 ``heartbeat_timeout``（500 ms）→
+      ``fault(code=MCU_HEARTBEAT_TIMEOUT)`` 并断开重连。STATUS 里 ``events_pending > 0`` 时由本线程
+      发 READ_EVENTS 取走事件。
 
-    ``send``：发送锁内分配 SEQ（1..65535 回绕）并 ``sendall``；需 ACK 时等待 ``ack_timeout``，
-    超时重发**同一 SEQ**（下位机按 SEQ 幂等）最多 ``ack_retries`` 次，仍无应答 → ``ack_timeouts += 1``、
-    ``fault(code=MCU_ACK_TIMEOUT)``、断开重连并抛 ``McuTimeout``（docs/04 §3.3：3 次失败置链路故障）。
-    等待期间链路断开 → 抛 ``McuDisconnected``。
+    ``send``：发送锁内分配 SEQ（1..65535 回绕）并写出；需 ACK 时等待 ``ack_timeout``，超时重发
+    **同一 SEQ** 最多 ``ack_retries`` 次，仍无应答 → ``fault(code=MCU_ACK_TIMEOUT)``、断开重连并抛
+    ``McuTimeout``。等待期间链路断开 → 抛 ``McuDisconnected``。
 
-    重连退避：连接失败按 ``backoff_min → backoff_max`` 翻倍；**连上但不稳定**（从未收到 STATUS，或存活
-    不足 ``2 × heartbeat_timeout`` 就被判故障）的连接断开后同样沿用并翻倍退避，只有稳定连接断开才把退避
-    重置为 ``backoff_min``——避免"连上→不应答→断开"的重连风暴刷屏 HMI。
+    时钟同步：每次 STATUS 给出一个时钟差样本 ``mcu_time_rx − host_time_echo − 帧传输时间``。传输与
+    处理延迟只会让样本偏大，所以取最近 ``_SYNC_WINDOW`` 个样本的最小值；样本不足
+    ``_SYNC_MIN_SAMPLES`` 个、或下位机 ``boot_id`` 变了（重启过）时视为未同步，喷阀指令不发。
 
-    心跳看门狗：任何 CRC 正确的 STATUS(0x81) 帧（包括只有 result 字节的 NACK）都视为对端活着并刷新
-    看门狗；只有带完整 StatusPayload 的帧才更新 ``status`` 快照。心跳被拒绝时 ``status.faults`` 含
-    "心跳被拒绝: …"，链路保持连接不重连。
+    本实现按全双工收发（现场是 RS422）。两线 RS485 半双工要求"等应答期间不发任何帧"，这里没有做，
+    换成两线制之前需要补上。
 
-    事件时序约定：``connected`` 属性先于 ``disconnected`` 事件翻转为 False（标志位在锁内翻转，事件在锁外
-    回调），集成者不要依赖二者同步；``close()`` 可在事件回调内调用（不会 join 当前线程）。
+    事件时序约定：``connected`` 属性先于 ``disconnected`` 事件翻转为 False；``close()`` 可在事件回调内
+    调用（不会 join 当前线程）。
     """
 
     def __init__(
         self,
         cfg: AppConfig,
         *,
-        host: str | None = None,
-        port: int | None = None,
-        heartbeat_interval: float = 0.2,
-        heartbeat_timeout: float = 1.0,
-        ack_timeout: float = 0.2,
+        port: str | None = None,
+        baudrate: int | None = None,
+        transport_factory: TransportFactory | None = None,
+        heartbeat_interval: float = 0.1,
+        heartbeat_timeout: float = 0.5,
+        ack_timeout: float = 0.05,
         ack_retries: int = 3,
         backoff_min: float = 0.5,
         backoff_max: float = 5.0,
-        connect_timeout: float = 1.0,
         auto_push_params: bool = True,
-        recv_timeout: float = 0.5,
+        recv_timeout: float = 0.2,
     ):
         super().__init__(cfg)
-        self.host = host or cfg.system.mcu_host
-        self.port = int(port or cfg.system.mcu_port)
+        self.port = port or cfg.system.mcu_serial_port
+        self.baudrate = int(baudrate or cfg.system.mcu_baudrate)
+        self._transport_factory: TransportFactory = transport_factory or (
+            lambda: SerialTransport(self.port, self.baudrate)
+        )
         self.heartbeat_interval = float(heartbeat_interval)
         self.heartbeat_timeout = float(heartbeat_timeout)
         self.ack_timeout = float(ack_timeout)
         self.ack_retries = int(ack_retries)
         self.backoff_min = float(backoff_min)
         self.backoff_max = float(backoff_max)
-        self.connect_timeout = float(connect_timeout)
         self.auto_push_params = bool(auto_push_params)
         self.recv_timeout = float(recv_timeout)
 
         self._lock = threading.RLock()  # 保护连接句柄、等待者表、状态缓存与计数
-        self._send_lock = threading.Lock()  # 串行化 SEQ 分配 + sendall
+        self._send_lock = threading.Lock()  # 串行化 SEQ 分配 + 写出
         self._stop = threading.Event()
         self._wake_conn = threading.Event()  # 通知连接线程：当前连接已断开
         self._conn_ready = threading.Event()  # 通知读线程：有新连接
+        self._online = False  # 当前连接上是否收到过 STATUS（串口能打开不等于下位机在线）
+        self._online_evt = threading.Event()
         self._threads: list[threading.Thread] = []
         self._conn: _Conn | None = None
         self._seq = 0
@@ -351,14 +500,27 @@ class TcpMcuLink(McuLink):
         self._last_status: P.StatusPayload | None = None
         self._last_status_t: float | None = None
         self._rtt_ms: float | None = None
-        self._counters: dict[str, int] = {}
-        self._event_faults: dict[int, str] = {}  # EVENT level=2 的文字（重连后清空）
+        self._event_faults: dict[int, str] = {}  # 事件里 level=2 的文字（重连后清空）
         self._hb_fault = False
-        self._hb_nack_result = int(P.AckResult.OK)  # 最近一次心跳应答的 result（≠0 表示被拒绝）
-        self._backoff = self.backoff_min  # 最近一次断开/失败后采用的退避秒数（排障用）
+        self._hb_nack_result = int(P.AckResult.OK)
+        self._backoff = self.backoff_min
+        # 时钟同步
+        self._sync_ref: int | None = None  # 第一个样本（u32），其余样本存相对它的有符号差
+        self._sync_deltas: deque[int] = deque(maxlen=_SYNC_WINDOW)
+        self._boot_id: int | None = None
+        self._boot_changes = 0
+        # 一帧心跳在线上占的时间（0.1 ms）：每字节 10 位
+        hb_len = P.HEADER_LEN + 4 + P.CRC_LEN
+        self._hb_tx_ticks = round(hb_len * 10 / self.baudrate * 1000 * P.TICKS_PER_MS)
+        # 调试
+        self._frame_log: deque[dict[str, Any]] = deque(maxlen=_FRAME_LOG_SIZE)
         self.eject_dropped_offline = 0
+        self.eject_dropped_nosync = 0
         self.eject_frames_sent = 0
         self.eject_items_sent = 0
+        self._skipped_unsupported = 0
+        self._warn_short_status = True
+        self._last_status_raw = b""  # 最近一帧 STATUS 的原始负载（调试页显示）
 
     # ---- 生命周期 ----
     def connect(self) -> None:
@@ -366,8 +528,7 @@ class TcpMcuLink(McuLink):
         with self._lock:
             if any(t.is_alive() for t in self._threads):
                 return
-            # 每次 connect 新建 stop 事件并传给线程：上一代线程（例如回调内 close() 时尚未退出的
-            # 读线程）持有的旧事件保持置位，不会被这次 connect 复活去抢同一条连接。
+            # 每次 connect 新建 stop 事件并传给线程：上一代线程持有的旧事件保持置位，不会被复活
             stop = threading.Event()
             self._stop = stop
             self._wake_conn.clear()
@@ -385,16 +546,10 @@ class TcpMcuLink(McuLink):
             ]
             for t in self._threads:
                 t.start()
-        log.info("下位机链路启动", extra={"host": self.host, "port": self.port})
+        log.info("下位机链路启动", extra={"port": self.port, "baudrate": self.baudrate})
 
     def close(self) -> None:
-        """停止线程、关闭 socket、唤醒所有等待者（抛 McuDisconnected）、发 ``disconnected`` 事件。可重复调用。
-
-        可在事件回调内调用（回调运行在链路自己的线程上）：此时跳过 join 当前线程，当前线程在回调返回后
-        自行退出；其余线程仍在 2 s 内 join 完。
-        """
-        # 先置 stop 再读连接句柄：连接线程装配新连接与这里读取都在 _lock 内，且装配前会检查 stop，
-        # 因此要么这里读到它并关掉，要么连接线程看到 stop 直接关掉新 socket，不会漏掉一条连接。
+        """停止线程、关闭串口、唤醒所有等待者（抛 McuDisconnected）、发 ``disconnected`` 事件。可重复调用。"""
         self._stop.set()
         with self._lock:
             threads, self._threads = self._threads, []
@@ -409,61 +564,34 @@ class TcpMcuLink(McuLink):
             t.join(_THREAD_JOIN_S)
             if t.is_alive():
                 log.error("下位机线程未能在时限内退出", extra={"thread_name": t.name})
-        # 兜底：线程都退出后再查一次，确保不残留打开的 socket
         with self._lock:
             conn = self._conn
         if conn is not None:
             self._drop_conn(conn, "close", emit=False)
         if threads:
-            log.info("下位机链路已关闭", extra={"host": self.host, "port": self.port})
+            log.info("下位机链路已关闭", extra={"port": self.port})
             self._emit("disconnected", reason="close")
 
     @property
     def connected(self) -> bool:
-        return self._conn is not None
+        """下位机在线：串口已打开，并且在这次打开后收到过 STATUS。"""
+        return self._conn is not None and self._online
 
     # ---- 连接管理线程 ----
-    def _open_socket(self) -> socket.socket:
-        sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        self._tune_socket(sock)
-        sock.settimeout(self.recv_timeout)
-        return sock
-
-    @staticmethod
-    def _tune_socket(sock: socket.socket) -> None:
-        """TCP_NODELAY + 内核 keepalive（idle 2 s / interval 1 s / count 3，按平台可用项设置）。"""
-        opts: list[tuple[int, int, int]] = [
-            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-        ]
-        if hasattr(socket, "TCP_KEEPIDLE"):  # Linux
-            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 2))
-        elif hasattr(socket, "TCP_KEEPALIVE"):  # macOS
-            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 2))
-        if hasattr(socket, "TCP_KEEPINTVL"):
-            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1))
-        if hasattr(socket, "TCP_KEEPCNT"):
-            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
-        for level, name, value in opts:
-            try:
-                sock.setsockopt(level, name, value)
-            except OSError as exc:  # 个别平台不支持某项，不致命
-                log.debug("setsockopt 失败", extra={"opt": name, "err": str(exc)})
+    def _reset_sync(self) -> None:
+        """调用方须持有 ``_lock``。"""
+        self._sync_ref = None
+        self._sync_deltas.clear()
 
     def _conn_loop(self, stop: threading.Event) -> None:
         backoff = self.backoff_min
         while not stop.is_set():
             try:
-                sock = self._open_socket()
+                tr = self._transport_factory()
             except OSError as exc:
                 log.warning(
-                    "下位机连接失败，退避重连",
-                    extra={
-                        "host": self.host,
-                        "port": self.port,
-                        "err": str(exc),
-                        "backoff_s": round(backoff, 2),
-                    },
+                    "下位机串口打开失败，退避重试",
+                    extra={"port": self.port, "err": str(exc), "backoff_s": round(backoff, 2)},
                 )
                 with self._lock:
                     self._backoff = backoff
@@ -471,10 +599,10 @@ class TcpMcuLink(McuLink):
                     break
                 backoff = min(backoff * 2, self.backoff_max)
                 continue
-            conn = _Conn(sock)
+            conn = _Conn(tr)
             with self._lock:
                 if stop.is_set():
-                    _close_socket(sock)
+                    tr.close()
                     break
                 self._conn = conn
                 self._event_faults.clear()
@@ -483,22 +611,35 @@ class TcpMcuLink(McuLink):
                 self._last_status = None
                 self._last_status_t = None
                 self._rtt_ms = None
+                self._boot_id = None
+                self._reset_sync()
+                self._online = False
+                self._online_evt.clear()
                 self._wake_conn.clear()
-                reconnect = self._ever_connected
-                self._ever_connected = True
-                if reconnect:
-                    self._reconnects += 1
-                reconnects = self._reconnects
                 status_before = self._status_recv
                 self._conn_ready.set()
-            log.info(
-                "下位机已连接" if not reconnect else "下位机已重连",
-                extra={"host": self.host, "port": self.port, "reconnects": reconnects},
-            )
-            self._emit("connected", host=self.host, port=self.port, reconnects=reconnects)
-            if self.auto_push_params:
-                self._initial_push()
-            # 等待断开通知（或 stop）
+            log.debug("下位机串口已打开，等待应答", extra={"port": self.port})
+            # 等第一帧 STATUS：收到才算连上（没收到由心跳看门狗断开，下面的循环负责退避重开）
+            while not stop.is_set() and not self._online_evt.wait(0.05):
+                with self._lock:
+                    if self._conn is not conn:
+                        break
+            with self._lock:
+                online = self._conn is conn and self._online
+                if online:
+                    reconnect = self._ever_connected
+                    self._ever_connected = True
+                    if reconnect:
+                        self._reconnects += 1
+                    reconnects = self._reconnects
+            if online and not stop.is_set():
+                log.info(
+                    "下位机已连接" if not reconnect else "下位机已重连",
+                    extra={"port": self.port, "baudrate": self.baudrate, "reconnects": reconnects},
+                )
+                self._emit("connected", port=self.port, reconnects=reconnects)
+                if self.auto_push_params:
+                    self._initial_push()
             while not stop.is_set():
                 self._wake_conn.wait(1.0)
                 with self._lock:
@@ -508,7 +649,7 @@ class TcpMcuLink(McuLink):
             if stop.is_set():
                 break
             # 只有"稳定"连接（收到过 STATUS 且存活 ≥ 2×heartbeat_timeout）断开才重置退避；
-            # 连上即被判故障（不应答 / 立刻被断）的连接视同连接失败：沿用上一轮退避并继续翻倍。
+            # 打开后一直没有应答的（下位机没上电 / 没接线）沿用上一轮退避并继续翻倍，避免刷屏。
             lived = time.monotonic() - conn.t_connected
             with self._lock:
                 saw_status = self._status_recv > status_before
@@ -517,7 +658,7 @@ class TcpMcuLink(McuLink):
                 backoff = self.backoff_min
             else:
                 log.warning(
-                    "下位机连接不稳定，退避重连",
+                    "下位机无应答或连接不稳定，退避重试",
                     extra={
                         "lived_ms": round(lived * 1000, 1),
                         "saw_status": saw_status,
@@ -532,7 +673,7 @@ class TcpMcuLink(McuLink):
                 backoff = min(backoff * 2, self.backoff_max)
 
     def _initial_push(self) -> None:
-        """连接建立后：全量下发参数 + RESET_LINK（docs/04 §8）。失败只记日志，由上层决定是否重试。"""
+        """连接建立后：全量下发参数 + RESET_LINK。失败只记日志，由上层决定是否重试。"""
         try:
             ack = self.push_all_params()
             log.info("下位机参数已全量下发", extra={"retries": ack.retries})
@@ -546,35 +687,30 @@ class TcpMcuLink(McuLink):
             log.warning("下位机 RESET_LINK 失败", extra={"err": str(exc)})
 
     def _drop_conn(self, conn: _Conn, reason: str, *, emit: bool = True) -> bool:
-        """断开指定连接（若仍是当前连接）：关 socket、唤醒等待者、通知连接线程重连。
-
-        ``connected`` 在锁内立刻变 False，``disconnected`` 事件在锁外回调时才发出（回调不能在锁内执行），
-        二者之间有微小间隙，调用方不要假设同步。
-        """
+        """断开指定连接（若仍是当前连接）：关串口、唤醒等待者、通知连接线程重连。"""
         with self._lock:
             if self._conn is not conn:
                 return False
+            was_online = self._online
             self._conn = None
+            self._online = False
             self._conn_ready.clear()
             waiters = list(self._waiters.values())
             self._waiters.clear()
             self._last_status_t = None
             self._rtt_ms = None
+            self._reset_sync()
             self._wake_conn.set()
         for w in waiters:
             w.disconnected = True
             w.event.set()
-        _close_socket(conn.sock)
-        log.warning(
-            "下位机链路断开",
-            extra={
-                "host": self.host,
-                "port": self.port,
-                "reason": reason,
-                "pending_acks": len(waiters),
-            },
-        )
-        if emit:
+        conn.tr.close()
+        if was_online:
+            log.warning(
+                "下位机链路断开",
+                extra={"port": self.port, "reason": reason, "pending_acks": len(waiters)},
+            )
+        if emit and was_online:
             self._emit("disconnected", reason=reason)
         return True
 
@@ -587,22 +723,19 @@ class TcpMcuLink(McuLink):
             if conn is None:
                 continue
             parser = P.FrameParser()
-            sock = conn.sock
             crc_seen = 0
             while not stop.is_set():
                 try:
-                    data = sock.recv(_RECV_CHUNK)
-                except TimeoutError:
-                    if self._conn is not conn:
-                        break
-                    continue
+                    data = conn.tr.read(self.recv_timeout)
                 except OSError as exc:
-                    self._drop_conn(conn, f"recv 错误: {exc}")
+                    self._drop_conn(conn, f"读取错误: {exc}")
                     break
-                if not data:
-                    self._drop_conn(conn, "对端关闭连接")
+                if self._conn is not conn:
                     break
+                if data is None:
+                    continue
                 for frame in parser.feed(data):
+                    self._log_frame("rx", frame.cmd, frame.seq, frame.payload)
                     self._dispatch(frame)
                 if parser.crc_errors != crc_seen:
                     with self._lock:
@@ -614,29 +747,21 @@ class TcpMcuLink(McuLink):
                     crc_seen = parser.crc_errors
 
     def _dispatch(self, frame: P.McuFrame) -> None:
-        if frame.is_report:
-            if frame.cmd == P.Report.EVENT:
-                self._on_event(frame)
-            elif frame.cmd == P.Report.COUNTERS:
-                self._on_counters(frame)
-            else:
-                log.debug("未知上报帧", extra={"cmd": f"0x{frame.cmd:02X}", "seq": frame.seq})
+        if not frame.is_ack:
+            log.debug("忽略非应答帧", extra={"cmd": f"0x{frame.cmd:02X}", "seq": frame.seq})
             return
-        if frame.is_ack:
-            if frame.cmd == P.Report.STATUS:
-                self._on_status(frame)
-            elif frame.payload:
-                self._resolve_waiter(frame.seq, frame.cmd, frame.payload[0], frame.payload[1:])
-            else:
-                log.warning("ACK 帧无 result 字节", extra={"cmd": f"0x{frame.cmd:02X}"})
-            return
-        log.debug("忽略非应答/非上报帧", extra={"cmd": f"0x{frame.cmd:02X}", "seq": frame.seq})
+        if frame.cmd == P.Report.STATUS:
+            self._on_status(frame)
+        elif frame.payload:
+            self._resolve_waiter(frame.seq, frame.cmd, frame.payload[0], frame.payload[1:])
+        else:
+            log.warning("ACK 帧无 result 字节", extra={"cmd": f"0x{frame.cmd:02X}"})
 
     def _on_status(self, frame: P.McuFrame) -> None:
-        """STATUS(0x81)：既是 HEARTBEAT 的 ACK（payload = result + StatusPayload），也可能是主动上报（裸 StatusPayload）。
+        """STATUS(0x81)：HEARTBEAT 的应答（payload = result + StatusPayload）。
 
-        任何 CRC 正确的 0x81 帧（包括只有 result 字节的 NACK）都说明对端活着，先刷新心跳看门狗；
-        只有带完整 StatusPayload 的帧才更新 ``last_status`` 快照与 RTT。
+        任何 CRC 正确的 0x81 帧（包括只有 result 字节的拒绝应答）都说明对端活着，先刷新看门狗；
+        只有带完整 StatusPayload 的帧才更新状态快照、RTT 与时钟同步。
         """
         payload = frame.payload
         now = time.monotonic()
@@ -644,11 +769,10 @@ class TcpMcuLink(McuLink):
             if self._conn is not None:
                 self._last_status_t = now
                 self._hb_fault = False
-        if len(payload) >= 1 + _STATUS_SIZE:
+        self._last_status_raw = bytes(payload)
+        if len(payload) >= 1 + P.STATUS_MIN_LEN:
             result, data = payload[0], payload[1:]
-        elif len(payload) == _STATUS_SIZE:  # 主动上报，无 result 字节
-            result, data = int(P.AckResult.OK), payload
-        elif payload:  # 只有 result：下位机对 HEARTBEAT 回 NACK（例如 fault 态回 DEVICE_FAULT）
+        elif payload:  # 只有 result：下位机拒绝了心跳（例如 fault 态回 DEVICE_FAULT）
             self._note_heartbeat_result(payload[0])
             self._resolve_waiter(frame.seq, frame.cmd, payload[0], b"")
             return
@@ -656,35 +780,56 @@ class TcpMcuLink(McuLink):
             log.warning("STATUS 帧为空", extra={"seq": frame.seq})
             return
         try:
-            sp = P.StatusPayload.unpack(data)
+            sp = P.StatusPayload.unpack_lenient(data)
         except P.ProtocolError as exc:
             log.warning("STATUS 负载解析失败", extra={"err": str(exc)})
             return
+        if len(data) < _STATUS_SIZE and self._warn_short_status:
+            self._warn_short_status = False
+            log.warning(
+                "下位机的 STATUS 比协议规定的短，缺的字段按 0 处理",
+                extra={"got": 1 + len(data), "expect": 1 + _STATUS_SIZE},
+            )
         self._note_heartbeat_result(result)
         changed_from: str | None = None
+        rebooted = False
         with self._lock:
             prev = self._last_status
             self._last_status = sp
             self._status_recv += 1
-            if sp.host_ms_echo:
-                rtt = (self._host_ms(now) - sp.host_ms_echo) & 0xFFFFFFFF
-                if rtt < _RTT_SANE_MS:
-                    self._rtt_ms = float(rtt)
+            if self._conn is not None and not self._online:
+                self._online = True
+                self._online_evt.set()
+            rtt = P.ticks_diff(host_ticks(now), sp.host_time_echo) / P.TICKS_PER_MS
+            if 0 <= rtt < _RTT_SANE_MS:
+                self._rtt_ms = rtt
+            if self._boot_id is not None and sp.boot_id != self._boot_id:
+                rebooted = True
+                self._boot_changes += 1
+                self._reset_sync()
+            self._boot_id = sp.boot_id
+            # 时钟差样本：下位机收到心跳末字节的时刻 − 主机开始发的时刻 − 这一帧在线上的时间
+            sample = (sp.mcu_time_rx - sp.host_time_echo - self._hb_tx_ticks) & _M32
+            if self._sync_ref is None:
+                self._sync_ref = sample
+            self._sync_deltas.append(P.ticks_diff(sample, self._sync_ref))
             if prev is None or prev.state != sp.state:
                 changed_from = prev.state_text if prev is not None else None
         self._resolve_waiter(frame.seq, frame.cmd, result, data)
+        if rebooted:
+            log.warning("下位机重启过（boot_id 变化），重新同步时钟", extra={"boot_id": sp.boot_id})
+            self._emit("reboot", boot_id=sp.boot_id)
         if changed_from is not None or prev is None:
             self._emit(
                 "status",
                 state=sp.state_text,
                 prev_state=changed_from,
-                encoder_count=sp.encoder_count,
                 queue_len=sp.queue_len,
                 faults=sp.fault_codes(),
             )
 
     def _note_heartbeat_result(self, result: int) -> None:
-        """记录心跳应答 result 的变化（被拒绝 ↔ 正常），只在变化时打日志，避免每 200 ms 刷屏。"""
+        """记录心跳应答 result 的变化（被拒绝 ↔ 正常），只在变化时打日志。"""
         with self._lock:
             if result == self._hb_nack_result:
                 return
@@ -715,48 +860,36 @@ class TcpMcuLink(McuLink):
             w.data = data
             w.event.set()
 
-    def _on_event(self, frame: P.McuFrame) -> None:
+    def _pull_events(self) -> None:
+        """READ_EVENTS：取走下位机缓存的事件并逐条发 ``event``。"""
         try:
-            ev = P.EventPayload.unpack(frame.payload)
-        except P.ProtocolError as exc:
-            log.warning("EVENT 负载解析失败", extra={"err": str(exc)})
+            events = self.read_events()
+        except (McuError, P.ProtocolError) as exc:
+            log.debug("读取下位机事件失败", extra={"err": str(exc)})
             return
-        if ev.level >= 2:
-            with self._lock:
-                self._event_faults[ev.code] = ev.text
-            log.warning(
-                "下位机故障事件",
-                extra={"code": f"0x{ev.code:04X}", "text": ev.text, "detail": ev.detail},
-            )
-        else:
-            log.info(
-                "下位机事件",
-                extra={
-                    "code": f"0x{ev.code:04X}",
-                    "level": ev.level,
-                    "text": ev.text,
-                    "detail": ev.detail,
-                },
-            )
-        self._emit("event", code=ev.code, level=ev.level, detail=ev.detail, text=ev.text)
-
-    def _on_counters(self, frame: P.McuFrame) -> None:
-        try:
-            cp = P.CountersPayload.unpack(frame.payload)
-        except P.ProtocolError as exc:
-            log.warning("COUNTERS 负载解析失败", extra={"err": str(exc)})
-            return
-        d = cp.to_dict()
-        with self._lock:
-            self._counters = d
-        self._emit("counters", **d)
+        for ev in events:
+            if ev.level >= 2:
+                with self._lock:
+                    self._event_faults[ev.code] = ev.text
+                log.warning(
+                    "下位机故障事件",
+                    extra={"code": f"0x{ev.code:04X}", "text": ev.text, "detail": ev.detail},
+                )
+            else:
+                log.info(
+                    "下位机事件",
+                    extra={
+                        "code": f"0x{ev.code:04X}",
+                        "level": ev.level,
+                        "text": ev.text,
+                        "detail": ev.detail,
+                    },
+                )
+            self._emit("event", code=ev.code, level=ev.level, detail=ev.detail, text=ev.text)
 
     # ---- 心跳线程 ----
-    @staticmethod
-    def _host_ms(now: float | None = None) -> int:
-        return int((time.monotonic() if now is None else now) * 1000) & 0xFFFFFFFF
-
     def _heartbeat_loop(self, stop: threading.Event) -> None:
+        last_counters = 0.0
         while not stop.wait(self.heartbeat_interval):
             conn = self._conn
             if conn is None:
@@ -764,22 +897,24 @@ class TcpMcuLink(McuLink):
             now = time.monotonic()
             with self._lock:
                 last = self._last_status_t if self._last_status_t is not None else conn.t_connected
+                sp = self._last_status
             age = now - last
             if age > self.heartbeat_timeout:
                 with self._lock:
                     self._hb_fault = True
                     self._heartbeat_timeouts += 1
-                log.warning(
-                    "心跳超时，置链路故障并重连",
-                    extra={"age_ms": round(age * 1000, 1), "timeout_s": self.heartbeat_timeout},
-                )
-                self._emit("fault", code="MCU_HEARTBEAT_TIMEOUT", age_ms=round(age * 1000, 1))
+                if self._online:  # 从没应答过的（下位机没上电 / 没接线）不算"掉线"，不报故障事件
+                    log.warning(
+                        "心跳超时，置链路故障并重连",
+                        extra={"age_ms": round(age * 1000, 1), "timeout_s": self.heartbeat_timeout},
+                    )
+                    self._emit("fault", code="MCU_HEARTBEAT_TIMEOUT", age_ms=round(age * 1000, 1))
                 self._drop_conn(conn, "心跳超时")
                 continue
             try:
                 self._request(
                     P.Cmd.HEARTBEAT,
-                    P.pack_heartbeat(self._host_ms(now)),
+                    None,  # 负载（主机时钟）在发送锁内、写出前一刻才取，减小同步误差
                     need_ack=False,
                     timeout=self.ack_timeout,
                     retries=0,
@@ -789,6 +924,12 @@ class TcpMcuLink(McuLink):
                     self._hb_sent += 1
             except McuError as exc:
                 log.debug("心跳发送失败", extra={"err": str(exc)})
+                continue
+            if sp is not None and sp.events_pending > 0 and self.supports(P.Cmd.READ_EVENTS):
+                self._pull_events()
+            if sp is not None and now - last_counters >= 1.0:
+                last_counters = now
+                self._emit("counters", **sp.counters())  # 每秒一次，供界面刷新计数
 
     # ---- 收发 ----
     def _alloc_seq(self) -> int:
@@ -796,17 +937,42 @@ class TcpMcuLink(McuLink):
         self._seq = self._seq % 0xFFFF + 1
         return self._seq
 
-    def _sendall(self, conn: _Conn, data: bytes) -> None:
+    def _log_frame(self, direction: str, cmd: int, seq: int, payload: bytes) -> None:
+        """记进调试用的帧环形缓冲；心跳和状态帧太密，不记。"""
+        if cmd in (P.Cmd.HEARTBEAT, P.Report.STATUS):
+            return
         try:
-            conn.sock.sendall(data)
+            name = P.Cmd(cmd & 0x7F).name + ("_ACK" if cmd & P.ACK_FLAG else "")
+        except ValueError:
+            name = f"0x{cmd:02X}"
+        self._frame_log.append(
+            {
+                "t": round(time.time(), 3),
+                "dir": direction,
+                "cmd": name,
+                "seq": seq,
+                "len": len(payload),
+                "hex": payload[:_FRAME_LOG_HEX_BYTES].hex(" ").upper()
+                + (" …" if len(payload) > _FRAME_LOG_HEX_BYTES else ""),
+            }
+        )
+
+    def _write(self, conn: _Conn, data: bytes) -> None:
+        try:
+            conn.tr.write(data)
         except OSError as exc:
-            self._drop_conn(conn, f"send 错误: {exc}")
+            self._drop_conn(conn, f"发送错误: {exc}")
             raise McuDisconnected(f"下位机发送失败: {exc}") from exc
 
     def send(
         self, cmd: int, payload: bytes = b"", *, need_ack: bool = True, timeout: float | None = None
     ) -> Ack:
         """发送一帧；``timeout`` 为 None 时用 ``ack_timeout``。详见类文档。"""
+        if not self.connected:
+            raise McuDisconnected(f"下位机未连接 ({self.port})")
+        if not self.supports(cmd):
+            self._skipped_unsupported += 1
+            return Ack(ok=True, result=0)
         return self._request(
             cmd,
             payload,
@@ -819,7 +985,7 @@ class TcpMcuLink(McuLink):
     def _request(
         self,
         cmd: int,
-        payload: bytes,
+        payload: bytes | None,
         *,
         need_ack: bool,
         timeout: float,
@@ -830,23 +996,25 @@ class TcpMcuLink(McuLink):
         waiter: _Waiter | None = None
         with self._send_lock:
             seq = self._alloc_seq()
+            if payload is None:  # 心跳：时钟在这里取
+                payload = P.pack_heartbeat(host_ticks())
             data = P.encode(cmd, payload, seq=seq)
-            # "取当前连接"与"登记等待者"在同一个 _lock 临界区内：_drop_conn 清空等待者表也在 _lock 内，
-            # 因此等待者要么被 _drop_conn 标记为 disconnected，要么这里直接看到未连接，不会漏标。
+            # "取当前连接"与"登记等待者"在同一个 _lock 临界区内，见 _drop_conn
             with self._lock:
                 conn = self._conn
                 if conn is None:
-                    raise McuDisconnected(f"下位机未连接 ({self.host}:{self.port})")
+                    raise McuDisconnected(f"下位机未连接 ({self.port})")
                 if need_ack:
                     waiter = _Waiter(seq, cmd)
                     self._waiters[seq] = waiter
             try:
-                self._sendall(conn, data)
+                self._write(conn, data)
             except McuDisconnected:
                 if waiter is not None:
                     with self._lock:
                         self._waiters.pop(seq, None)
                 raise
+            self._log_frame("tx", cmd, seq, payload)
         if waiter is None:
             return Ack(ok=True, result=0, seq=seq, elapsed_ms=(time.monotonic() - t0) * 1000)
 
@@ -865,13 +1033,12 @@ class TcpMcuLink(McuLink):
                     extra={"cmd": f"0x{cmd:02X}", "seq": seq, "attempt": attempt},
                 )
                 with self._send_lock:
-                    self._sendall(conn, data)  # 失败直接抛 McuDisconnected（_sendall 已断开连接）
+                    self._write(conn, data)  # 失败直接抛 McuDisconnected
         finally:
             with self._lock:
                 self._waiters.pop(seq, None)
         elapsed = (time.monotonic() - t0) * 1000
         if waiter.disconnected or (not timed_out and not waiter.event.is_set()):
-            # 后一种情形理论上不可达（等待者未被唤醒也未超时），兜底按断开处理，绝不能误报成 NACK
             raise McuDisconnected(f"等待 ACK 期间链路断开 cmd=0x{cmd:02X} seq={seq}")
         if timed_out:
             with self._lock:
@@ -896,23 +1063,61 @@ class TcpMcuLink(McuLink):
             retries=attempt,
         )
 
+    # ---- 时钟 ----
+    def _sync_state(self) -> tuple[int | None, float | None, int]:
+        """``(时钟差 u32 或 None, 波动 ms 或 None, 样本数)``；调用方须持有 ``_lock``。"""
+        n = len(self._sync_deltas)
+        if self._sync_ref is None or n == 0:
+            return None, None, 0
+        lo, hi = min(self._sync_deltas), max(self._sync_deltas)
+        jitter = (hi - lo) / P.TICKS_PER_MS
+        if n < _SYNC_MIN_SAMPLES:
+            return None, jitter, n
+        return (self._sync_ref + lo) & _M32, jitter, n
+
+    def mcu_time(self, host_time_s: float | None = None) -> int | None:
+        """主机时刻（``time.monotonic()`` 秒）换成下位机时钟（0.1 ms，u32）；未同步返回 None。"""
+        with self._lock:
+            offset, _, _ = self._sync_state()
+        if offset is None:
+            return None
+        return (host_ticks(host_time_s) + offset) & _M32
+
     def send_eject(self, batch: list[EjectItem]) -> None:
-        """喷阀批：按 100 条拆帧，发送锁内一次 ``sendall``；不等 ACK；未连接时计 ``eject_dropped_offline``。"""
+        """喷阀批：换算到下位机时钟，按 100 条拆帧，一次写出；不等 ACK。
+
+        未连接计 ``eject_dropped_offline``；未完成时钟同步计 ``eject_dropped_nosync``。
+        """
         if not batch:
             return
-        items = [b.as_tuple() for b in batch]
         with self._send_lock:
             with self._lock:
                 conn = self._conn
+                offset, _, _ = self._sync_state()
             if conn is None:
                 self.eject_dropped_offline += len(batch)
                 return
+            if offset is None:
+                self.eject_dropped_nosync += len(batch)
+                return
+            items = [
+                (
+                    (host_ticks(b.t_open) + offset) & _M32,
+                    _ms_to_ticks(b.duration * 1000.0),
+                    int(b.nozzle_first),
+                    int(b.nozzle_last),
+                )
+                for b in batch
+            ]
             frames = []
             for i in range(0, len(items), P.EJECT_MAX_ITEMS):
                 chunk = items[i : i + P.EJECT_MAX_ITEMS]
-                frames.append(P.encode(P.Cmd.EJECT, P.pack_eject(chunk), seq=self._alloc_seq()))
+                seq = self._alloc_seq()
+                payload = P.pack_eject(chunk)
+                frames.append(P.encode(P.Cmd.EJECT, payload, seq=seq))
+                self._log_frame("tx", P.Cmd.EJECT, seq, payload)
             try:
-                self._sendall(conn, b"".join(frames))
+                self._write(conn, b"".join(frames))
             except McuDisconnected:
                 self.eject_dropped_offline += len(batch)
                 return
@@ -924,9 +1129,9 @@ class TcpMcuLink(McuLink):
     def status(self) -> McuStatus:
         now = time.monotonic()
         with self._lock:
-            connected = self._conn is not None
             sp = self._last_status
             last_t = self._last_status_t
+            alive = self._conn is not None and self._online and last_t is not None
             faults: list[str] = []
             if sp is not None:
                 for c in sp.fault_codes():
@@ -940,23 +1145,26 @@ class TcpMcuLink(McuLink):
             if self._hb_nack_result != P.AckResult.OK:
                 text = P.ACK_RESULT_TEXT.get(self._hb_nack_result, f"result={self._hb_nack_result}")
                 faults.append(f"心跳被拒绝: {text}")
+            offset, jitter, _ = self._sync_state()
             return McuStatus(
-                connected=connected,
-                state=sp.state_text if (connected and sp is not None) else "unknown",
-                encoder_count=sp.encoder_count if sp is not None else 0,
-                last_heartbeat_ms=(now - last_t) * 1000 if (connected and last_t) else None,
+                connected=alive,
+                state=sp.state_text if (alive and sp is not None) else "unknown",
+                last_heartbeat_ms=(now - last_t) * 1000 if (alive and last_t) else None,
                 rtt_ms=self._rtt_ms,
                 faults=faults,
                 queue_len=sp.queue_len if sp is not None else 0,
-                belt_speed=sp.belt_speed if sp is not None else 0,
                 pressure=None if (sp is None or sp.pressure == 0xFFFF) else sp.pressure,
-                counters=dict(self._counters),
+                counters=sp.counters() if sp is not None else {},
                 reconnects=self._reconnects,
                 ack_timeouts=self._ack_timeouts,
+                port=self.port,
+                synced=alive and offset is not None,
+                sync_jitter_ms=jitter,
+                boot_id=self._boot_id,
             )
 
     def debug_counters(self) -> dict[str, Any]:
-        """链路内部计数（排障用）；``backoff_s`` 为最近一次断开/连接失败后采用的退避秒数。"""
+        """链路内部计数（排障用）；``backoff_s`` 为最近一次断开/打开失败后采用的退避秒数。"""
         with self._lock:
             return {
                 "reconnects": self._reconnects,
@@ -968,7 +1176,33 @@ class TcpMcuLink(McuLink):
                 "crc_errors": self._crc_errors,
                 "hb_sent": self._hb_sent,
                 "status_recv": self._status_recv,
+                "boot_changes": self._boot_changes,
                 "eject_frames_sent": self.eject_frames_sent,
                 "eject_items_sent": self.eject_items_sent,
                 "eject_dropped_offline": self.eject_dropped_offline,
+                "eject_dropped_nosync": self.eject_dropped_nosync,
+                "skipped_unsupported": self._skipped_unsupported,
             }
+
+    def debug_info(self) -> dict[str, Any]:
+        with self._lock:
+            offset, jitter, n = self._sync_state()
+            frames = list(self._frame_log)
+        raw = self._last_status_raw
+        return {
+            "kind": "serial",
+            "port": self.port,
+            "baudrate": self.baudrate,
+            "profile": self.cfg.system.mcu_profile,
+            "status_len": len(raw),
+            "status_expect_len": 1 + _STATUS_SIZE,
+            "status_hex": raw.hex(" ").upper(),
+            "sync": {
+                "synced": offset is not None,
+                "samples": n,
+                "jitter_ms": None if jitter is None else round(jitter, 2),
+                "offset_ticks": offset,
+            },
+            "link": self.debug_counters(),
+            "frames": frames,
+        }

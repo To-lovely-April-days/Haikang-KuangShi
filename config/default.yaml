@@ -7,9 +7,10 @@ system:
   data_dir: /data/oresorter
   api_host: 0.0.0.0
   api_port: 8000
-  mcu_kind: tcp            # tcp | mock
-  mcu_host: 192.168.1.30
-  mcu_port: 5000
+  mcu_kind: serial         # serial | mock
+  mcu_serial_port: /dev/ttyUSB0
+  mcu_baudrate: 921600
+  mcu_profile: full        # full | basic（下位机只实现了心跳、喷阀、单阀检测时用 basic）
   auto_run_on_boot: true
   preview_max_fps: 10
   preview_jpeg_quality: 70
@@ -21,11 +22,16 @@ system:
   allow_power_actions: false   # 真机 jetson.yaml 置 true 才会真正 poweroff/reboot
   cors_origins: []             # HMI 与后端不同源（如独立静态站点）时填来源，如 ["http://192.168.1.20"]
 
-valve:                     # → 下位机（单位待定，见 docs/04 §9）
-  open_time: 255           # 0~255
-  hold: 255                # 0~255
-  reblow: 20               # 0~50
-  delay: 376               # 0~800
+valve:                     # 喷阀（docs/04 v0.2）
+  open_time: 255           # 0~255，下位机驱动参数（硬件含义待确认）
+  hold: 255                # 0~255，同上
+  reblow: 20               # 0~50，同上
+  delay: 376               # 0~800 ms，物料从相机扫描线到喷嘴的时间，现场标定
+  lead: 3.0                # 0~50 ms，开阀提前量
+  lag: 2.0                 # 0~50 ms，关阀滞后量
+  min_blow: 5.0            # 0.1~200 ms，最短吹气时间
+  max_blow: 200.0          # 1~500 ms，单次开阀时长上限（下发下位机）
+  test_blow: 20.0          # 0.1~500 ms，喷阀检测 / 手动吹气的开阀时长
 
 valve_test:
   hole: 0                  # 0~(相机数×64)

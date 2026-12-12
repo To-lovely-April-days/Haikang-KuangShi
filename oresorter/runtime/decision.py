@@ -20,7 +20,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +31,8 @@ from oresorter.log import get_logger
 from oresorter.mcu.link import EjectItem
 
 if TYPE_CHECKING:
-    from oresorter.config import BlowParams
+    from oresorter.camera.base import Frame
+    from oresorter.config import BlowParams, ValveParams
     from oresorter.vision.nozzle import NozzleMap
     from oresorter.vision.segment import Particle
 
@@ -171,20 +173,102 @@ def decide_batch(
     ]
 
 
+LINE_CLOCK_WINDOW = 64
+"""行时钟：用最近多少块估计"行号 → 时刻"。"""
+
+LINE_CLOCK_MIN_SPAN_S = 0.2
+"""行时钟：窗口跨度不到这么长时，行频用标称值（两块之间的时间差太短，估不准）。"""
+
+
+class LineClock:
+    """全局行号 → 主机时刻（``time.monotonic()`` 秒）。
+
+    每块图只有一个时间戳 ``frame.ts``（收到整块的时刻），块内各行的时刻要按行频反推：
+    ``t(line) = base + line / rate``。
+
+    - ``rate``：窗口内首尾两块的行数差 ÷ 时间差。不直接用配置里的行频，是因为相机实际行频可能
+      和设定值不同（曝光过长时相机会自己降行频）；窗口太短时退回标称值。
+    - ``base``：各块 ``ts − line_end / rate`` 的**最小值**。取图回调被调度得晚只会让时间戳偏大，
+      取最小值可以滤掉这种抖动。
+
+    ``frame.ts`` 里固定的一段延迟（相机出图、网络传输）没法从这里知道，它被并进现场标定的
+    ``valve.delay`` 里。行号不连续（重新开流）时自动重来。
+    """
+
+    def __init__(self, nominal_rate_hz: float, window: int = LINE_CLOCK_WINDOW):
+        self.nominal_rate = max(1.0, float(nominal_rate_hz))
+        self._frames: deque[tuple[int, float]] = deque(maxlen=int(window))  # (line_end, ts)
+        self._rate = self.nominal_rate
+        self._base: float | None = None
+
+    @property
+    def rate(self) -> float:
+        """当前采用的行频（Hz）。"""
+        return self._rate
+
+    @property
+    def ready(self) -> bool:
+        return self._base is not None
+
+    def reset(self) -> None:
+        self._frames.clear()
+        self._rate = self.nominal_rate
+        self._base = None
+
+    def update(self, frame: Frame) -> None:
+        line_end, ts = int(frame.line_end), float(frame.ts)
+        if self._frames and (line_end <= self._frames[-1][0] or ts < self._frames[-1][1]):
+            self.reset()  # 行号或时间倒退：重新开流了
+        self._frames.append((line_end, ts))
+        l0, t0 = self._frames[0]
+        span = ts - t0
+        if span >= LINE_CLOCK_MIN_SPAN_S and line_end > l0:
+            self._rate = (line_end - l0) / span
+        else:
+            self._rate = self.nominal_rate
+        self._base = min(t - le / self._rate for le, t in self._frames)
+
+    def time_of(self, line: int) -> float:
+        """行 ``line`` 扫描完成的时刻。
+
+        Raises:
+            RuntimeError: 还没有收到过任何一块。
+        """
+        if self._base is None:
+            raise RuntimeError("行时钟尚未初始化")
+        return self._base + (int(line) + 1) / self._rate
+
+
+def blow_window(t_head: float, t_tail: float, valve: ValveParams) -> tuple[float, float]:
+    """一颗矿石的开阀时刻与时长（秒），见 docs/04 v0.2 §6.3。
+
+    ``t_open = T_head + delay − lead``，``t_close = T_tail + delay + lag``，
+    时长不短于 ``min_blow``、不长于 ``max_blow``。
+    """
+    delay = valve.delay / 1000.0
+    t_open = t_head + delay - valve.lead / 1000.0
+    t_close = t_tail + delay + valve.lag / 1000.0
+    duration = min(max(t_close - t_open, valve.min_blow / 1000.0), valve.max_blow / 1000.0)
+    return t_open, duration
+
+
 def eject_items_counted(
     particles: Sequence[Particle],
     decisions: Sequence[Decision],
     nozzle_map: NozzleMap,
     *,
     offset_x: int,
+    line_time: Callable[[int], float],
+    valve: ValveParams,
     expand: int = 0,
-    flags: int = 0,
 ) -> tuple[list[EjectItem], int]:
     """``blow=True`` 的颗粒 → ``EjectItem`` 列表，并返回被跳过的数量。
 
     颗粒 ``x_range`` 是 **图像列号**，加上相机 ``offset_x`` 才是传感器坐标（喷头映射的坐标系）。
+    头部行号 = ``trailing_line − 高度 + 1``；``line_time`` 把行号换成主机时刻（``LineClock.time_of``），
+    再由 :func:`blow_window` 得到开阀时刻与时长——从头部到达喷嘴吹到尾部离开。
     跳过：``nozzle_map.global_span`` 为 ``None``（颗粒完全落在起始/结束像素之外）、
-    ``trailing_line < 0``（拼接器未填写全局行号，无法给下位机定时）。
+    ``trailing_line < 0``（拼接器未填写全局行号，无法定时）。
 
     Raises:
         ValueError: ``particles`` 与 ``decisions`` 长度不一致。
@@ -210,12 +294,15 @@ def eject_items_counted(
                 extra={"x_range": [x0 + off, x1 + off], "trailing_line": p.trailing_line},
             )
             continue
+        tail = int(p.trailing_line)
+        head = tail - int(p.bbox[3]) + 1
+        t_open, duration = blow_window(line_time(head), line_time(tail), valve)
         items.append(
             EjectItem(
-                line=int(p.trailing_line),
+                t_open=t_open,
+                duration=duration,
                 nozzle_first=int(span[0]),
                 nozzle_last=int(span[1]),
-                flags=int(flags),
             )
         )
     return items, skipped
@@ -227,11 +314,18 @@ def eject_items(
     nozzle_map: NozzleMap,
     *,
     offset_x: int,
+    line_time: Callable[[int], float],
+    valve: ValveParams,
     expand: int = 0,
-    flags: int = 0,
 ) -> list[EjectItem]:
     """同 :func:`eject_items_counted`，只返回 ``EjectItem`` 列表。"""
     items, _ = eject_items_counted(
-        particles, decisions, nozzle_map, offset_x=offset_x, expand=expand, flags=flags
+        particles,
+        decisions,
+        nozzle_map,
+        offset_x=offset_x,
+        line_time=line_time,
+        valve=valve,
+        expand=expand,
     )
     return items

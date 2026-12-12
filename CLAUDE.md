@@ -13,7 +13,7 @@ HMI 界面也在本仓库：`hmi/` 是 Vue 3 + TypeScript + Vite 工程，`npm r
 1. `docs/01_技术选型与架构.md` — 已拍板的选型、网络拓扑、模块划分、识别管线、可靠性设计、数据目录、配置项与取值范围
 2. `docs/02_开发任务书.md` — 分阶段任务、每个模块的职责/接口/测试要求、验收标准
 3. `docs/03_前端接口清单.md` — 与 HMI 的接口契约（REST + WebSocket），改接口必须同步改这份文档
-4. `docs/04_下位机协议草案.md` — 与下位机主控的帧格式与指令表（草案，待与 MCU 同事确认，TBD 项已标出）
+4. `docs/04_下位机协议_v0.2_定义稿.md` — 与下位机主控的串口协议（后端已按它实现；`04_下位机协议草案.md` 是已废弃的 v0.1）
 5. `docs/00_原始需求/需求整理.md` — 客户流程文档与 7 个界面的功能整理（需求来源，有疑问以此为准）
 
 ## 硬约束（违反即为 bug）
@@ -52,6 +52,6 @@ python -m oresorter.cli replay --images /path/to/frames     # 回放大图走一
 ## Jetson 环境提示
 
 - 海康 MVS SDK 安装在 `/opt/MVS`，Python 封装在 `/opt/MVS/Samples/aarch64/Python/MvImport`；运行前需要 `export MVCAM_COMMON_RUNENV=/opt/MVS/lib` 与 `LD_LIBRARY_PATH` 追加 `/opt/MVS/lib/aarch64`。
-- 相机走 5G 网口直连（MTU 9000，静态 IP），HMI 与下位机走 1G 网口经工业交换机。
+- 相机走 5G 网口直连（MTU 9000，静态 IP），HMI 走 1G 网口经工业交换机；下位机走 USB 转 RS422 串口（`/dev/ttyUSB0`，921600 bps）。
 - 运行前 `sudo nvpmodel -m 0 && sudo jetson_clocks` 锁频；`trtexec` 在 `/usr/src/tensorrt/bin/`。
 - TensorRT 引擎文件（`model.plan`）绑定设备与 TensorRT 版本，必须在算力盒上生成，不要提交到仓库。

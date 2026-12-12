@@ -7,11 +7,13 @@ import math
 import numpy as np
 import pytest
 
-from oresorter.config import BlowParams
-from oresorter.mcu.link import EjectItem
+from oresorter.camera.base import Frame
+from oresorter.config import BlowParams, ValveParams
 from oresorter.runtime import decision as D
 from oresorter.runtime.decision import (
     Decision,
+    LineClock,
+    blow_window,
     decide,
     decide_batch,
     eject_items,
@@ -29,13 +31,14 @@ def make_particle(
     *,
     x: int = 100,
     w: int = 20,
+    h: int = 20,
     area: int = 400,
     truncated: bool = False,
     trailing_line: int = 1234,
 ) -> Particle:
     crop = np.zeros((10, 10, 4), np.uint8)
     return Particle(
-        bbox=(x, 50, w, 20),
+        bbox=(x, 50, w, h),
         centroid_x=x + w / 2,
         centroid_y=60.0,
         area=area,
@@ -207,30 +210,94 @@ def _blown(n: int) -> list[Decision]:
     return [Decision(True, "C", 0.9, D.REASON_BLOW) for _ in range(n)]
 
 
+VALVE = ValveParams(delay=100, lead=3.0, lag=2.0, min_blow=5.0, max_blow=200.0)
+RATE = 1000.0  # 行/秒：1 行 = 1 ms，便于心算
+
+
+def _line_time(line: int) -> float:
+    """行号 → 时刻：第 ``line`` 行在 ``(line + 1) / RATE`` 秒扫描完。"""
+    return (line + 1) / RATE
+
+
+def _eject(parts, decisions, nm, **kw):
+    kw.setdefault("line_time", _line_time)
+    kw.setdefault("valve", VALVE)
+    return eject_items(parts, decisions, nm, **kw)
+
+
 def test_eject_items_offset_and_expand():
     nm = NozzleMap(0, 4096, 64)  # 每喷头 64 px
-    p = make_particle(x=100, w=20, trailing_line=777)  # x_range (100, 119) → 喷头 2
-    items = eject_items([p], _blown(1), nm, offset_x=0)
-    assert items == [EjectItem(line=777, nozzle_first=2, nozzle_last=2, flags=0)]
+    p = make_particle(x=100, w=20, h=30, trailing_line=777)  # x_range (100, 119) → 喷头 2
+    (it,) = _eject([p], _blown(1), nm, offset_x=0)
+    assert (it.nozzle_first, it.nozzle_last) == (2, 2)
+    # 头部行 = 777 − 30 + 1 = 748 → 0.749 s；尾部行 777 → 0.778 s
+    assert it.t_open == pytest.approx(0.749 + 0.100 - 0.003)
+    assert it.duration == pytest.approx((0.778 + 0.100 + 0.002) - it.t_open)
     # offset_x 是传感器坐标偏移：+64 → 喷头 3
-    assert eject_items([p], _blown(1), nm, offset_x=64)[0].nozzle_first == 3
+    assert _eject([p], _blown(1), nm, offset_x=64)[0].nozzle_first == 3
     # 跨喷头：x 120~199 → 2~4（含 3 的边界 128、192）
     wide = make_particle(x=120, w=80, trailing_line=5)
-    it = eject_items([wide], _blown(1), nm, offset_x=0)[0]
+    it = _eject([wide], _blown(1), nm, offset_x=0)[0]
     assert (it.nozzle_first, it.nozzle_last) == (2, 4)
     # expand=1 向两侧各扩一个
-    it2 = eject_items([wide], _blown(1), nm, offset_x=0, expand=1)[0]
+    it2 = _eject([wide], _blown(1), nm, offset_x=0, expand=1)[0]
     assert (it2.nozzle_first, it2.nozzle_last) == (1, 5)
     # 两侧裁到 1..n
     left = make_particle(x=0, w=10, trailing_line=1)
-    it3 = eject_items([left], _blown(1), nm, offset_x=0, expand=3)[0]
+    it3 = _eject([left], _blown(1), nm, offset_x=0, expand=3)[0]
     assert (it3.nozzle_first, it3.nozzle_last) == (1, 4)
+
+
+def test_blow_window_covers_head_to_tail_with_limits():
+    # 长 40 ms 的矿石：提前 3 ms 开，尾部过后再吹 2 ms → 45 ms
+    t_open, dur = blow_window(1.000, 1.040, VALVE)
+    assert t_open == pytest.approx(1.000 + 0.100 - 0.003) and dur == pytest.approx(0.045)
+    # 很短的矿石：不短于 min_blow
+    _, dur = blow_window(1.000, 1.0005, VALVE.model_copy(update={"min_blow": 8.0}))
+    assert dur == pytest.approx(0.008)
+    # 特别长的：不长于 max_blow
+    _, dur = blow_window(1.000, 2.000, VALVE)
+    assert dur == pytest.approx(0.200)
+    # 延时、提前量可调
+    t_open, _ = blow_window(1.0, 1.01, VALVE.model_copy(update={"delay": 0, "lead": 0.0}))
+    assert t_open == pytest.approx(1.0)
+
+
+def _frame(line_end: int, ts: float, lines: int = 100):
+    return Frame(seq=0, line_start=line_end - lines, image=np.zeros((lines, 4, 3), np.uint8), ts=ts)
+
+
+def test_line_clock_estimates_rate_and_filters_jitter():
+    clock = LineClock(nominal_rate_hz=1000.0)
+    assert not clock.ready
+    with pytest.raises(RuntimeError):
+        clock.time_of(0)
+    clock.update(_frame(100, 10.100))
+    assert clock.ready and clock.rate == 1000.0, "只有一块：用标称行频"
+    assert clock.time_of(99) == pytest.approx(10.100), "块的最后一行 ≈ 收到这一块的时刻"
+    assert clock.time_of(0) == pytest.approx(10.001)
+    # 实际行频只有 800（相机被曝光限制降了行频）：用时间戳估出来，而不是信配置
+    clock.reset()
+    for i in range(1, 21):
+        clock.update(_frame(i * 100, 20.0 + i * 0.125))
+    assert clock.rate == pytest.approx(800.0, rel=1e-6)
+    assert clock.time_of(2000 - 1) == pytest.approx(22.5)
+    assert clock.time_of(2000 - 1 - 80) == pytest.approx(22.4)
+    # 个别块的时间戳偏晚（取图回调被调度晚了）不影响换算
+    clock.reset()
+    for i in range(1, 21):
+        late = 0.030 if i in (7, 13) else 0.0
+        clock.update(_frame(i * 100, 30.0 + i * 0.1 + late))
+    assert clock.time_of(2000 - 1) == pytest.approx(32.0, abs=1e-6)
+    # 行号倒退（重新开流）：自动重来
+    clock.update(_frame(100, 40.0))
+    assert clock.rate == 1000.0 and clock.time_of(99) == pytest.approx(40.0)
 
 
 def test_eject_items_global_numbering_for_second_camera():
     nm = NozzleMap(0, 4096, 64, camera_index=1)
     p = make_particle(x=0, w=10, trailing_line=9)
-    it = eject_items([p], _blown(1), nm, offset_x=0)[0]
+    it = _eject([p], _blown(1), nm, offset_x=0)[0]
     assert (it.nozzle_first, it.nozzle_last) == (65, 65)
 
 
@@ -242,17 +309,23 @@ def test_eject_items_skips_out_of_range_unknown_line_and_not_blown():
     not_blown = make_particle(x=700, w=20, trailing_line=3)
     decisions = [*_blown(3), Decision(False, "A", 0.9, D.REASON_CLASS_NOT_SELECTED)]
     items, skipped = eject_items_counted(
-        [outside, inside, unknown_line, not_blown], decisions, nm, offset_x=0
+        [outside, inside, unknown_line, not_blown],
+        decisions,
+        nm,
+        offset_x=0,
+        line_time=_line_time,
+        valve=VALVE,
     )
-    assert [it.line for it in items] == [2]
+    assert len(items) == 1 and (items[0].nozzle_first, items[0].nozzle_last) == (2, 2)
     assert skipped == 2, "越界与无行号各算一次跳过；未吹的不算"
     # offset_x 把越界颗粒移进有效区
-    items2, skipped2 = eject_items_counted([outside], _blown(1), nm, offset_x=500)
+    items2, skipped2 = eject_items_counted(
+        [outside], _blown(1), nm, offset_x=500, line_time=_line_time, valve=VALVE
+    )
     assert len(items2) == 1 and skipped2 == 0
     with pytest.raises(ValueError):
-        eject_items([inside], [], nm, offset_x=0)
+        _eject([inside], [], nm, offset_x=0)
     # 部分相交只取相交部分
     straddle = make_particle(x=500, w=100, trailing_line=4)  # 500~599 ∩ [512,1024) → 喷头 1~2
-    it = eject_items([straddle], _blown(1), nm, offset_x=0)[0]
+    it = _eject([straddle], _blown(1), nm, offset_x=0)[0]
     assert (it.nozzle_first, it.nozzle_last) == (1, 2)
-    assert it.as_tuple() == (4, 1, 2, 0)

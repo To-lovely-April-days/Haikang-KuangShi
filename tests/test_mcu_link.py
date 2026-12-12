@@ -1,11 +1,11 @@
-"""TcpMcuLink 对 MockMcuServer（127.0.0.1 随机端口）：连接/心跳/参数下发、ACK 重发幂等、
-超时置故障重连、服务端断线重连、心跳超时、EVENT 故障、并发 ACK 匹配、COUNTERS 推送、线程不泄漏、
-回调内 close、close 与连接竞争、重发失败不误报 NACK、心跳 NACK 不断链、不应答时的退避。"""
+"""SerialMcuLink 对 MockMcuServer（回环传输代替真实串口）：连接/心跳/参数下发、ACK 重发幂等、
+超时置故障重连、对端断开重连、心跳超时、事件读取、时钟同步与喷阀时刻换算、下位机重启检测、
+并发 ACK 匹配、线程不泄漏、回调内 close、close 与连接竞争、心跳被拒绝不断链、不应答时的退避；
+以及 SerialTransport 在伪终端上的收发。"""
 
 from __future__ import annotations
 
-import itertools
-import socket
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -19,9 +19,11 @@ from oresorter.mcu.link import (
     McuDisconnected,
     McuNack,
     McuTimeout,
-    TcpMcuLink,
+    SerialMcuLink,
+    SerialTransport,
+    Transport,
 )
-from oresorter.mcu.mock import MockMcuServer
+from oresorter.mcu.mock import McuModel, MockMcuServer, SocketTransport
 from tests.conftest import make_cfg
 
 FAST = {
@@ -30,7 +32,6 @@ FAST = {
     "ack_timeout": 0.1,
     "backoff_min": 0.05,
     "backoff_max": 0.2,
-    "connect_timeout": 0.5,
 }
 
 
@@ -60,7 +61,7 @@ def baseline():
 
 @pytest.fixture
 def server(baseline):
-    srv = MockMcuServer(counters_interval=0.2)
+    srv = MockMcuServer()
     srv.start()
     assert srv.port > 0
     yield srv
@@ -69,11 +70,11 @@ def server(baseline):
 
 @pytest.fixture
 def make_link(server, tmp_path):
-    links: list[TcpMcuLink] = []
+    links: list[SerialMcuLink] = []
 
-    def _make(**over) -> TcpMcuLink:
+    def _make(**over) -> SerialMcuLink:
         kw = {**FAST, **over}
-        lk = TcpMcuLink(make_cfg(tmp_path), host="127.0.0.1", port=server.port, **kw)
+        lk = SerialMcuLink(make_cfg(tmp_path), transport_factory=server.transport_factory(), **kw)
         links.append(lk)
         return lk
 
@@ -83,7 +84,7 @@ def make_link(server, tmp_path):
 
 
 @pytest.fixture
-def link(make_link, server) -> TcpMcuLink:
+def link(make_link, server) -> SerialMcuLink:
     """已连接、且初始参数下发 + RESET_LINK 已完成的链路。"""
     lk = make_link()
     lk.connect()
@@ -121,11 +122,11 @@ def test_no_auto_push(make_link, server):
     assert server.recent(P.Cmd.SET_PARAM) == []
 
 
-def test_params_roundtrip_nack_and_state(link: TcpMcuLink, server):
-    ack = link.set_params({P.ParamId.DELAY: 123, P.ParamId.CLEAN_TIME: 7})
+def test_params_roundtrip_nack_and_state(link: SerialMcuLink, server):
+    ack = link.set_params({P.ParamId.MAX_BLOW: 123, P.ParamId.CLEAN_TIME: 7})
     assert ack.ok and ack.retries == 0 and ack.seq > 0
-    assert link.get_params([P.ParamId.DELAY, P.ParamId.CLEAN_TIME]) == {
-        P.ParamId.DELAY: 123,
+    assert link.get_params([P.ParamId.MAX_BLOW, P.ParamId.CLEAN_TIME]) == {
+        P.ParamId.MAX_BLOW: 123,
         P.ParamId.CLEAN_TIME: 7,
     }
     nacks = []
@@ -143,14 +144,13 @@ def test_params_roundtrip_nack_and_state(link: TcpMcuLink, server):
     assert server.model.state == P.McuState.PAUSED
     link.stop()
     assert server.model.state == P.McuState.STOPPED
-    server.model._enc_base = 999
-    link.sync()
-    assert server.model.encoder_count == 0 and server.model.sync_count == 1
 
 
-def test_send_eject_splits_frames(link: TcpMcuLink, server):
+def test_send_eject_splits_frames(link: SerialMcuLink, server):
     link.run()
-    link.send_eject([EjectItem(line=10**6 + i, nozzle_first=1, nozzle_last=2) for i in range(250)])
+    assert wait_for(lambda: link.status.synced, 1.0)
+    now = time.monotonic()
+    link.send_eject([EjectItem(now + 0.5 + i * 0.001, 0.01, 1, 2) for i in range(250)])
     assert wait_for(lambda: server.model.eject_rx == 250, 1.0)
     ejects = server.recent(P.Cmd.EJECT)
     assert len(ejects) == 3
@@ -163,7 +163,7 @@ def test_send_eject_splits_frames(link: TcpMcuLink, server):
 
 def test_eject_offline_is_counted(make_link):
     lk = make_link()
-    lk.send_eject([EjectItem(1, 1, 1)] * 5)
+    lk.send_eject([EjectItem(time.monotonic(), 0.01, 1, 1)] * 5)
     assert lk.eject_dropped_offline == 5
     with pytest.raises(McuDisconnected):
         lk.run()
@@ -172,19 +172,19 @@ def test_eject_offline_is_counted(make_link):
 # ---- ACK 重发 / 幂等 / 超时 ----
 
 
-def test_drop_acks_retransmits_same_seq_and_executes_once(link: TcpMcuLink, server):
+def test_drop_acks_retransmits_same_seq_and_executes_once(link: SerialMcuLink, server):
     server.drop_acks(2)
-    ack = link.sync()
+    ack = link.clean_now()
     assert ack.ok and ack.retries == 2
-    syncs = server.recent(P.Cmd.SYNC)
-    assert len(syncs) == 3, "同一指令被收到三次"
-    assert len({seq for _, seq, _ in syncs}) == 1, "三次都是同一 SEQ"
-    assert server.model.sync_count == 1, "下位机按 SEQ 幂等，只执行一次"
+    cleans = server.recent(P.Cmd.CLEAN_NOW)
+    assert len(cleans) == 3, "同一指令被收到三次"
+    assert len({seq for _, seq, _ in cleans}) == 1, "三次都是同一 SEQ"
+    assert server.model.clean_count == 1, "下位机按 SEQ 幂等，只执行一次"
     assert server.duplicate_frames == 2
     assert link.status.ack_timeouts == 0 and link.connected
 
 
-def test_corrupt_ack_is_discarded_and_retransmitted(link: TcpMcuLink, server):
+def test_corrupt_ack_is_discarded_and_retransmitted(link: SerialMcuLink, server):
     server.corrupt_next_ack()
     ack = link.run()
     assert ack.ok and ack.retries == 1
@@ -192,14 +192,14 @@ def test_corrupt_ack_is_discarded_and_retransmitted(link: TcpMcuLink, server):
     assert link.debug_counters()["crc_errors"] >= 1
 
 
-def test_ack_delay_beyond_timeout_retries(link: TcpMcuLink, server):
+def test_ack_delay_beyond_timeout_retries(link: SerialMcuLink, server):
     server.ack_delay_s = 0.15
-    ack = link.sync()
-    assert ack.ok and ack.retries >= 1 and server.model.sync_count == 1
+    ack = link.clean_now()
+    assert ack.ok and ack.retries >= 1 and server.model.clean_count == 1
     server.ack_delay_s = 0.0
 
 
-def test_ack_timeout_sets_fault_and_reconnects(link: TcpMcuLink, server):
+def test_ack_timeout_sets_fault_and_reconnects(link: SerialMcuLink, server):
     events: list[LinkEvent] = []
     link.on_event(events.append)
     before = link.status.reconnects
@@ -221,7 +221,7 @@ def test_ack_timeout_sets_fault_and_reconnects(link: TcpMcuLink, server):
 # ---- 断线 / 心跳超时 ----
 
 
-def test_server_disconnect_triggers_reconnect_and_repush(link: TcpMcuLink, server):
+def test_server_disconnect_triggers_reconnect_and_repush(link: SerialMcuLink, server):
     events: list[str] = []
     link.on_event(lambda e: events.append(e.kind))
     r0 = link.status.reconnects
@@ -267,11 +267,15 @@ def test_heartbeat_timeout_faults_then_recovers(make_link, server):
 
 
 def test_connects_when_server_comes_up_later(baseline, tmp_path):
+    import socket
+
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
     probe.close()
-    lk = TcpMcuLink(make_cfg(tmp_path), host="127.0.0.1", port=port, **FAST)
+    lk = SerialMcuLink(
+        make_cfg(tmp_path), transport_factory=lambda: SocketTransport("127.0.0.1", port), **FAST
+    )
     try:
         lk.connect()
         time.sleep(0.3)
@@ -293,7 +297,7 @@ def test_connects_when_server_comes_up_later(baseline, tmp_path):
 # ---- 上报 ----
 
 
-def test_event_level2_becomes_fault(link: TcpMcuLink, server):
+def test_event_level2_becomes_fault(link: SerialMcuLink, server):
     events: list[LinkEvent] = []
     link.on_event(events.append)
     server.send_event(P.EventCode.LOW_PRESSURE, 2, 0)
@@ -307,22 +311,73 @@ def test_event_level2_becomes_fault(link: TcpMcuLink, server):
     assert link.status.faults == ["气压低"]
 
 
-def test_counters_pushed(link: TcpMcuLink, server):
+def test_counters_in_status_and_periodic_event(link: SerialMcuLink, server):
     counters: list[LinkEvent] = []
     link.on_event(lambda e: counters.append(e) if e.kind == "counters" else None)
     link.run()
-    link.send_eject([EjectItem(10**6, 1, 1)])
-    assert wait_for(lambda: link.status.counters.get("eject_rx") == 1, 1.2)
+    assert wait_for(lambda: link.status.synced, 1.0)
+    link.send_eject([EjectItem(time.monotonic() + 0.05, 0.01, 1, 1)])
+    assert wait_for(lambda: link.status.counters.get("eject_done") == 1, 1.0)
     st = link.status
-    assert st.counters["period_ms"] == 1000 and "eject_done" in st.counters
-    assert counters and counters[-1].data["eject_rx"] == 1
+    assert st.counters["eject_rx"] == 1 and st.counters["eject_late"] == 0
+    assert wait_for(lambda: bool(counters) and counters[-1].data["eject_rx"] == 1, 1.5)
+
+
+# ---- 时钟同步 ----
+
+
+def test_clock_sync_and_eject_timing(make_link, server):
+    """下位机时钟与主机差一个任意偏移：同步后，主机时刻换算过去的误差应在 2 ms 以内。"""
+    server.model.clock_offset = 0x7FFF_0000
+    lk = make_link()
+    lk.connect()
+    assert wait_for(lambda: lk.status.synced, 2.0)
+    st = lk.status
+    assert st.sync_jitter_ms is not None and st.boot_id == server.model.boot_id
+    now = time.monotonic()
+    got = lk.mcu_time(now)
+    assert got is not None and abs(P.ticks_diff(got, server.model.ticks_at(now))) <= 20
+    lk.run()
+    t_open = time.monotonic() + 0.08
+    lk.send_eject([EjectItem(t_open, 0.0123, 5, 9)])
+    assert wait_for(lambda: len(server.model.fired) == 1, 1.0)
+    f_open, f_dur, nf, nl = server.model.fired[0]
+    assert (f_dur, nf, nl) == (123, 5, 9)
+    assert abs(P.ticks_diff(f_open, server.model.ticks_at(t_open))) <= 20
+    info = lk.debug_info()
+    assert info["sync"]["synced"] and info["sync"]["samples"] >= 3 and info["kind"] == "serial"
+    assert [f["cmd"] for f in info["frames"] if f["dir"] == "tx"][-2:] == ["RUN", "EJECT"]
+    assert any(f["cmd"] == "RUN_ACK" and f["dir"] == "rx" for f in info["frames"])
+
+
+def test_eject_dropped_until_synced(make_link, server):
+    lk = make_link(heartbeat_interval=0.2)  # 拉长心跳间隔，制造"已连上但样本不够"的窗口
+    lk.connect()
+    assert wait_for(lambda: lk.connected, 2.0)
+    assert not lk.status.synced and lk.mcu_time() is None
+    lk.send_eject([EjectItem(time.monotonic() + 0.1, 0.01, 1, 1)] * 3)
+    assert lk.eject_dropped_nosync == 3 and lk.eject_frames_sent == 0
+    assert wait_for(lambda: lk.status.synced, 2.0)
+
+
+def test_mcu_reboot_resets_sync(link: SerialMcuLink, server):
+    events: list[LinkEvent] = []
+    link.on_event(events.append)
+    assert wait_for(lambda: link.status.synced, 1.0)
+    boot = link.status.boot_id
+    server.model.reboot()
+    assert wait_for(lambda: any(e.kind == "reboot" for e in events), 1.0)
+    assert link.debug_counters()["boot_changes"] == 1
+    assert wait_for(lambda: link.status.synced and link.status.boot_id != boot, 1.0)
+    now = time.monotonic()
+    assert abs(P.ticks_diff(link.mcu_time(now), server.model.ticks_at(now))) <= 20
 
 
 # ---- 并发 / 关闭 ----
 
 
-def test_concurrent_get_params_matches_acks(link: TcpMcuLink, server):
-    link.set_params({P.ParamId.DELAY: 321, P.ParamId.VALVE_HOLD: 9})
+def test_concurrent_get_params_matches_acks(link: SerialMcuLink, server):
+    link.set_params({P.ParamId.MAX_BLOW: 321, P.ParamId.VALVE_HOLD: 9})
     errors: list[BaseException] = []
     results: list[dict[int, int]] = []
     lock = threading.Lock()
@@ -330,7 +385,7 @@ def test_concurrent_get_params_matches_acks(link: TcpMcuLink, server):
     def worker() -> None:
         try:
             for _ in range(20):
-                vals = link.get_params([P.ParamId.DELAY, P.ParamId.VALVE_HOLD])
+                vals = link.get_params([P.ParamId.MAX_BLOW, P.ParamId.VALVE_HOLD])
                 with lock:
                     results.append(vals)
         except BaseException as exc:
@@ -344,7 +399,7 @@ def test_concurrent_get_params_matches_acks(link: TcpMcuLink, server):
         t.join(10)
     assert not errors
     assert len(results) == 200
-    assert all(r == {P.ParamId.DELAY: 321, P.ParamId.VALVE_HOLD: 9} for r in results)
+    assert all(r == {P.ParamId.MAX_BLOW: 321, P.ParamId.VALVE_HOLD: 9} for r in results)
     assert link.status.ack_timeouts == 0 and link.debug_counters()["late_acks"] == 0
 
 
@@ -369,7 +424,7 @@ def test_close_is_idempotent_and_joins_threads(make_link, server):
     assert not lk.connected
     with pytest.raises(McuDisconnected):
         lk.run()
-    lk.send_eject([EjectItem(1, 1, 1)])
+    lk.send_eject([EjectItem(time.monotonic(), 0.01, 1, 1)])
     assert lk.eject_dropped_offline == 1
     lk.close()
     assert events == ["disconnected"], "重复 close 不再发事件"
@@ -381,7 +436,7 @@ def test_close_is_idempotent_and_joins_threads(make_link, server):
     assert wait_for(lambda: threading.active_count() == n0, 2.0)
 
 
-def test_close_wakes_pending_waiter(link: TcpMcuLink, server):
+def test_close_wakes_pending_waiter(link: SerialMcuLink, server):
     server.drop_acks(10)
     result: list[BaseException] = []
 
@@ -401,7 +456,7 @@ def test_close_wakes_pending_waiter(link: TcpMcuLink, server):
 
 
 def test_close_inside_event_callback_does_not_join_self(make_link, server):
-    """在事件回调（运行于链路读线程）里调 close()：不抛 RuntimeError，其余线程 join 完，当前线程随后退出。"""
+    """在事件回调（运行于链路自己的线程）里调 close()：不抛 RuntimeError，其余线程 join 完，当前线程随后退出。"""
     lk = make_link()
     lk.connect()
     assert wait_for(lambda: lk.connected and server.model.reset_link_count >= 1, 2.0)
@@ -421,7 +476,7 @@ def test_close_inside_event_callback_does_not_join_self(make_link, server):
     lk.on_event(cb)
     server.send_event(P.EventCode.LOW_PRESSURE, 2, 0)
     assert wait_for(lambda: "disconnected" in kinds, 2.0)
-    assert threads_in_cb == ["mcu-reader"]
+    assert threads_in_cb == ["mcu-heartbeat"], "事件由心跳线程读取（READ_EVENTS）后回调"
     assert errors == []
     assert not lk.connected
     assert wait_for(
@@ -441,20 +496,20 @@ def test_close_inside_event_callback_does_not_join_self(make_link, server):
 
 
 def test_close_racing_with_connect_leaves_no_socket(server, tmp_path):
-    """close() 与连接线程竞争：连接线程已拿到连上的 socket、但在 close() 开始之后才装配，
-    close 之后不能残留已连接的 socket（连接线程必须在锁内看到 stop 并把新 socket 关掉）。"""
+    """close() 与连接线程竞争：连接线程已拿到打开的传输、但在 close() 开始之后才装配，
+    close 之后不能残留打开的传输（连接线程必须在锁内看到 stop 并把它关掉）。"""
     gate = threading.Event()
+    inner = server.transport_factory()
 
-    class SlowOpen(TcpMcuLink):
-        def _open_socket(self) -> socket.socket:
-            s = super()._open_socket()
-            gate.wait(2.0)  # 持有已连上的 socket，等 close() 开始后再返回装配
-            return s
+    def slow_open() -> Transport:
+        tr = inner()
+        gate.wait(2.0)  # 持有已打开的传输，等 close() 开始后再返回装配
+        return tr
 
-    lk = SlowOpen(make_cfg(tmp_path), host="127.0.0.1", port=server.port, **FAST)
+    lk = SerialMcuLink(make_cfg(tmp_path), transport_factory=slow_open, **FAST)
     try:
         lk.connect()
-        assert wait_for(lambda: server.accepted_total >= 1, 2.0), "连接线程已拿到 socket，卡在 gate"
+        assert wait_for(lambda: server.accepted_total >= 1, 2.0), "连接线程已拿到传输，卡在 gate"
         assert not lk.connected
 
         def release_gate_late() -> None:
@@ -465,7 +520,7 @@ def test_close_racing_with_connect_leaves_no_socket(server, tmp_path):
         lk.close()
         assert not lk.connected
         assert not [t for t in threading.enumerate() if t.name.startswith("mcu-")]
-        assert wait_for(lambda: server.clients == 0, 2.0), "服务端看到连接被关闭，没有泄漏 socket"
+        assert wait_for(lambda: server.clients == 0, 2.0), "对端看到连接被关闭，没有泄漏"
     finally:
         gate.set()
         lk.close()
@@ -475,18 +530,21 @@ def test_close_racing_with_connect_leaves_no_socket(server, tmp_path):
 
 
 def test_retransmit_send_failure_raises_disconnected_not_nack(tmp_path, baseline):
-    """重发时 sendall 失败、等待者又没被 _drop_conn 标记（竞争窗口）→ 必须抛 McuDisconnected，
+    """重发时写出失败、等待者又没被 _drop_conn 标记（竞争窗口）→ 必须抛 McuDisconnected，
     不能用等待者初值 result=-1 误报成 McuNack / 伪造 nack 事件。"""
     from oresorter.mcu.link import _Conn
 
-    lk = TcpMcuLink(make_cfg(tmp_path), host="127.0.0.1", port=1, ack_timeout=0.05, ack_retries=3)
+    lk = SerialMcuLink(make_cfg(tmp_path), port="/nonexistent", ack_timeout=0.05, ack_retries=3)
     events: list[LinkEvent] = []
     lk.on_event(events.append)
 
-    class FakeSock:
+    class FakeTransport(Transport):
         n = 0
 
-        def sendall(self, data: bytes) -> None:
+        def read(self, timeout: float) -> bytes | None:
+            return None
+
+        def write(self, data: bytes) -> None:
             self.n += 1
             if self.n == 1:
                 # 模拟另一线程在首发后立刻 _drop_conn：句柄换掉、等待者表清空但未标记 disconnected
@@ -495,13 +553,11 @@ def test_retransmit_send_failure_raises_disconnected_not_nack(tmp_path, baseline
                 return
             raise OSError(32, "Broken pipe")
 
-        def shutdown(self, *_a: object) -> None:
-            pass
-
         def close(self) -> None:
             pass
 
-    lk._conn = _Conn(FakeSock())  # type: ignore[arg-type]
+    lk._conn = _Conn(FakeTransport())
+    lk._online = True
     with pytest.raises(McuDisconnected):
         lk.run()
     assert not [e for e in events if e.kind == "nack"], "不得伪造 nack 事件"
@@ -511,13 +567,13 @@ def test_retransmit_send_failure_raises_disconnected_not_nack(tmp_path, baseline
 
 def test_send_offline_raises_and_leaves_no_waiter(tmp_path, baseline):
     """未连接时 send 抛 McuDisconnected 且不留下等待者（连接句柄检查与登记在同一临界区）。"""
-    lk = TcpMcuLink(make_cfg(tmp_path), host="127.0.0.1", port=1, **FAST)
+    lk = SerialMcuLink(make_cfg(tmp_path), port="/nonexistent", **FAST)
     with pytest.raises(McuDisconnected):
         lk.send(P.Cmd.RUN)
     assert lk._waiters == {}
 
 
-def test_heartbeat_nack_keeps_link_alive(link: TcpMcuLink, server):
+def test_heartbeat_nack_keeps_link_alive(link: SerialMcuLink, server):
     """下位机对 HEARTBEAT 只回 1 字节 NACK（如 DEVICE_FAULT）：对端活着，看门狗刷新，不判心跳超时。"""
     events: list[LinkEvent] = []
     link.on_event(events.append)
@@ -539,27 +595,226 @@ def test_heartbeat_nack_keeps_link_alive(link: TcpMcuLink, server):
     assert wait_for(lambda: link.status.state == "running", 1.0)
 
 
-def test_unresponsive_server_backs_off_instead_of_storming(make_link, server):
-    """下位机 TCP 能连上但不应答：每次"连上→参数下发超时→断开"都要翻倍退避，而不是固定节奏刷屏；
-    稳定连接（收到过 STATUS 且存活 ≥ 2×heartbeat_timeout）断开后退避重置为 backoff_min。"""
+def test_unresponsive_mcu_backs_off_quietly(make_link, server):
+    """串口能打开但下位机不应答（没上电 / 没接线）：不算"连上"，不发 connected / fault 事件刷屏，
+    重开间隔翻倍退避；开始应答后正常连上。稳定连接断开后退避重置为 backoff_min。"""
     server.silent = True
-    lk = make_link(ack_timeout=0.05, ack_retries=1, backoff_min=0.05, backoff_max=1.0)
+    lk = make_link(backoff_min=0.05, backoff_max=1.0)
     events: list[LinkEvent] = []
     lk.on_event(events.append)
     lk.connect()
-    # 退避按 0.05 → 0.1 → 0.2 → 0.4 增长（debug_counters["backoff_s"] 为最近一次断开后采用的值）
-    assert wait_for(lambda: lk.debug_counters()["backoff_s"] >= 0.4, 4.0), lk.debug_counters()
-    conn_ts = [e.ts for e in events if e.kind == "connected"]
-    assert 3 <= len(conn_ts) <= 6, f"重连次数应被退避压住: {len(conn_ts)}"
-    gaps = [b - a for a, b in itertools.pairwise(conn_ts)]
-    assert gaps[-1] > gaps[0] * 1.5, f"相邻重连间隔应增长: {gaps}"
-    assert all(e.data["code"] == "MCU_ACK_TIMEOUT" for e in events if e.kind == "fault")
+    # 每次打开后等满 heartbeat_timeout 没有 STATUS → 关闭，退避 0.05 → 0.1 → 0.2 → 0.4
+    assert wait_for(lambda: lk.debug_counters()["backoff_s"] >= 0.4, 5.0), lk.debug_counters()
+    assert not lk.connected and lk.status.state == "unknown" and not lk.status.connected
+    assert not events, f"下位机从未应答，不应有事件: {[e.kind for e in events]}"
+    with pytest.raises(McuDisconnected):
+        lk.run()
+    assert 3 <= server.accepted_total <= 8, f"重开次数应被退避压住: {server.accepted_total}"
     # 恢复应答 → 连上并完成参数下发（最多等一个 backoff_max）
     server.silent = False
     assert wait_for(lambda: lk.connected and server.model.reset_link_count >= 1, 3.0)
-    # 存活 ≥ 2×heartbeat_timeout（0.6 s）后被服务端断开 → 稳定连接，退避重置为 backoff_min
+    assert [e.kind for e in events if e.kind in ("connected", "fault")] == ["connected"]
+    assert lk.status.reconnects == 0, "第一次真正连上不计重连"
+    # 存活 ≥ 2×heartbeat_timeout（0.6 s）后被对端断开 → 稳定连接，退避重置为 backoff_min
     time.sleep(FAST["heartbeat_timeout"] * 2 + 0.15)
-    r0 = lk.status.reconnects
     server.disconnect_clients()
-    assert wait_for(lambda: lk.status.reconnects > r0 and lk.connected, 2.0)
+    assert wait_for(lambda: lk.status.reconnects == 1 and lk.connected, 2.0)
     assert lk.debug_counters()["backoff_s"] == pytest.approx(0.05)
+
+
+# ---- 真实串口传输（伪终端）----
+
+
+def _pty_baud() -> int:
+    import termios
+
+    return 921600 if hasattr(termios, "B921600") else 115200
+
+
+def test_serial_transport_on_pty():
+    master, slave = os.openpty()
+    try:
+        tr = SerialTransport(os.ttyname(slave), _pty_baud())
+        try:
+            assert tr.read(0.05) is None, "没有数据：超时返回 None"
+            os.write(master, b"\xaa\x55\x00\r\n\x11\x13\xff")
+            got = b""
+            while len(got) < 8:
+                chunk = tr.read(0.5)
+                assert chunk is not None
+                got += chunk
+            assert got == b"\xaa\x55\x00\r\n\x11\x13\xff", "原始模式：不转换回车换行、不吃流控字符"
+            tr.write(b"\x00\x0a\x0d\x80" * 100)
+            back = b""
+            while len(back) < 400:
+                back += os.read(master, 4096)
+            assert back == b"\x00\x0a\x0d\x80" * 100
+            # 另一线程关闭能叫醒阻塞中的读
+            err: list[BaseException] = []
+
+            def reader() -> None:
+                try:
+                    tr.read(5.0)
+                except OSError as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=reader)
+            t.start()
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            tr.close()
+            t.join(1.0)
+            assert not t.is_alive() and err and time.monotonic() - t0 < 0.5
+            tr.close()  # 可重复
+            with pytest.raises(OSError):
+                tr.write(b"x")
+        finally:
+            tr.close()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_serial_transport_errors(tmp_path):
+    with pytest.raises(OSError):
+        SerialTransport(str(tmp_path / "no-such-port"), 921600)
+    master, slave = os.openpty()
+    try:
+        with pytest.raises(OSError, match="不支持波特率"):
+            SerialTransport(os.ttyname(slave), 12345)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_link_over_pty_end_to_end(tmp_path, baseline):
+    """整条链路走真实的串口传输（伪终端）：另一头用 McuModel 手工应答。"""
+    master, slave = os.openpty()
+    model = McuModel(clock_offset=5_000_000)
+    stop = threading.Event()
+
+    def mcu_side() -> None:
+        import select
+
+        parser = P.FrameParser()
+        while not stop.is_set():
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                return
+            for fr in parser.feed(data):
+                result, payload = model.handle(fr.cmd, fr.payload)
+                if fr.cmd != P.Cmd.EJECT:
+                    os.write(master, P.encode_ack(fr, result, payload))
+
+    t = threading.Thread(target=mcu_side, name="pty-mcu")
+    t.start()
+    lk = SerialMcuLink(make_cfg(tmp_path), port=os.ttyname(slave), baudrate=_pty_baud(), **FAST)
+    try:
+        lk.connect()
+        assert wait_for(lambda: lk.connected and lk.status.synced, 3.0)
+        assert model.reset_link_count >= 1
+        lk.run()
+        t_open = time.monotonic() + 0.08
+        lk.send_eject([EjectItem(t_open, 0.006, 1, 4)])
+        assert wait_for(lambda: len(model.fired) == 1, 1.0)
+        assert model.fired[0][1:] == (60, 1, 4)
+        assert abs(P.ticks_diff(model.fired[0][0], model.ticks_at(t_open))) <= 30
+        assert lk.status.port == os.ttyname(slave)
+    finally:
+        lk.close()
+        stop.set()
+        t.join(2.0)
+        os.close(master)
+        os.close(slave)
+
+
+# ---- 下位机只实现了三条指令（mcu_profile = basic）----
+
+
+def _basic_cfg(tmp_path):
+    cfg = make_cfg(tmp_path)
+    data = cfg.model_dump(mode="json")
+    data["system"]["mcu_profile"] = "basic"
+    return type(cfg).model_validate(data)
+
+
+def test_basic_profile_only_sends_three_commands(server, tmp_path):
+    """固件只写了心跳、喷阀、单阀检测：其余指令主机不发，流程照常走，不报链路故障。"""
+    lk = SerialMcuLink(_basic_cfg(tmp_path), transport_factory=server.transport_factory(), **FAST)
+    events: list[LinkEvent] = []
+    lk.on_event(events.append)
+    try:
+        lk.connect()
+        assert wait_for(lambda: lk.connected and lk.status.synced, 2.0)
+        assert lk.supports(P.Cmd.EJECT) and not lk.supports(P.Cmd.RUN)
+        # 运行 / 停止 / 参数 / 复位 / 读事件：都"成功"，但没有发出去
+        assert lk.run().ok and lk.stop().ok and lk.push_all_params().ok and lk.valve_reset().ok
+        assert lk.get_params([P.ParamId.MAX_BLOW]) == {} and lk.read_events() == []
+        server.send_event(P.EventCode.LOW_PRESSURE, 2, 0)  # 有事件也不去读
+        time.sleep(0.3)
+        lk.valve_test_single(7, duration_ms=12)
+        server.model.state = P.McuState.RUNNING  # 这种固件没有运行 / 停止状态，收到就吹
+        lk.send_eject([EjectItem(time.monotonic() + 0.05, 0.01, 2, 3)])
+        assert wait_for(lambda: len(server.model.fired) == 2, 1.0)
+        seen = {cmd for cmd, _, _ in server.recent()}
+        assert seen == {P.Cmd.HEARTBEAT, P.Cmd.VALVE_TEST_SINGLE, P.Cmd.EJECT}, seen
+        assert server.model.reset_link_count == 0
+        assert not [e for e in events if e.kind in ("fault", "nack", "event")]
+        info = lk.debug_info()
+        assert info["profile"] == "basic" and info["link"]["skipped_unsupported"] >= 4
+        assert info["status_len"] == info["status_expect_len"] == 42
+        assert len(info["status_hex"].split()) == 42
+    finally:
+        lk.close()
+
+
+def test_short_status_from_minimal_firmware(tmp_path, baseline):
+    """固件的状态应答只带对时需要的字段（result + 11 字节）：照样连上、对上时。"""
+    master, slave = os.openpty()
+    model = McuModel(clock_offset=777_000)
+    stop = threading.Event()
+
+    def mcu_side() -> None:
+        import select
+
+        parser = P.FrameParser()
+        while not stop.is_set():
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                return
+            for fr in parser.feed(data):
+                result, payload = model.handle(fr.cmd, fr.payload)
+                if fr.cmd == P.Cmd.HEARTBEAT:
+                    os.write(master, P.encode_ack(fr, result, payload[: P.STATUS_MIN_LEN]))
+                elif fr.cmd == P.Cmd.VALVE_TEST_SINGLE:
+                    os.write(master, P.encode_ack(fr, result))
+
+    t = threading.Thread(target=mcu_side, name="pty-mcu-min")
+    t.start()
+    lk = SerialMcuLink(_basic_cfg(tmp_path), port=os.ttyname(slave), baudrate=_pty_baud(), **FAST)
+    try:
+        lk.connect()
+        assert wait_for(lambda: lk.connected and lk.status.synced, 3.0)
+        st = lk.status
+        assert st.state == "stopped" and st.pressure is None and st.faults == []
+        assert st.counters["eject_rx"] == 0
+        now = time.monotonic()
+        assert abs(P.ticks_diff(lk.mcu_time(now), model.ticks_at(now))) <= 30
+        info = lk.debug_info()
+        assert info["status_len"] == 12 and info["status_expect_len"] == 42
+        lk.valve_test_single(4)
+        assert model.valve_tests[-1] == ("single", (4, 200))
+    finally:
+        lk.close()
+        stop.set()
+        t.join(2.0)
+        os.close(master)
+        os.close(slave)

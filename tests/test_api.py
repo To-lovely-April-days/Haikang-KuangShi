@@ -517,7 +517,7 @@ def test_valve_test_endpoints_and_jobs(client):
     assert r.status_code == 400 and err(r)["code"] == "PARAM_OUT_OF_RANGE"
     r = client.post(f"{API}/valve/test/single", json={"hole": 5, "request_id": "vt-1"})
     assert r.status_code == 200 and r.json() == {"accepted": True}
-    assert ("single", (5,)) in model.valve_tests and ctx.cfg.valve_test.hole == 5
+    assert ("single", (5, 200)) in model.valve_tests and ctx.cfg.valve_test.hole == 5
 
     r = client.post(f"{API}/valve/test/cycle", json={"from": 10, "to": 5, "interval_ms": 100})
     assert r.status_code == 400 and err(r)["code"] == "VALIDATION"
@@ -968,7 +968,7 @@ def test_full_chain_capture_train_deploy_run(client):
     r = client.post(f"{API}/run/start", json={"request_id": "start-1"})
     assert r.status_code == 200 and r.json() == {"run_state": "running", "mcu_ack": True}
     assert client.get(f"{API}/state").json()["run_state"] == "running"
-    assert mcu_model.state == P.McuState.RUNNING and mcu_model.sync_count >= 1
+    assert mcu_model.state == P.McuState.RUNNING
     assert client.post(f"{API}/run/start").json()["run_state"] == "running", "幂等"
     r = client.post(f"{API}/valve/test/single", json={"hole": 3})
     assert r.status_code == 409 and err(r)["detail"]["reasons"] == [S.ALREADY_RUNNING]
@@ -1081,3 +1081,57 @@ def test_camera_exposure_must_fit_line_period(client):
     # 没动曝光 / 行频 / 触发的请求不受旧组合影响
     r = client.put(f"{API}/cameras/1/params", json={"start_px": 16})
     assert r.status_code == 200
+
+
+def test_mcu_debug_and_manual_blow(client):
+    """吹气调试页的接口：状态快照、手动吹一段喷嘴、时长校验。"""
+    model = client.ctx.mcu.model
+    r = client.get(f"{API}/mcu/debug")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["run_state"] == "stopped" and d["nozzles"] == 64 and d["pipeline"] is None
+    assert d["status"]["connected"] and d["status"]["synced"] and d["status"]["port"] == "mock"
+    assert set(d["status"]["counters"]) == {
+        "eject_rx",
+        "eject_done",
+        "eject_partial",
+        "eject_late",
+        "eject_dropped",
+    }
+    assert d["link"]["kind"] == "mock" and isinstance(d["link"]["frames"], list)
+    assert d["valve"]["delay"] == 376 and d["valve"]["min_blow"] == 5.0
+
+    # 手动吹 3~6 号，每个 12.5 ms
+    r = client.post(f"{API}/mcu/debug/blow", json={"first": 3, "last": 6, "duration_ms": 12.5})
+    assert r.status_code == 200 and r.json() == {"accepted": True, "count": 4}
+    assert [t for t in model.valve_tests if t[0] == "single"][-4:] == [
+        ("single", (h, 125)) for h in (3, 4, 5, 6)
+    ]
+    # 不给时长：用 valve.test_blow（20 ms）
+    r = client.post(f"{API}/mcu/debug/blow", json={"first": 1, "last": 1})
+    assert r.status_code == 200 and model.valve_tests[-1] == ("single", (1, 200))
+    frames = client.get(f"{API}/mcu/debug").json()["link"]["frames"]
+    assert frames[-1]["cmd"] == "VALVE_TEST_SINGLE" and frames[-1]["hex"] == "01 00 C8 00"
+
+    # 校验
+    for body in (
+        {"first": 0, "last": 3},
+        {"first": 3, "last": 65},
+        {"first": 1, "last": 2, "duration_ms": 0},
+        {"first": 1, "last": 2, "duration_ms": 201},  # 超过 valve.max_blow
+    ):
+        r = client.post(f"{API}/mcu/debug/blow", json=body)
+        assert r.status_code == 400 and err(r)["code"] == "PARAM_OUT_OF_RANGE", body
+    r = client.post(f"{API}/mcu/debug/blow", json={"first": 5, "last": 3})
+    assert r.status_code == 400 and err(r)["code"] == "VALIDATION"
+    # 单阀检测也可以带时长
+    r = client.post(f"{API}/valve/test/single", json={"hole": 9, "duration_ms": 3})
+    assert r.status_code == 200 and model.valve_tests[-1] == ("single", (9, 30))
+    # 调参：延时 / 提前量等只保存在算力盒；max_blow 下发下位机
+    r = client.put(
+        f"{API}/params/valve", json={"delay": 120, "lead": 4.5, "lag": 1, "max_blow": 100}
+    )
+    assert r.status_code == 200 and r.json()["applied"]["lead"] == 4.5
+    assert model.params[P.ParamId.MAX_BLOW] == 1000
+    r = client.put(f"{API}/params/valve", json={"min_blow": 150})
+    assert r.status_code == 400, "min_blow 不能大于 max_blow"

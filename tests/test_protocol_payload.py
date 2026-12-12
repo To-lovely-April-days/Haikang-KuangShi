@@ -9,7 +9,7 @@ from tests.conftest import make_cfg
 
 
 def test_set_param_roundtrip():
-    params = {P.ParamId.VALVE_OPEN_TIME: 255, P.ParamId.DELAY: -5, P.ParamId.FEED_SPEED_3: 77}
+    params = {P.ParamId.VALVE_OPEN_TIME: 255, P.ParamId.MAX_BLOW: -5, P.ParamId.FEED_SPEED_3: 77}
     b = P.pack_set_param(params)
     assert b[0] == 3 and len(b) == 1 + 6 * 3
     assert P.unpack_set_param(b) == {int(k): v for k, v in params.items()}
@@ -23,37 +23,91 @@ def test_get_param_roundtrip():
 
 
 def test_eject_roundtrip_and_limits():
-    items = [(123456, 1, 64, 0), (2**32 - 1, 700, 768, 1)]
+    items = [(123456, 60, 1, 64), (2**32 - 1, 65535, 700, 768)]
     assert P.unpack_eject(P.pack_eject(items)) == items
     with pytest.raises(P.ProtocolError):
         P.pack_eject([])
     with pytest.raises(P.ProtocolError):
-        P.pack_eject([(1, 1, 1, 0)] * 101)
+        P.pack_eject([(1, 1, 1, 1)] * 101)
     with pytest.raises(P.ProtocolError):
         P.unpack_eject(b"\x02" + b"\x00" * 9)
 
 
-def test_status_event_counters_roundtrip():
+def test_status_roundtrip_and_size():
     sp = P.StatusPayload(
         state=1,
-        encoder_count=99999,
-        belt_speed=9000,
+        boot_id=0xBEEF,
+        mcu_time_rx=123456,
+        host_time_echo=5,
         faults=0b101,
         queue_len=7,
         pressure=0xFFFF,
-        host_ms_echo=5,
+        events_pending=2,
+        eject_rx=10,
+        eject_done=6,
+        eject_partial=2,
+        eject_late=1,
+        eject_dropped=1,
     )
-    sp2 = P.StatusPayload.unpack(sp.pack())
+    raw = sp.pack()
+    assert len(raw) == 41  # 连同前面的 result 字节，STATUS 负载共 42 字节
+    sp2 = P.StatusPayload.unpack(raw)
     assert sp2 == sp and sp2.state_text == "running" and sp2.fault_codes() == [0, 2]
-    ev = P.EventPayload(code=P.EventCode.LOW_PRESSURE, level=2, detail=3)
-    assert P.EventPayload.unpack(ev.pack()) == ev and ev.text == "气压低"
-    c = P.CountersPayload(1, 2, 3, 1000)
-    assert P.CountersPayload.unpack(c.pack()).to_dict() == {
-        "eject_rx": 1,
-        "eject_done": 2,
-        "eject_dropped": 3,
-        "period_ms": 1000,
+    assert sp2.counters() == {
+        "eject_rx": 10,
+        "eject_done": 6,
+        "eject_partial": 2,
+        "eject_late": 1,
+        "eject_dropped": 1,
     }
+    with pytest.raises(P.ProtocolError):
+        P.StatusPayload.unpack(raw[:-1])
+
+
+def test_events_roundtrip():
+    evs = [
+        P.EventPayload(code=P.EventCode.LOW_PRESSURE, level=2, detail=3, mcu_time=1000),
+        P.EventPayload(code=0x7777, level=0),
+    ]
+    raw = P.pack_events(evs)
+    assert raw[0] == 2 and len(raw) == 1 + 11 * 2
+    assert P.unpack_events(raw) == evs
+    assert evs[0].text == "气压低" and evs[1].text == "未知事件 0x7777"
+    assert P.unpack_events(P.pack_events([])) == []
+    with pytest.raises(P.ProtocolError):
+        P.unpack_events(raw[:-1])
+    with pytest.raises(P.ProtocolError):
+        P.unpack_events(b"")
+
+
+def test_ticks_diff_wraps():
+    assert P.ticks_diff(5, 0xFFFFFFFE) == 7 and P.ticks_diff(0xFFFFFFFE, 5) == -7
+    assert P.ticks_diff(100, 100) == 0
+
+
+def test_doc_example_frames():
+    """协议说明文档里的事例帧（逐字节）。"""
+
+    def hexs(b: bytes) -> str:
+        return " ".join(f"{x:02X}" for x in b)
+
+    assert P.checksum16(b"123456789") == 0x01DD
+    one = P.encode(P.Cmd.EJECT, P.pack_eject([(123456, 60, 1, 4)]), seq=0x0012)
+    assert hexs(one) == "AA 55 02 12 00 01 40 0B 00 01 40 E2 01 00 3C 00 01 00 04 00 C4 02"
+    two = P.encode(
+        P.Cmd.EJECT, P.pack_eject([(123456, 60, 1, 4), (123700, 250, 20, 22)]), seq=0x0013
+    )
+    assert hexs(two).endswith("34 E3 01 00 FA 00 14 00 16 00 0C 05")
+    hb = P.encode(P.Cmd.HEARTBEAT, P.pack_heartbeat(100000), seq=0x0010)
+    assert hexs(hb) == "AA 55 02 10 00 01 01 04 00 A0 86 01 00 3E 02"
+    run = P.encode(P.Cmd.RUN, seq=0x0011)
+    assert hexs(run) == "AA 55 02 11 00 01 10 00 00 23 01"
+    (req,) = P.decode(run)
+    assert hexs(P.encode_ack(req, 0)) == "AA 55 02 11 00 01 90 01 00 00 A4 01"
+    single = P.encode(P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(3, 200), seq=0x0014)
+    assert hexs(single) == "AA 55 02 14 00 01 30 04 00 03 00 C8 00 15 02"
+    assert P.pack_valve_test_single(3, 200) == bytes.fromhex("0300c800")
+    assert P.pack_valve_test_cycle(1, 64, 100, 200) == bytes.fromhex("01004000 6400 c800")
 
 
 def test_params_from_config_covers_sections(tmp_path):
@@ -67,3 +121,22 @@ def test_params_from_config_covers_sections(tmp_path):
     assert P.check_param_range({P.ParamId.VALVE_REBLOW: 51}) == [
         (P.ParamId.VALVE_REBLOW, 51, (0, 50))
     ]
+
+
+def test_status_lenient_accepts_short_payload():
+    """下位机只实现了对时需要的前几个字段：能解析，缺的按 0，气压按"无传感器"。"""
+    full = P.StatusPayload(state=1, boot_id=7, mcu_time_rx=1000, host_time_echo=900, faults=4)
+    raw = full.pack()
+    assert P.StatusPayload.unpack_lenient(raw) == full
+    short = P.StatusPayload.unpack_lenient(raw[: P.STATUS_MIN_LEN])
+    assert (short.state, short.boot_id, short.mcu_time_rx, short.host_time_echo) == (
+        1,
+        7,
+        1000,
+        900,
+    )
+    assert short.faults == 0 and short.pressure == 0xFFFF and short.counters()["eject_rx"] == 0
+    mid = P.StatusPayload.unpack_lenient(raw[:15])  # 带上了 faults
+    assert mid.faults == 4 and mid.pressure == 0xFFFF
+    with pytest.raises(P.ProtocolError):
+        P.StatusPayload.unpack_lenient(raw[: P.STATUS_MIN_LEN - 1])

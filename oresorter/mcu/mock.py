@@ -1,14 +1,17 @@
-"""Mock 下位机。
+"""Mock 下位机（协议 v0.2）。
 
-- ``MockMcuLink``：进程内实现 ``McuLink``，直接解释指令负载，维护参数表 / 状态 / 编码器计数 / 喷阀队列，
-  可注入 ACK 超时、NACK、掉线。开发机与大部分测试用它。
-- ``MockMcuServer``：真正的 TCP server（threading），讲 docs/04 的帧协议，复用 ``McuModel``，
-  带故障注入（丢 ACK、延迟 ACK、静默、CRC 错误、主动断线、推送 EVENT），用来测 ``TcpMcuLink``。
+- ``McuModel``：下位机内部状态模型——本地时钟、参数表、喷阀队列与执行规则、事件缓存、计数；
+- ``MockMcuLink``：进程内实现 ``McuLink``，直接调用 ``McuModel``，可注入 ACK 超时、NACK、掉线。
+  开发机与大部分测试用它；
+- ``MockMcuServer`` + ``SocketTransport``：讲帧协议的回环服务端，带故障注入（丢 ACK、延迟 ACK、静默、
+  CRC 错误、主动断线），**只用于测试** ``SerialMcuLink`` 的收发、重发、看门狗与时钟同步——
+  产品里下位机只走串口。
 """
 
 from __future__ import annotations
 
 import contextlib
+import random
 import socket
 import threading
 import time
@@ -25,6 +28,8 @@ from oresorter.mcu.link import (
     McuNack,
     McuStatus,
     McuTimeout,
+    Transport,
+    TransportFactory,
 )
 
 if TYPE_CHECKING:
@@ -32,86 +37,131 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
+_M32 = 0xFFFFFFFF
+EVENT_BUFFER_SIZE = 16
+
+FiredItem = tuple[int, int, int, int]
+"""已执行的喷阀条目 ``(实际开阀时刻, 实际时长, nozzle_first, nozzle_last)``，下位机时钟 / 0.1 ms。"""
+
 
 class McuModel:
-    """下位机内部状态模型（协议无关），MockMcuLink 与 MockMcuServer 共用。"""
+    """下位机内部状态模型（协议无关），MockMcuLink 与 MockMcuServer 共用。
 
-    def __init__(self, pulses_per_s: float = 9000.0, queue_capacity: int = 2000):
+    时钟：``mcu_time = (monotonic − 上电时刻) × 10000 + clock_offset``（0.1 ms，u32 回绕）。
+    ``clock_offset`` 让下位机时钟与主机时钟不同起点，用来验证时钟同步。
+    """
+
+    def __init__(
+        self,
+        queue_capacity: int = 1000,
+        *,
+        clock_offset: int = 0,
+        watchdog_s: float | None = None,
+    ):
         self.lock = threading.RLock()
         self.params: dict[int, int] = {pid: lo for pid, (lo, _hi) in P.PARAM_LIMITS.items()}
-        self.params[P.ParamId.LINES_PER_PULSE] = 1
         self.params[P.ParamId.NOZZLE_COUNT] = 64
+        self.params[P.ParamId.MAX_BLOW] = 2000
         self.state = P.McuState.STOPPED
-        self.pulses_per_s = pulses_per_s
         self.queue_capacity = queue_capacity
-        self._enc_base = 0
-        self._enc_t0: float | None = None
-        self.eject_queue: deque[tuple[int, int, int, int]] = deque()
-        self.fired: list[tuple[int, int, int, int]] = []
+        self.clock_offset = int(clock_offset)
+        self.watchdog_s = watchdog_s
+        self._t_boot = time.monotonic()
+        self.boot_id = random.randint(1, 0xFFFF)
+        self.eject_queue: deque[FiredItem] = deque()
+        self.fired: list[FiredItem] = []
         self.eject_rx = 0
         self.eject_done = 0
+        self.eject_partial = 0
+        self.eject_late = 0
         self.eject_dropped = 0
         self.faults = 0
+        self.events: deque[P.EventPayload] = deque(maxlen=EVENT_BUFFER_SIZE)
         self.valve_tests: list[tuple[str, tuple[int, ...]]] = []
         self.clean_count = 0
         self.reset_link_count = 0
-        self.sync_count = 0
-        self.last_host_ms = 0
+        self.last_host_time = 0
+        self._last_rx: float | None = None
 
-    # ---- 编码器 ----
-    @property
-    def encoder_count(self) -> int:
+    # ---- 时钟 ----
+    def ticks_at(self, host_time_s: float) -> int:
+        """主机时刻（``time.monotonic()`` 秒）对应的下位机时钟。"""
+        return (
+            int((host_time_s - self._t_boot) * 1000 * P.TICKS_PER_MS) + self.clock_offset
+        ) & _M32
+
+    def mcu_time(self) -> int:
+        return self.ticks_at(time.monotonic())
+
+    def reboot(self) -> None:
+        """模拟下位机复位：时钟归零、boot_id 变化、队列与事件清空、回到停止状态。"""
         with self.lock:
-            if self._enc_t0 is None:
-                return self._enc_base
-            return self._enc_base + int((time.monotonic() - self._enc_t0) * self.pulses_per_s)
+            self._t_boot = time.monotonic()
+            self.clock_offset = 0
+            old = self.boot_id
+            while self.boot_id == old:
+                self.boot_id = random.randint(1, 0xFFFF)
+            self.state = P.McuState.STOPPED
+            self.eject_queue.clear()
+            self.events.clear()
+            self.faults = 0
 
-    def _freeze_encoder(self) -> None:
-        self._enc_base = self.encoder_count
-        self._enc_t0 = None
-
-    def _run_encoder(self) -> None:
-        if self._enc_t0 is None:
-            self._enc_t0 = time.monotonic()
+    def push_event(self, code: int, level: int, detail: int = 0) -> None:
+        """记一条事件（缓存满了丢最旧的）；level=2 同时置故障位。"""
+        with self.lock:
+            self.events.append(P.EventPayload(int(code), int(level), int(detail), self.mcu_time()))
+            if level >= 2 and 0 <= int(code) < 32:
+                self.faults |= 1 << int(code)
 
     # ---- 指令处理：返回 (result, data) ----
     def handle(self, cmd: int, payload: bytes) -> tuple[int, bytes]:
         with self.lock:
+            now = time.monotonic()
+            self._check_watchdog(now)
+            self._last_rx = now
             try:
                 return self._handle(cmd, payload)
-            except P.ProtocolError:
+            except (P.ProtocolError, P.struct.error):
                 return P.AckResult.UNKNOWN_CMD, b""
+
+    def _check_watchdog(self, now: float) -> None:
+        if (
+            self.watchdog_s is not None
+            and self._last_rx is not None
+            and now - self._last_rx > self.watchdog_s
+            and self.state in (P.McuState.RUNNING, P.McuState.PAUSED, P.McuState.VALVE_TEST)
+        ):
+            self.state = P.McuState.FAULT
+            self.eject_queue.clear()
+            self.push_event(P.EventCode.HEARTBEAT_LOST_STOPPED, 2)
+
+    def _nozzles(self) -> int:
+        return self.params[P.ParamId.NOZZLE_COUNT]
 
     def _handle(self, cmd: int, payload: bytes) -> tuple[int, bytes]:
         res = P.AckResult
         if cmd == P.Cmd.HEARTBEAT:
+            rx = self.mcu_time()
             if len(payload) >= 4:
-                self.last_host_ms = int.from_bytes(payload[:4], "little")
-            return res.OK, self.status_payload().pack()
-        if cmd == P.Cmd.SYNC:
-            clear = bool(payload[0] & 1) if payload else True
-            if clear:
-                self._enc_base = 0
-                if self._enc_t0 is not None:
-                    self._enc_t0 = time.monotonic()
-            self.sync_count += 1
-            return res.OK, b""
+                self.last_host_time = int.from_bytes(payload[:4], "little")
+            return res.OK, self.status_payload(rx).pack()
         if cmd == P.Cmd.RUN:
             if self.state == P.McuState.FAULT:
                 return res.BAD_STATE, b""
             self.state = P.McuState.RUNNING
-            self._run_encoder()
+            self.eject_rx = self.eject_done = self.eject_partial = 0
+            self.eject_late = self.eject_dropped = 0
             return res.OK, b""
         if cmd == P.Cmd.PAUSE:
             if self.state not in (P.McuState.RUNNING, P.McuState.PAUSED):
                 return res.BAD_STATE, b""
             self.state = P.McuState.PAUSED
-            self._freeze_encoder()
+            self.eject_queue.clear()
             return res.OK, b""
         if cmd == P.Cmd.STOP:
             self.state = P.McuState.STOPPED
-            self._freeze_encoder()
             self.eject_queue.clear()
+            self.faults &= ~(1 << int(P.EventCode.HEARTBEAT_LOST_STOPPED))
             return res.OK, b""
         if cmd == P.Cmd.SET_PARAM:
             params = P.unpack_set_param(payload)
@@ -127,19 +177,24 @@ class McuModel:
         if cmd == P.Cmd.VALVE_TEST_SINGLE:
             if self.state == P.McuState.RUNNING:
                 return res.BAD_STATE, b""
-            (hole,) = P.struct.unpack("<H", payload[:2])
-            if not (1 <= hole <= self.params[P.ParamId.NOZZLE_COUNT]):
+            hole, duration = P.struct.unpack("<HH", payload[:4])
+            if not (1 <= hole <= self._nozzles()):
                 return res.OUT_OF_RANGE, b""
-            self.valve_tests.append(("single", (hole,)))
+            if not (1 <= duration <= self.params[P.ParamId.MAX_BLOW]):
+                return res.OUT_OF_RANGE, b""
+            self.valve_tests.append(("single", (hole, duration)))
+            self.fired.append((self.mcu_time(), duration, hole, hole))
             return res.OK, b""
         if cmd == P.Cmd.VALVE_TEST_CYCLE:
             if self.state == P.McuState.RUNNING:
                 return res.BAD_STATE, b""
-            frm, to, interval = P.struct.unpack("<HHH", payload[:6])
-            if not (1 <= frm <= to <= self.params[P.ParamId.NOZZLE_COUNT]):
+            frm, to, interval, duration = P.struct.unpack("<HHHH", payload[:8])
+            if not (1 <= frm <= to <= self._nozzles()):
+                return res.OUT_OF_RANGE, b""
+            if not (1 <= duration <= self.params[P.ParamId.MAX_BLOW]):
                 return res.OUT_OF_RANGE, b""
             self.state = P.McuState.VALVE_TEST
-            self.valve_tests.append(("cycle", (frm, to, interval)))
+            self.valve_tests.append(("cycle", (frm, to, interval, duration)))
             return res.OK, b""
         if cmd == P.Cmd.VALVE_TEST_STOP:
             if self.state == P.McuState.VALVE_TEST:
@@ -153,66 +208,90 @@ class McuModel:
             self.clean_count += 1
             return res.OK, b""
         if cmd == P.Cmd.EJECT:
-            items = P.unpack_eject(payload)
-            enc = self.encoder_count
-            delay = self.params[P.ParamId.DELAY]
-            lpp = max(1, self.params[P.ParamId.LINES_PER_PULSE])
-            for it in items:
-                self.eject_rx += 1
-                fire_at = it[0] * lpp + delay
-                if fire_at < enc or len(self.eject_queue) >= self.queue_capacity:
-                    self.eject_dropped += 1
-                else:
-                    self.eject_queue.append(it)
-            self.settle()
+            self._on_eject(P.unpack_eject(payload))
             return res.OK, b""
+        if cmd == P.Cmd.READ_EVENTS:
+            events = list(self.events)
+            self.events.clear()
+            return res.OK, P.pack_events(events)
         if cmd == P.Cmd.RESET_LINK:
             self.eject_queue.clear()
+            self.events.clear()
             self.reset_link_count += 1
             return res.OK, b""
         return res.UNKNOWN_CMD, b""
 
+    def _on_eject(self, items: list[tuple[int, int, int, int]]) -> None:
+        """EJECT 执行规则（docs/04 v0.2 §6.2）。"""
+        now = self.mcu_time()
+        max_blow = self.params[P.ParamId.MAX_BLOW]
+        n = self._nozzles()
+        for t_open, duration, nf, nl in items:
+            self.eject_rx += 1
+            if self.state != P.McuState.RUNNING:
+                self.eject_dropped += 1
+                continue
+            if not (1 <= nf <= nl <= n) or not (1 <= duration <= max_blow):
+                self.eject_dropped += 1
+                continue
+            t_close = (t_open + duration) & _M32
+            if P.ticks_diff(t_close, now) <= 0:
+                self.eject_late += 1
+                continue
+            lead = P.ticks_diff(t_open, now)
+            if lead <= 0:  # 开阀时刻已过、关阀时刻未到：立即开阀，吹剩下的一段
+                self.eject_partial += 1
+                self.fired.append((now, P.ticks_diff(t_close, now), nf, nl))
+                continue
+            if lead > P.EJECT_HORIZON_TICKS:
+                self.eject_dropped += 1
+                continue
+            if len(self.eject_queue) >= self.queue_capacity:
+                self.eject_dropped += 1
+                self.push_event(P.EventCode.EJECT_QUEUE_OVERFLOW, 1)
+                continue
+            self.eject_queue.append((t_open, duration, nf, nl))
+        self.settle()
+
     def settle(self) -> None:
-        """把编码器已经走过的喷阀条目标记为已执行。"""
+        """把关阀时刻已过的排队条目标记为已执行。"""
         with self.lock:
-            enc = self.encoder_count
-            delay = self.params[P.ParamId.DELAY]
-            lpp = max(1, self.params[P.ParamId.LINES_PER_PULSE])
-            keep: deque[tuple[int, int, int, int]] = deque()
+            now = self.mcu_time()
+            keep: deque[FiredItem] = deque()
             for it in self.eject_queue:
-                if it[0] * lpp + delay <= enc:
+                if P.ticks_diff((it[0] + it[1]) & _M32, now) <= 0:
                     self.eject_done += 1
                     self.fired.append(it)
                 else:
                     keep.append(it)
             self.eject_queue = keep
 
-    def status_payload(self) -> P.StatusPayload:
+    def status_payload(self, mcu_time_rx: int | None = None) -> P.StatusPayload:
         with self.lock:
             self.settle()
             return P.StatusPayload(
                 state=int(self.state),
-                encoder_count=self.encoder_count,
-                belt_speed=int(self.pulses_per_s) if self.state == P.McuState.RUNNING else 0,
+                boot_id=self.boot_id,
+                mcu_time_rx=self.mcu_time() if mcu_time_rx is None else mcu_time_rx,
+                host_time_echo=self.last_host_time,
                 faults=self.faults,
                 queue_len=len(self.eject_queue),
                 pressure=0xFFFF,
-                host_ms_echo=self.last_host_ms,
+                events_pending=len(self.events),
+                eject_rx=self.eject_rx,
+                eject_done=self.eject_done,
+                eject_partial=self.eject_partial,
+                eject_late=self.eject_late,
+                eject_dropped=self.eject_dropped,
             )
-
-    def counters_payload(self) -> P.CountersPayload:
-        with self.lock:
-            self.settle()
-            return P.CountersPayload(self.eject_rx, self.eject_done, self.eject_dropped, 1000)
 
 
 class MockMcuLink(McuLink):
-    """进程内 Mock 链路：``send`` 直接调用 ``McuModel.handle``，无网络。"""
+    """进程内 Mock 链路：``send`` 直接调用 ``McuModel.handle``，没有传输层。"""
 
-    def __init__(self, cfg: AppConfig, *, pulses_per_s: float | None = None):
+    def __init__(self, cfg: AppConfig):
         super().__init__(cfg)
-        pps = pulses_per_s if pulses_per_s is not None else float(cfg.cameras[0].line_rate_hz)
-        self.model = McuModel(pulses_per_s=pps)
+        self.model = McuModel()
         self._connected = False
         self._lock = threading.RLock()
         self._seq = 0
@@ -221,7 +300,9 @@ class MockMcuLink(McuLink):
         self._reconnects = 0
         self._ack_timeouts = 0
         self.eject_dropped_offline = 0
+        self.eject_items_sent = 0
         self.sent_log: deque[tuple[int, bytes]] = deque(maxlen=1000)
+        self._frame_log: deque[dict[str, Any]] = deque(maxlen=200)
         # 故障注入
         self.fail_acks_remaining = 0
         self.nack_next: int | None = None
@@ -253,15 +334,36 @@ class MockMcuLink(McuLink):
             self.connect()
 
     # ---- 收发 ----
+    def _log_frame(self, cmd: int, seq: int, payload: bytes) -> None:
+        if cmd == P.Cmd.HEARTBEAT:
+            return
+        try:
+            name = P.Cmd(cmd).name
+        except ValueError:
+            name = f"0x{cmd:02X}"
+        self._frame_log.append(
+            {
+                "t": round(time.time(), 3),
+                "dir": "tx",
+                "cmd": name,
+                "seq": seq,
+                "len": len(payload),
+                "hex": payload[:48].hex(" ").upper() + (" …" if len(payload) > 48 else ""),
+            }
+        )
+
     def send(
         self, cmd: int, payload: bytes = b"", *, need_ack: bool = True, timeout: float | None = None
     ) -> Ack:
         if not self._connected:
             raise McuDisconnected("Mock 下位机未连接")
+        if not self.supports(cmd):
+            return Ack(ok=True, result=0)
         with self._lock:
             self._seq = (self._seq + 1) & 0xFFFF
             seq = self._seq
             self.sent_log.append((cmd, payload))
+            self._log_frame(cmd, seq, payload)
             if need_ack and self.fail_acks_remaining > 0:
                 self.fail_acks_remaining -= 1
                 self._ack_timeouts += 1
@@ -285,15 +387,27 @@ class MockMcuLink(McuLink):
             raise McuNack(result, cmd)
         return Ack(ok=True, result=result, data=data, seq=seq, elapsed_ms=elapsed)
 
+    def mcu_time(self, host_time_s: float | None = None) -> int | None:
+        return self.model.ticks_at(time.monotonic() if host_time_s is None else host_time_s)
+
     def send_eject(self, batch: list[EjectItem]) -> None:
         if not batch:
             return
         if not self._connected:
             self.eject_dropped_offline += len(batch)
             return
-        items = [b.as_tuple() for b in batch]
+        items = [
+            (
+                self.model.ticks_at(b.t_open),
+                max(1, min(0xFFFF, round(b.duration * 1000 * P.TICKS_PER_MS))),
+                int(b.nozzle_first),
+                int(b.nozzle_last),
+            )
+            for b in batch
+        ]
         for i in range(0, len(items), P.EJECT_MAX_ITEMS):
             self.send(P.Cmd.EJECT, P.pack_eject(items[i : i + P.EJECT_MAX_ITEMS]), need_ack=False)
+        self.eject_items_sent += len(items)
 
     # ---- 状态 ----
     @property
@@ -303,7 +417,6 @@ class MockMcuLink(McuLink):
         return McuStatus(
             connected=self._connected,
             state=sp.state_text if self._connected else "unknown",
-            encoder_count=sp.encoder_count,
             last_heartbeat_ms=hb_ms,
             rtt_ms=self._rtt_ms,
             faults=[
@@ -312,12 +425,42 @@ class MockMcuLink(McuLink):
                 if c in P.EventCode._value2member_map_
             ],
             queue_len=sp.queue_len,
-            belt_speed=sp.belt_speed,
             pressure=None if sp.pressure == 0xFFFF else sp.pressure,
-            counters=self.model.counters_payload().to_dict(),
+            counters=sp.counters(),
             reconnects=self._reconnects,
             ack_timeouts=self._ack_timeouts,
+            port="mock",
+            synced=self._connected,
+            sync_jitter_ms=0.0 if self._connected else None,
+            boot_id=sp.boot_id,
         )
+
+    def debug_info(self) -> dict[str, Any]:
+        with self._lock:
+            frames = list(self._frame_log)
+        raw = bytes([0]) + self.model.status_payload().pack()
+        return {
+            "kind": "mock",
+            "port": "mock",
+            "baudrate": None,
+            "profile": self.cfg.system.mcu_profile,
+            "status_len": len(raw),
+            "status_expect_len": len(raw),
+            "status_hex": raw.hex(" ").upper(),
+            "sync": {
+                "synced": self._connected,
+                "samples": 0,
+                "jitter_ms": 0.0,
+                "offset_ticks": None,
+            },
+            "link": {
+                "reconnects": self._reconnects,
+                "ack_timeouts": self._ack_timeouts,
+                "eject_items_sent": self.eject_items_sent,
+                "eject_dropped_offline": self.eject_dropped_offline,
+            },
+            "frames": frames,
+        }
 
     # ---- 测试辅助 ----
     def inject_ack_timeouts(self, n: int) -> None:
@@ -338,18 +481,19 @@ class MockMcuLink(McuLink):
 
     def debug_state(self) -> dict[str, Any]:
         m = self.model
+        sp = m.status_payload()
         return {
             "state": P.MCU_STATE_TEXT[m.state],
             "params": dict(m.params),
-            "encoder": m.encoder_count,
+            "mcu_time": sp.mcu_time_rx,
             "queue_len": len(m.eject_queue),
             "fired": len(m.fired),
-            "counters": m.counters_payload().to_dict(),
+            "counters": sp.counters(),
         }
 
 
 # --------------------------------------------------------------------------------------
-# TCP Mock 下位机（讲帧协议）
+# 回环 Mock 下位机（讲帧协议，仅测试用）
 # --------------------------------------------------------------------------------------
 
 _ACK_CACHE_SIZE = 64
@@ -384,19 +528,52 @@ class _ClientConn:
             self.sock.close()
 
 
+class SocketTransport(Transport):
+    """连到 ``MockMcuServer`` 的回环传输（仅测试用）。"""
+
+    def __init__(self, host: str, port: int, connect_timeout: float = 1.0):
+        self.name = f"{host}:{port}"
+        self._sock = socket.create_connection((host, port), timeout=connect_timeout)
+        with contextlib.suppress(OSError):
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._closed = False
+
+    def read(self, timeout: float) -> bytes | None:
+        self._sock.settimeout(timeout)
+        try:
+            data = self._sock.recv(65536)
+        except TimeoutError:
+            return None
+        if not data:
+            raise OSError("对端关闭连接")
+        return data
+
+    def write(self, data: bytes) -> None:
+        self._sock.sendall(data)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self._sock.close()
+
+
 class MockMcuServer:
-    """讲 docs/04 帧协议的 TCP Mock 下位机（threading）。
+    """讲 docs/04 v0.2 帧协议的回环 Mock 下位机（threading）。
 
     - 每个连接一个线程：``FrameParser.feed`` → 对每帧：SEQ 在最近 64 个已处理缓存里 → 只重发缓存的 ACK
       （幂等，不重复执行）；否则 ``model.handle`` → ``encode_ack``（HEARTBEAT 的应答即 STATUS 0x81，
       data = StatusPayload）。EJECT 与广播地址（0xFF）不回 ACK。
-    - 每 ``counters_interval`` 秒向所有客户端推 COUNTERS（0xC1，服务端 seq 自增）。
+    - 不主动上报：事件记在 ``model.events`` 里，等主机 READ_EVENTS 来取（``send_event`` 即记一条）。
     - 故障注入（线程安全）：``drop_acks(n)``、``ack_delay_s``、``silent``、``corrupt_next_ack()``、
       ``disconnect_clients()``、``send_event(code, level, detail)``、``heartbeat_result``（≠0 时
-      HEARTBEAT 只回 1 字节 result 的 NACK，不带 StatusPayload，用于测心跳看门狗对 NACK 的容忍）。
+      HEARTBEAT 只回 1 字节 result，不带 StatusPayload，用于测心跳看门狗对拒绝应答的容忍）。
 
     注意：``drop_acks`` **不作用于 HEARTBEAT**（否则后台心跳会不确定地消耗计数，测试无法断言重发次数）；
-    心跳丢失请用 ``silent``。``silent`` 期间指令仍被执行，只是不回应，COUNTERS 推送也暂停。
+    心跳丢失请用 ``silent``。``silent`` 期间指令仍被执行，只是不回应。
     """
 
     def __init__(
@@ -405,21 +582,17 @@ class MockMcuServer:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
-        counters_interval: float = 1.0,
     ):
         self.model = model if model is not None else McuModel()
         self.host = host
         self._port_requested = int(port)
         self.port = 0
-        self.counters_interval = float(counters_interval)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._srv_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
-        self._counters_thread: threading.Thread | None = None
         self._clients: dict[int, _ClientConn] = {}
         self._client_index = 0
-        self._push_seq = 0
         self.received: deque[tuple[int, int, bytes]] = deque(maxlen=1000)
         self.duplicate_frames = 0
         self.accepted_total = 0
@@ -432,7 +605,7 @@ class MockMcuServer:
 
     # ---- 生命周期 ----
     def start(self) -> None:
-        """绑定端口并启动 accept / counters 线程。``port`` 属性为实际绑定端口。"""
+        """绑定端口并启动 accept 线程。``port`` 属性为实际绑定端口。"""
         if self._srv_sock is not None:
             return
         self._stop.clear()
@@ -446,12 +619,8 @@ class MockMcuServer:
         self._accept_thread = threading.Thread(
             target=self._accept_loop, name="mock-mcu-accept", daemon=True
         )
-        self._counters_thread = threading.Thread(
-            target=self._counters_loop, name="mock-mcu-counters", daemon=True
-        )
         self._accept_thread.start()
-        self._counters_thread.start()
-        log.info("Mock 下位机 TCP server 启动", extra={"host": self.host, "port": self.port})
+        log.info("Mock 下位机回环服务启动", extra={"host": self.host, "port": self.port})
 
     def stop(self) -> None:
         """关闭监听、断开所有客户端并 join 全部线程（各 ≤ 2 s）。可重复调用。"""
@@ -461,16 +630,19 @@ class MockMcuServer:
             with contextlib.suppress(OSError):
                 srv.close()
         clients = self.disconnect_clients()
-        threads = [t for t in (self._accept_thread, self._counters_thread) if t is not None]
+        threads = [t for t in (self._accept_thread,) if t is not None]
         threads += [c.thread for c in clients if c.thread is not None]
         self._accept_thread = None
-        self._counters_thread = None
         for t in threads:
             t.join(_SERVER_JOIN_S)
             if t.is_alive():
                 log.error("Mock 下位机线程未能在时限内退出", extra={"thread_name": t.name})
         if srv is not None:
-            log.info("Mock 下位机 TCP server 已停止", extra={"port": self.port})
+            log.info("Mock 下位机回环服务已停止", extra={"port": self.port})
+
+    def transport_factory(self) -> TransportFactory:
+        """给 ``SerialMcuLink(transport_factory=...)`` 用：每次调用连一条到本服务的回环。"""
+        return lambda: SocketTransport(self.host, self.port)
 
     @property
     def clients(self) -> int:
@@ -504,17 +676,10 @@ class MockMcuServer:
         return clients
 
     def send_event(self, code: int, level: int, detail: int = 0) -> None:
-        """向所有客户端推送 EVENT 帧（0xC0）。"""
-        frame = P.encode(
-            P.Report.EVENT, P.EventPayload(code, level, detail).pack(), seq=self._next_push_seq()
-        )
-        self._broadcast(frame)
+        """记一条事件，等主机 READ_EVENTS 来取。"""
+        self.model.push_event(code, level, detail)
 
     # ---- 内部 ----
-    def _next_push_seq(self) -> int:
-        with self._lock:
-            self._push_seq = self._push_seq % 0xFFFF + 1
-            return self._push_seq
 
     def _accept_loop(self) -> None:
         srv = self._srv_sock
@@ -601,18 +766,3 @@ class MockMcuServer:
                 return True
             except OSError:
                 return False
-
-    def _broadcast(self, frame: bytes) -> None:
-        with self._lock:
-            clients = list(self._clients.values())
-        for c in clients:
-            self._send_to(c, frame)
-
-    def _counters_loop(self) -> None:
-        while not self._stop.wait(self.counters_interval):
-            if self.silent:
-                continue
-            frame = P.encode(
-                P.Report.COUNTERS, self.model.counters_payload().pack(), seq=self._next_push_seq()
-            )
-            self._broadcast(frame)

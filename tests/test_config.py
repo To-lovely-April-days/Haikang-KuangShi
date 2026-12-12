@@ -20,7 +20,17 @@ from tests.conftest import CONFIG_DIR, make_cfg
 
 def test_defaults_match_docs():
     cfg = AppConfig()
-    assert cfg.valve.model_dump() == {"open_time": 255, "hold": 255, "reblow": 20, "delay": 376}
+    assert cfg.valve.model_dump() == {
+        "open_time": 255,
+        "hold": 255,
+        "reblow": 20,
+        "delay": 376,
+        "lead": 3.0,
+        "lag": 2.0,
+        "min_blow": 5.0,
+        "max_blow": 200.0,
+        "test_blow": 20.0,
+    }
     assert cfg.clean.model_dump() == {"time": 20, "period": 200, "count": 5, "enabled": False}
     assert cfg.feed.speeds == [50] * 9
     assert cfg.system.class_names == list("ABCDEFG")
@@ -36,6 +46,9 @@ def test_defaults_match_docs():
         ("valve", {"open_time": -1}),
         ("valve", {"reblow": 51}),
         ("valve", {"delay": 801}),
+        ("valve", {"lead": 51}),
+        ("valve", {"min_blow": 300}),
+        ("valve", {"test_blow": 300, "max_blow": 250}),
         ("clean", {"time": 201}),
         ("clean", {"count": 6}),
         ("feed", {"speeds": [50] * 8 + [101]}),
@@ -109,7 +122,9 @@ def test_layered_yaml_loading():
     assert dev.valve.open_time == 255  # 来自 default.yaml
     jet = load(CONFIG_DIR / "jetson.yaml")
     assert jet.cameras[0].kind == "hik" and jet.cameras[0].ip == "192.168.10.10"
-    assert jet.system.mcu_kind == "tcp"
+    assert jet.system.mcu_kind == "serial"
+    assert jet.system.mcu_serial_port == "/dev/ttyUSB0" and jet.system.mcu_baudrate == 921600
+    assert jet.valve.min_blow <= jet.valve.max_blow
 
 
 def test_yaml_base_cycle(yaml_file):
@@ -156,6 +171,11 @@ def test_limits_shape(tmp_path: Path):
         "hold": [0, 255],
         "reblow": [0, 50],
         "delay": [0, 800],
+        "lead": [0, 50],
+        "lag": [0, 50],
+        "min_blow": [0.1, 200],
+        "max_blow": [1, 500],
+        "test_blow": [0.1, 500],
     }
     assert lim["clean"] == {"time": [0, 200], "period": [0, 200], "count": [0, 5]}
     assert lim["feed"]["speed"] == [0, 100]

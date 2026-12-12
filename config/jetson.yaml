@@ -4,9 +4,11 @@ system:
   data_dir: /data/oresorter
   api_host: 0.0.0.0
   api_port: 8000
-  mcu_kind: tcp
-  mcu_host: 192.168.1.30
-  mcu_port: 5000
+  mcu_kind: serial         # 下位机板子没接时改成 mock
+  mcu_serial_port: /dev/ttyUSB0   # USB 转 RS422（CP210x）
+  mcu_baudrate: 921600
+  # 下位机固件目前只写了心跳、喷阀、单阀检测三条指令；其余指令（运行/停止/参数/事件等）写好后改成 full
+  mcu_profile: basic
   auto_run_on_boot: true
   log_level: INFO
   log_json: true

@@ -1,4 +1,4 @@
-"""下位机层：协议、链路抽象、TCP 实现与 Mock。"""
+"""下位机层：协议、链路抽象、串口实现与 Mock。"""
 
 from oresorter.mcu.link import (
     Ack,
@@ -10,7 +10,8 @@ from oresorter.mcu.link import (
     McuNack,
     McuStatus,
     McuTimeout,
-    TcpMcuLink,
+    SerialMcuLink,
+    SerialTransport,
 )
 from oresorter.mcu.mock import MockMcuLink, MockMcuServer
 
@@ -26,19 +27,16 @@ __all__ = [
     "McuTimeout",
     "MockMcuLink",
     "MockMcuServer",
-    "TcpMcuLink",
+    "SerialMcuLink",
+    "SerialTransport",
     "build_mcu_link",
 ]
 
 
 def build_mcu_link(cfg):
-    """按 ``cfg.system.mcu_kind`` 构造链路（mock / tcp）。"""
+    """按 ``cfg.system.mcu_kind`` 构造链路（mock / serial）。"""
     if cfg.system.mcu_kind == "mock":
-        from oresorter.mcu.mock import MockMcuLink
-
         return MockMcuLink(cfg)
-    if cfg.system.mcu_kind == "tcp":
-        from oresorter.mcu.link import TcpMcuLink
-
-        return TcpMcuLink(cfg)
+    if cfg.system.mcu_kind == "serial":
+        return SerialMcuLink(cfg)
     raise McuError(f"未知下位机链路类型: {cfg.system.mcu_kind}")

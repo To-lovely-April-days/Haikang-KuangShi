@@ -11,6 +11,7 @@ import Samples from "./pages/Samples.vue";
 import Adjust from "./pages/Adjust.vue";
 import Camera from "./pages/Camera.vue";
 import Advanced from "./pages/Advanced.vue";
+import Blow from "./pages/Blow.vue";
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -21,6 +22,7 @@ const router = createRouter({
     { path: "/adjust", component: Adjust },
     { path: "/camera", component: Camera },
     { path: "/advanced", component: Advanced },
+    { path: "/blow", component: Blow },
     { path: "/:rest(.*)*", redirect: "/" },
   ],
 });

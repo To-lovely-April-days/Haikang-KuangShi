@@ -18,7 +18,7 @@ backend/
 ├── config/
 │   ├── default.yaml           # 全部默认值（与 docs/01 §9 一致）
 │   ├── dev.yaml               # 开发机：Mock 相机 + Mock 下位机，data_dir=./data
-│   └── jetson.yaml            # 真机：海康相机 + 下位机 TCP，data_dir=/data/oresorter
+│   └── jetson.yaml            # 真机：海康相机 + 下位机串口，data_dir=/data/oresorter
 ├── deploy/                    # systemd 单元、锁频/网口调优、netplan 示例、sysctl、一键安装脚本
 ├── docs/                      # 需求整理、技术选型与架构、开发任务书、前端接口清单、下位机协议草案、openapi.json
 ├── oresorter/                 # 代码包（下表）
@@ -33,7 +33,7 @@ backend/
 | `oresorter/vision/` | 逐列背景模型、分割（阈值/形态学/连通域/带 mask 裁切/拆粘连）、跨块拼接去重、训练推理共用预处理、像素→喷头映射、合成数据、回放 |
 | `oresorter/data/` | 模型目录（新建/删除/备份至/元数据）与样本库（原子写、缩略图、软删除/撤销/清空、批次日志、清理） |
 | `oresorter/ml/` | 骨干与离线权重、数据集与受限增广、一键训练配方（子进程入口）、指标、ONNX 导出与 TensorRT 引擎、Torch/ONNX/TRT 分类器、交叉验证评估 |
-| `oresorter/mcu/` | docs/04 协议（CRC16、帧解析、负载打包）、`TcpMcuLink`（心跳/重连/ACK 重发）、进程内 `MockMcuLink` 与 TCP `MockMcuServer` |
+| `oresorter/mcu/` | docs/04 协议（CRC16、帧解析、负载打包）、`SerialMcuLink`（串口、心跳/重连/ACK 重发/时钟同步）、进程内 `MockMcuLink` 与 TCP `MockMcuServer` |
 | `oresorter/runtime/` | 状态机、任务系统、运行统计、吹气决策、三线程流水线、采集/训练/部署/备份任务、`RuntimeService` 门面、事件总线、`AppContext` 组合根 |
 | `oresorter/api/` | FastAPI 应用工厂、统一错误体、docs/03 全部 REST 路由、`/ws/events` 与 `/ws/preview/{id}`、`request_id` 幂等 |
 | `oresorter/cli.py` | `serve` / `eval` / `replay` / `build-engine` / `learn-bg` |
