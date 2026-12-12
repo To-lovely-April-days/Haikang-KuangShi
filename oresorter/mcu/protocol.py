@@ -472,8 +472,8 @@ DEFAULT_PARSER_BUFFER = 64 * 1024
 def checksum16(data: bytes) -> int:
     """求和校验：所有字节相加，取低 16 位，不取反。
 
-    计算范围是整帧里校验字段之前的全部字节（**含帧头 0xAA 0x55**）。
-    例：``checksum16(bytes.fromhex("aa55021100011000 00")) == 0x0123``。
+    帧里参与求和的是 VER 到 PAYLOAD 最后一个字节（**不含帧头 0xAA 0x55**）——这是阀板固件的实际
+    做法（2026-12-12 抓包确认），协议按它定。例：RUN 帧 ``02 11 00 01 10 00 00`` 之和为 0x0024。
     ``data`` 可为 bytes / bytearray / memoryview。
     """
     return sum(data) & 0xFFFF
@@ -519,7 +519,7 @@ def encode(
 ) -> bytes:
     """编码一帧：SOF(2) VER(1) SEQ(2 LE) ADDR(1) CMD(1) LEN(2 LE) PAYLOAD SUM(2 LE)。
 
-    校验是 SOF~PAYLOAD 全部字节的 16 位和（``checksum16``）。``LEN > MAX_PAYLOAD`` 或字段越界抛 ``ProtocolError``。
+    校验是 VER~PAYLOAD 各字节的 16 位和（``checksum16``，不含 SOF）。``LEN > MAX_PAYLOAD`` 或字段越界抛 ``ProtocolError``。
     """
     payload = bytes(payload)
     n = len(payload)
@@ -531,8 +531,7 @@ def encode(
     _check_u8("addr", addr)
     _check_u8("ver", ver)
     body = struct.pack(HEADER_BODY_FMT, ver, seq, addr, cmd, n) + payload
-    head = SOF + body
-    return head + struct.pack("<H", checksum16(head))
+    return SOF + body + struct.pack("<H", checksum16(body))
 
 
 def encode_ack(req: McuFrame, result: int, data: bytes = b"") -> bytes:
@@ -629,7 +628,7 @@ class FrameParser:
             total = HEADER_LEN + length + CRC_LEN
             if len(buf) < total:
                 break
-            crc_calc = checksum16(memoryview(buf)[: HEADER_LEN + length])
+            crc_calc = checksum16(memoryview(buf)[len(SOF) : HEADER_LEN + length])
             (crc_rx,) = struct.unpack_from("<H", buf, HEADER_LEN + length)
             if crc_calc != crc_rx:
                 self.crc_errors += 1

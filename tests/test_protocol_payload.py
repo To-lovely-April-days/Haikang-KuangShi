@@ -93,19 +93,19 @@ def test_doc_example_frames():
 
     assert P.checksum16(b"123456789") == 0x01DD
     one = P.encode(P.Cmd.EJECT, P.pack_eject([(123456, 60, 1, 4)]), seq=0x0012)
-    assert hexs(one) == "AA 55 02 12 00 01 40 0B 00 01 40 E2 01 00 3C 00 01 00 04 00 C4 02"
+    assert hexs(one) == "AA 55 02 12 00 01 40 0B 00 01 40 E2 01 00 3C 00 01 00 04 00 C5 01"
     two = P.encode(
         P.Cmd.EJECT, P.pack_eject([(123456, 60, 1, 4), (123700, 250, 20, 22)]), seq=0x0013
     )
-    assert hexs(two).endswith("34 E3 01 00 FA 00 14 00 16 00 0C 05")
+    assert hexs(two).endswith("34 E3 01 00 FA 00 14 00 16 00 0D 04")
     hb = P.encode(P.Cmd.HEARTBEAT, P.pack_heartbeat(100000), seq=0x0010)
-    assert hexs(hb) == "AA 55 02 10 00 01 01 04 00 A0 86 01 00 3E 02"
+    assert hexs(hb) == "AA 55 02 10 00 01 01 04 00 A0 86 01 00 3F 01"
     run = P.encode(P.Cmd.RUN, seq=0x0011)
-    assert hexs(run) == "AA 55 02 11 00 01 10 00 00 23 01"
+    assert hexs(run) == "AA 55 02 11 00 01 10 00 00 24 00"
     (req,) = P.decode(run)
-    assert hexs(P.encode_ack(req, 0)) == "AA 55 02 11 00 01 90 01 00 00 A4 01"
+    assert hexs(P.encode_ack(req, 0)) == "AA 55 02 11 00 01 90 01 00 00 A5 00"
     single = P.encode(P.Cmd.VALVE_TEST_SINGLE, P.pack_valve_test_single(3, 200), seq=0x0014)
-    assert hexs(single) == "AA 55 02 14 00 01 30 04 00 03 00 C8 00 15 02"
+    assert hexs(single) == "AA 55 02 14 00 01 30 04 00 03 00 C8 00 16 01"
     assert P.pack_valve_test_single(3, 200) == bytes.fromhex("0300c800")
     assert P.pack_valve_test_cycle(1, 64, 100, 200) == bytes.fromhex("01004000 6400 c800")
 
@@ -140,3 +140,23 @@ def test_status_lenient_accepts_short_payload():
     assert mid.faults == 4 and mid.pressure == 0xFFFF
     with pytest.raises(P.ProtocolError):
         P.StatusPayload.unpack_lenient(raw[: P.STATUS_MIN_LEN - 1])
+
+
+def test_frames_captured_from_real_valve_board():
+    """2026-12-12 现场抓到的阀板心跳应答：校验是 VER~PAYLOAD 之和（不含帧头）。"""
+    rx = bytes.fromhex(
+        "AA 55 02 01 00 01 81 2A 00 00 01 38 02 9A 42 2C 01 CF BA 05 3D 00 00 00 00 00 00 FF FF"
+        " 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 BC 05"
+    )
+    assert sum(rx[2:-2]) & 0xFFFF == 0x05BC and sum(rx[:-2]) & 0xFFFF != 0x05BC
+    (fr,) = P.decode(rx)
+    assert fr.cmd == P.Report.STATUS and fr.seq == 1 and len(fr.payload) == 42
+    sp = P.StatusPayload.unpack(fr.payload[1:])
+    assert fr.payload[0] == 0 and sp.state == P.McuState.RUNNING and sp.pressure == 0xFFFF
+    assert sp.mcu_time_rx == 19677850 and sp.host_time_echo == 0x3D05BACF
+    # 我们当时发出去的心跳（旧算法，把帧头也加进去了）在新规则下校验不过
+    old_tx = bytes.fromhex("AA 55 02 01 00 01 01 04 00 CF BA 05 3D D3 02")
+    assert P.decode(old_tx) == []
+    assert P.encode(P.Cmd.HEARTBEAT, P.pack_heartbeat(0x3D05BACF), seq=1)[-2:] == bytes.fromhex(
+        "D4 01"
+    )

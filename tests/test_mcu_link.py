@@ -365,6 +365,7 @@ def test_mcu_reboot_resets_sync(link: SerialMcuLink, server):
     link.on_event(events.append)
     assert wait_for(lambda: link.status.synced, 1.0)
     boot = link.status.boot_id
+    time.sleep(0.4)  # 让下位机时钟走远一点：重启靠"时钟差跳变超过 200 ms"识别
     server.model.reboot()
     assert wait_for(lambda: any(e.kind == "reboot" for e in events), 1.0)
     assert link.debug_counters()["boot_changes"] == 1
@@ -818,3 +819,30 @@ def test_short_status_from_minimal_firmware(tmp_path, baseline):
         t.join(2.0)
         os.close(master)
         os.close(slave)
+
+
+def test_boot_id_counting_up_is_not_a_reboot(link: SerialMcuLink, server):
+    """现场阀板把 boot_id 做成了每帧加 1 的计数：时钟是连续的，不能每次心跳都当成重启而对不上时。"""
+    events: list[LinkEvent] = []
+    link.on_event(events.append)
+    assert wait_for(lambda: link.status.synced, 1.0)
+    stop = threading.Event()
+
+    def bump() -> None:
+        while not stop.wait(0.02):
+            with server.model.lock:
+                server.model.boot_id = server.model.boot_id % 0xFFFF + 1
+
+    t = threading.Thread(target=bump)
+    t.start()
+    try:
+        time.sleep(0.5)
+        assert link.status.synced, "时钟连续就保持同步"
+        assert wait_for(lambda: link.debug_counters()["boot_id_drift"] >= 3, 1.0)
+        assert link.debug_counters()["boot_changes"] == 0
+        assert not [e for e in events if e.kind == "reboot"]
+        now = time.monotonic()
+        assert abs(P.ticks_diff(link.mcu_time(now), server.model.ticks_at(now))) <= 20
+    finally:
+        stop.set()
+        t.join(1.0)

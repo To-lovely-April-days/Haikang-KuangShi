@@ -388,6 +388,7 @@ _THREAD_JOIN_S = 2.0
 _RTT_SANE_MS = 60_000
 _SYNC_WINDOW = 30  # 时钟同步取最近多少次心跳（100 ms 一次 → 3 s）
 _SYNC_MIN_SAMPLES = 3  # 至少这么多次才认为同步完成
+_SYNC_JUMP_TICKS = 2000  # 时钟差一次跳变超过 200 ms：下位机重启过（或时钟被改了），重新同步
 _FRAME_LOG_SIZE = 200
 _FRAME_LOG_HEX_BYTES = 48
 
@@ -437,7 +438,8 @@ class SerialMcuLink(McuLink):
 
     时钟同步：每次 STATUS 给出一个时钟差样本 ``mcu_time_rx − host_time_echo − 帧传输时间``。传输与
     处理延迟只会让样本偏大，所以取最近 ``_SYNC_WINDOW`` 个样本的最小值；样本不足
-    ``_SYNC_MIN_SAMPLES`` 个、或下位机 ``boot_id`` 变了（重启过）时视为未同步，喷阀指令不发。
+    ``_SYNC_MIN_SAMPLES`` 个时视为未同步，喷阀指令不发。时钟差一次跳变超过 200 ms 判为下位机重启
+    （复位后时钟从 0 重新计），清空样本重新同步。
 
     本实现按全双工收发（现场是 RS422）。两线 RS485 半双工要求"等应答期间不发任何帧"，这里没有做，
     换成两线制之前需要补上。
@@ -509,6 +511,7 @@ class SerialMcuLink(McuLink):
         self._sync_deltas: deque[int] = deque(maxlen=_SYNC_WINDOW)
         self._boot_id: int | None = None
         self._boot_changes = 0
+        self._boot_id_drift = 0  # boot_id 变了但时钟连续的次数（固件把它做成计数器时会一直涨）
         # 一帧心跳在线上占的时间（0.1 ms）：每字节 10 位
         hb_len = P.HEADER_LEN + 4 + P.CRC_LEN
         self._hb_tx_ticks = round(hb_len * 10 / self.baudrate * 1000 * P.TICKS_PER_MS)
@@ -803,13 +806,24 @@ class SerialMcuLink(McuLink):
             rtt = P.ticks_diff(host_ticks(now), sp.host_time_echo) / P.TICKS_PER_MS
             if 0 <= rtt < _RTT_SANE_MS:
                 self._rtt_ms = rtt
-            if self._boot_id is not None and sp.boot_id != self._boot_id:
+            # 时钟差样本：下位机收到心跳末字节的时刻 − 主机开始发的时刻 − 这一帧在线上的时间
+            sample = (sp.mcu_time_rx - sp.host_time_echo - self._hb_tx_ticks) & _M32
+            # 下位机重启的判据：时钟差突然跳了一大截（复位后 mcu_time 从 0 重新计）。
+            # 不单看 boot_id：有的固件把它做成了每帧自增的计数，那样每次心跳都会被当成"重启"，
+            # 永远对不上时。boot_id 变了但时钟连续的，只记一次提示，照常同步。
+            jumped = (
+                self._sync_ref is not None
+                and bool(self._sync_deltas)
+                and abs(P.ticks_diff(sample, (self._sync_ref + min(self._sync_deltas)) & _M32))
+                > _SYNC_JUMP_TICKS
+            )
+            if jumped:
                 rebooted = True
                 self._boot_changes += 1
                 self._reset_sync()
+            elif self._boot_id is not None and sp.boot_id != self._boot_id:
+                self._boot_id_drift += 1
             self._boot_id = sp.boot_id
-            # 时钟差样本：下位机收到心跳末字节的时刻 − 主机开始发的时刻 − 这一帧在线上的时间
-            sample = (sp.mcu_time_rx - sp.host_time_echo - self._hb_tx_ticks) & _M32
             if self._sync_ref is None:
                 self._sync_ref = sample
             self._sync_deltas.append(P.ticks_diff(sample, self._sync_ref))
@@ -817,7 +831,7 @@ class SerialMcuLink(McuLink):
                 changed_from = prev.state_text if prev is not None else None
         self._resolve_waiter(frame.seq, frame.cmd, result, data)
         if rebooted:
-            log.warning("下位机重启过（boot_id 变化），重新同步时钟", extra={"boot_id": sp.boot_id})
+            log.warning("下位机时钟跳变（重启过），重新同步时钟", extra={"boot_id": sp.boot_id})
             self._emit("reboot", boot_id=sp.boot_id)
         if changed_from is not None or prev is None:
             self._emit(
@@ -1177,6 +1191,7 @@ class SerialMcuLink(McuLink):
                 "hb_sent": self._hb_sent,
                 "status_recv": self._status_recv,
                 "boot_changes": self._boot_changes,
+                "boot_id_drift": self._boot_id_drift,
                 "eject_frames_sent": self.eject_frames_sent,
                 "eject_items_sent": self.eject_items_sent,
                 "eject_dropped_offline": self.eject_dropped_offline,

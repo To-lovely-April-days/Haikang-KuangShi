@@ -15,8 +15,8 @@ from oresorter.mcu import protocol as P
 def test_checksum16_known_vectors():
     assert P.checksum16(b"") == 0
     assert P.checksum16(b"123456789") == 0x01DD
-    # 协议文档里的"运行"帧：AA 55 02 11 00 01 10 00 00 → 0x0123
-    assert P.checksum16(bytes.fromhex("aa5502110001100000")) == 0x0123
+    # 协议文档里的"运行"帧：帧头之后的 02 11 00 01 10 00 00 → 0x0024
+    assert P.checksum16(bytes.fromhex("02110001100000")) == 0x0024
     assert P.checksum16(b"\xff" * 1000) == (255 * 1000) & 0xFFFF, "取低 16 位"
     assert P.checksum16(memoryview(bytearray(b"\x01\x02\x03"))) == 6
 
@@ -46,8 +46,10 @@ def test_encode_byte_layout():
     assert struct.unpack_from("<H", frame, 7)[0] == len(payload), "LEN"
     assert frame[9 : 9 + len(payload)] == payload
     crc = struct.unpack_from("<H", frame, 9 + len(payload))[0]
-    assert crc == P.checksum16(frame[: 9 + len(payload)]), "校验 = SOF~PAYLOAD 全部字节之和"
-    assert crc == sum(frame[:-2]) & 0xFFFF and frame[-2:] == struct.pack("<H", crc), "低字节在前"
+    assert crc == P.checksum16(
+        frame[2 : 9 + len(payload)]
+    ), "校验 = VER~PAYLOAD 各字节之和，不含帧头"
+    assert crc == sum(frame[2:-2]) & 0xFFFF and frame[-2:] == struct.pack("<H", crc), "低字节在前"
     assert len(frame) == P.HEADER_LEN + len(payload) + P.CRC_LEN
 
 
