@@ -688,9 +688,9 @@ def test_coarse_auto_only_for_large_images(monkeypatch):
     calls: list[int] = []
     real = sg._find_components_coarse
 
-    def spy(image, bg, settings, scale):
+    def spy(image, bg, settings, scale, **kw):
         calls.append(scale)
-        return real(image, bg, settings, scale)
+        return real(image, bg, settings, scale, **kw)
 
     monkeypatch.setattr(sg, "_find_components_coarse", spy)
     small = _canvas(200, 400)
@@ -850,3 +850,160 @@ def test_split_concave_needs_visible_boundary():
     assert sg.split_concave_mask(m, min_piece=400) is not None  # 不给图像：只看形状，走直线
     with pytest.raises(ValueError, match="不一致"):
         sg.split_concave_mask(m, image=flat[:10], min_piece=400)
+
+
+# ---------------------------------------------------------------------------- 相邻块复用粗找结果
+
+
+def _stream_images(n_chunks: int, chunk: int, overlap: int, w: int = 1024):
+    """模拟流水线：一条长图按 ``chunk`` 行切块，处理图 = 上一幅处理图尾部 ``overlap`` 行 + 新块。
+
+    产出 ``(处理图, y_offset, overlap_used)``。
+    """
+    rng = np.random.default_rng(7)
+    belt = _canvas(n_chunks * chunk, w)
+    for _ in range(12):
+        cx = int(rng.integers(60, w - 60))
+        cy = int(rng.integers(40, n_chunks * chunk - 40))
+        cv2.ellipse(
+            belt,
+            (cx, cy),
+            (int(rng.integers(15, 45)), int(rng.integers(15, 120))),
+            0,
+            0,
+            360,
+            RED,
+            -1,
+        )
+    tail = None
+    for k in range(n_chunks):
+        new = belt[k * chunk : (k + 1) * chunk]
+        proc = new if tail is None else np.concatenate((tail, new), axis=0)
+        used = 0 if tail is None else tail.shape[0]
+        yield proc, k * chunk - used, used
+        tail = proc[max(0, proc.shape[0] - overlap) :].copy()
+
+
+def _key(parts):
+    return [(p.bbox, p.area, p.trailing_y, p.crop_rgba.tobytes()) for p in parts]
+
+
+@pytest.mark.parametrize("chunk,overlap", [(128, 768), (256, 512), (512, 768), (128, 0)])
+def test_coarse_cache_matches_uncached(chunk, overlap):
+    """带缓存逐块分割的结果与不带缓存逐字节一致，且稳定后每块都命中缓存。"""
+    st = _settings()
+    cache = sg.CoarseCache()
+    n = 0
+    for proc, y_off, _used in _stream_images(24, chunk, overlap):
+        want = sg.segment(proc, None, st, coarse_scale=4)
+        got = sg.segment(proc, None, st, coarse_scale=4, coarse_cache=cache, origin_line=y_off)
+        assert _key(got) == _key(want)
+        n += 1
+    if overlap:
+        assert cache.misses == 1 and cache.hits == n - 1
+    else:
+        assert cache.hits == 0 and cache.misses == n
+
+
+def test_coarse_cache_invalidated_by_gap_threshold_and_misaligned_rows():
+    st = _settings()
+    cache = sg.CoarseCache()
+    imgs = list(_stream_images(6, 128, 256))
+    for proc, y_off, _ in imgs[:3]:
+        sg.segment(proc, None, st, coarse_scale=4, coarse_cache=cache, origin_line=y_off)
+    hits = cache.hits
+    # 行号不连续（丢块）：不复用
+    proc, y_off, _ = imgs[3]
+    sg.segment(proc, None, st, coarse_scale=4, coarse_cache=cache, origin_line=y_off + 5000)
+    assert cache.hits == hits
+    # 阈值变了：不复用
+    proc, y_off, _ = imgs[4]
+    sg.segment(proc, None, st, coarse_scale=4, coarse_cache=cache, origin_line=y_off + 5000 + 128)
+    hits = cache.hits
+    st2 = _settings(bg_threshold=st.bg_threshold + 5)
+    proc, y_off, _ = imgs[5]
+    got = sg.segment(
+        proc, None, st2, coarse_scale=4, coarse_cache=cache, origin_line=y_off + 5000 + 256
+    )
+    assert cache.hits == hits
+    assert _key(got) == _key(sg.segment(proc, None, st2, coarse_scale=4))
+    # 图高不是抽样间隔的整数倍：不缓存，结果仍然正确
+    odd = np.ascontiguousarray(proc[:-2])
+    got = sg.segment(odd, None, st, coarse_scale=4, coarse_cache=cache, origin_line=0)
+    assert cache.raw is None
+    assert _key(got) == _key(sg.segment(odd, None, st, coarse_scale=4))
+
+
+@pytest.mark.parametrize("scale", [1, 4])
+def test_skip_above_drops_only_particles_entirely_above(scale):
+    img = _canvas(1024, 1024)
+    cv2.circle(img, (200, 100), 40, RED, -1)  # 尾沿 140
+    cv2.circle(img, (600, 500), 40, RED, -1)  # 尾沿 540
+    cv2.circle(img, (850, 900), 40, RED, -1)  # 尾沿 940
+    st = _settings()
+    full = sg.segment(img, None, st, coarse_scale=scale)
+    assert len(full) == 3
+    for skip in (0, 100, 141, 300, 541, 800, 1024):
+        got = sg.segment(img, None, st, coarse_scale=scale, skip_above=skip)
+        must = [p for p in full if p.bbox[1] + p.bbox[3] > skip]
+        # 该留的一个不少；多返回的只能是本来就在 skip 行之上的
+        assert {p.bbox for p in must} <= {p.bbox for p in got} <= {p.bbox for p in full}
+    assert sg.segment(img, None, st, coarse_scale=scale, skip_above=1024) == []
+    assert len(sg.segment(img, None, st, coarse_scale=scale, skip_above=300)) == 2
+
+
+def test_stitcher_results_unchanged_by_skip_and_cache():
+    """接上拼接器：传 skip_above / 缓存 与不传，select 挑出的矿石完全一样。"""
+    from oresorter.camera.base import Frame
+    from oresorter.vision.stitch import ChunkStitcher
+
+    st = _settings()
+    rng = np.random.default_rng(3)
+    chunk, n = 128, 40
+    belt = _canvas(chunk * n, 1024)
+    for _ in range(25):
+        cx, cy = int(rng.integers(60, 960)), int(rng.integers(40, chunk * n - 40))
+        cv2.ellipse(
+            belt,
+            (cx, cy),
+            (int(rng.integers(15, 40)), int(rng.integers(15, 200))),
+            0,
+            0,
+            360,
+            RED,
+            -1,
+        )
+    a, b = ChunkStitcher(768), ChunkStitcher(768)
+    cache = sg.CoarseCache()
+    total = 0
+    for k in range(n):
+        f = Frame(
+            seq=k,
+            line_start=k * chunk,
+            image=belt[k * chunk : (k + 1) * chunk],
+            ts=0.0,
+            camera_id=1,
+        )
+        want = a.process(f, lambda im: sg.segment(im, None, st, coarse_scale=4))
+
+        def seg(im):
+            used = b.overlap_used
+            return sg.segment(
+                im,
+                None,
+                st,
+                coarse_scale=4,
+                skip_above=used - 1 if used > 0 else None,
+                coarse_cache=cache,
+                origin_line=b.y_offset,
+            )
+
+        got = b.process(f, seg)
+        assert [(p.bbox, p.trailing_line, p.truncated) for p in got] == [
+            (p.bbox, p.trailing_line, p.truncated) for p in want
+        ]
+        total += len(got)
+    assert total >= 15 and cache.hits == n - 1
+    sa, sb = a.stats(), b.stats()
+    assert sb["selected"] == sa["selected"] and sb["deferred"] == sa["deferred"]
+    assert sb["truncated"] == sa["truncated"] and sb["skipped_seen"] < sa["skipped_seen"]

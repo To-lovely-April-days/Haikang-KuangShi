@@ -44,7 +44,7 @@ from oresorter.runtime.decision import Decision, LineClock, decide_batch, eject_
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor_batch
-from oresorter.vision.segment import Particle, foreground_mask, segment
+from oresorter.vision.segment import CoarseCache, Particle, foreground_mask, segment
 from oresorter.vision.stitch import ChunkStitcher
 
 if TYPE_CHECKING:
@@ -61,6 +61,8 @@ BG_ADAPT_SAVE_EVERY_S = 60.0
 """背景自适应开启时，列背景多久原子保存一次。"""
 SEND_QUEUE_MAX = 64
 """发送队列最多积压的批数（一块一批）；满则丢最旧。"""
+LEAD_WINDOW = 200
+"""喷阀指令提前量统计的滑动窗口（最近多少条指令）。"""
 ACQUIRE_POLL_S = 0.25
 """采集线程单次 ``get_frame`` 的最大等待，保证 stop() 及时。"""
 STOP_JOIN_S = 2.0
@@ -521,6 +523,13 @@ class Pipeline:
         self._eject_skipped = 0
         self._blown_total = 0
         self._last_latency_ms = 0.0
+        # 喷阀指令提前量（开阀时刻 − 交给串口的时刻，毫秒）：负数 = 发出时已经过了开阀时刻
+        self._lead_ms: deque[float] = deque(maxlen=LEAD_WINDOW)
+        self._lead_lock = threading.Lock()
+        self._eject_late = 0
+        self._eject_past_close = 0
+        # 粗找结果在相邻块之间复用（只由处理线程读写）
+        self._coarse_cache = CoarseCache()
         self._last_received_t: float | None = None
         self._last_processed_t: float | None = None
         self._timeout_fault = False
@@ -623,6 +632,11 @@ class Pipeline:
         self._stop.clear()
         self._reset_pending = False
         self.stitcher.reset()
+        self._coarse_cache.reset()
+        with self._lead_lock:
+            self._lead_ms.clear()
+            self._eject_late = 0
+            self._eject_past_close = 0
         with self._q_cond:
             self._queue.clear()
         with self._send_cond:
@@ -745,7 +759,17 @@ class Pipeline:
         adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
 
         def seg(image: np.ndarray) -> list[Particle]:
-            parts = segment(image, bg, settings)
+            # 重叠区里上一块已经处理过的矿石不再细算；空皮带时只算新来的那一块（见 CoarseCache）。
+            # 背景自适应会原地改背景，粗找缓存就不能用了。
+            used = self.stitcher.overlap_used
+            parts = segment(
+                image,
+                bg,
+                settings,
+                skip_above=used - 1 if used > 0 else None,
+                coarse_cache=None if adapt else self._coarse_cache,
+                origin_line=self.stitcher.y_offset,
+            )
             if adapt:
                 self._adapt_background(image, bg, settings)
             return parts
@@ -829,6 +853,15 @@ class Pipeline:
             self._send_batch(items)
 
     def _send_batch(self, items: list[EjectItem]) -> None:
+        now = time.monotonic()
+        with self._lead_lock:
+            for it in items:
+                lead = (it.t_open - now) * 1000.0
+                self._lead_ms.append(lead)
+                if lead < 0:
+                    self._eject_late += 1
+                    if it.t_open + it.duration <= now:
+                        self._eject_past_close += 1
         try:
             self.ctx.mcu.send_eject(items)
             self._eject_sent += len(items)
@@ -952,6 +985,28 @@ class Pipeline:
                 items = self._send_queue.popleft()
             self._send_batch(items)
 
+    def _lead_stats(self) -> dict[str, Any]:
+        """最近 ``LEAD_WINDOW`` 条喷阀指令的提前量（毫秒）与累计迟到条数。
+
+        提前量 = 开阀时刻 − 指令交给串口的时刻；还要再减去串口传输（约 3 ms）才是阀板收到时的余量。
+        ``eject_late``：发出时已过开阀时刻；``eject_past_close``：连关阀时刻都过了（阀板只能丢弃）。
+        """
+        with self._lead_lock:
+            leads = sorted(self._lead_ms)
+            late, past = self._eject_late, self._eject_past_close
+        out: dict[str, Any] = {
+            "eject_late": late,
+            "eject_past_close": past,
+            "lead_ms_min": None,
+            "lead_ms_p50": None,
+            "lead_ms_max": None,
+        }
+        if leads:
+            out["lead_ms_min"] = round(leads[0], 1)
+            out["lead_ms_p50"] = round(leads[len(leads) // 2], 1)
+            out["lead_ms_max"] = round(leads[-1], 1)
+        return out
+
     # ---- 健康与统计 ----
     def healthy(self) -> bool:
         """喂狗用的健康判定：未运行视为健康；运行中要求线程都活着，且处理线程没有"收到块却长时间不处理"。
@@ -997,8 +1052,12 @@ class Pipeline:
                 "eject_skipped": self._eject_skipped,
                 "last_latency_ms": round(self._last_latency_ms, 2),
                 "blow_enabled": self.blow_enabled,
+                "chunk_lines": self.chunk_lines,
+                "coarse_cache_hits": self._coarse_cache.hits,
+                "coarse_cache_misses": self._coarse_cache.misses,
             }
         )
+        d.update(self._lead_stats())
         if isinstance(self.sink, ClassifySink):
             d["predict_errors"] = self.sink.predict_errors
             d["line_rate_est"] = round(self.sink.line_clock.rate, 1)

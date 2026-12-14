@@ -213,6 +213,42 @@ def test_sort_mode_sends_eject_to_mcu(ctx: AppContext):
     snap = ctx.stats.snapshot()
     assert snap["blown_total"] > 0 and snap["per_class_total"]["C"] > 0
     assert snap["per_class_total"]["A"] == 0
+
+
+def test_lead_stats_count_late_and_past_close(ctx: AppContext):
+    """提前量统计：按"开阀时刻 − 交给串口的时刻"算，分出迟到与连关阀时刻都过了的条数。"""
+    from oresorter.mcu.link import EjectItem
+
+    ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    st = pipe.stats()
+    assert st["lead_ms_min"] is None and st["eject_late"] == 0 and st["eject_past_close"] == 0
+    assert st["chunk_lines"] == pipe.chunk_lines
+    now = time.monotonic()
+    pipe._send_batch(
+        [
+            EjectItem(now + 0.050, 0.010, 1, 2),  # 提前 50 ms
+            EjectItem(now - 0.005, 0.030, 3, 3),  # 迟 5 ms，还在吹气窗口内
+            EjectItem(now - 0.100, 0.010, 4, 4),  # 关阀时刻也过了
+        ]
+    )
+    st = pipe.stats()
+    assert st["eject_late"] == 2 and st["eject_past_close"] == 1
+    assert 40 < st["lead_ms_max"] <= 50 and -110 < st["lead_ms_min"] <= -100
+    assert -15 < st["lead_ms_p50"] <= -5
+
+
+def test_sort_pipeline_reuses_coarse_results_between_chunks(ctx: AppContext):
+    ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    pipe.start()
+    try:
+        wait_until(lambda: pipe.stats()["chunks"] >= 6, timeout=15)
+    finally:
+        assert pipe.stop() is True
+    st = pipe.stats()
+    if st["coarse_cache_hits"] + st["coarse_cache_misses"]:  # 小图不走先粗后细时两个都是 0
+        assert st["coarse_cache_hits"] >= st["chunks"] - 2
     assert st["mode"] == "sort" and st["running"] is False and st["errors"] == 0
 
 

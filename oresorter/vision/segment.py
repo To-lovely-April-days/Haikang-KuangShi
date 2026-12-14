@@ -157,6 +157,32 @@ class Particle:
 
 
 @dataclass(slots=True)
+class CoarseCache:
+    """连续多块之间复用"粗找"结果的缓存（运行时流水线用，见 :func:`segment` 的 ``coarse_cache``）。
+
+    流水线每来一块新图，处理图 = 上一幅处理图的尾部若干行 + 新块。尾部那些行的粗掩码上一次已经算过，
+    只有新块需要算（算与背景的 Lab 距离是空皮带时的主要开销）。缓存记住上一幅处理图的粗掩码和它
+    末行的全局行号；下一幅图的起始行号落在其中、且抽样网格对得上时，重叠部分直接取用。
+
+    非线程安全，由处理线程独占；背景或分割参数变化后由 ``key`` 不一致自动失效，也可以 ``reset()``。
+    """
+
+    key: tuple[Any, ...] | None = None
+    raw: np.ndarray | None = None
+    """上一幅处理图的粗掩码（未膨胀），``(h // scale, ceil(w / scale)) uint8``。"""
+    end_line: int = 0
+    """上一幅处理图末行的全局行号 + 1。"""
+    hits: int = 0
+    misses: int = 0
+
+    def reset(self) -> None:
+        """清空（断块、背景或参数变化后调用；不清计数）。"""
+        self.key = None
+        self.raw = None
+        self.end_line = 0
+
+
+@dataclass(slots=True)
 class _Component:
     """连通域中间结果（ROI 内的 mask + 统计量）。"""
 
@@ -759,8 +785,69 @@ def _find_components(
     return out
 
 
+def _coarse_raw(
+    image: np.ndarray,
+    bg: Background,
+    settings: CaptureSettings,
+    s: int,
+    cache: CoarseCache | None,
+    origin_line: int | None,
+) -> np.ndarray:
+    """缩小图上的粗掩码（未膨胀）；给了 ``cache`` 时与上一幅图重叠的行直接取用，只算新增的行。
+
+    能复用的条件：背景与阈值没变、图高和重叠行数都是 ``s`` 的整数倍（抽样网格才对得上）、
+    本图起始行号落在上一幅图之内。不满足时整幅重算，结果与不带缓存完全一致。
+    """
+    h, w = image.shape[:2]
+    cw = -(-w // s)
+    thr = float(settings.bg_threshold)
+
+    def compute(part: np.ndarray) -> np.ndarray:
+        ph = part.shape[0]
+        # 最近邻缩小（尺寸向上取整）；比 numpy 隔行隔列切片再拷贝快一个量级
+        sub = cv2.resize(part, (cw, -(-ph // s)), interpolation=cv2.INTER_NEAREST)
+        return cv2.compare(bg.distance_at(sub, 0, s), thr, cv2.CMP_GT)
+
+    if cache is None or origin_line is None:
+        return compute(image)
+    token: tuple[Any, ...]
+    if isinstance(bg, ColumnBackground):
+        token = ("column", id(bg), bg.learned_at)
+    else:
+        token = ("color", tuple(int(c) for c in settings.bg_color))
+    key = (token, w, s, thr)
+    reuse = cache.end_line - int(origin_line)
+    raw: np.ndarray | None = None
+    if (
+        cache.raw is not None
+        and cache.key == key
+        and h % s == 0
+        and 0 < reuse < h
+        and reuse % s == 0
+        and cache.raw.shape[0] * s >= reuse
+    ):
+        top = cache.raw[cache.raw.shape[0] - reuse // s :]
+        raw = np.concatenate((top, compute(image[reuse:])), axis=0)
+        cache.hits += 1
+    else:
+        raw = compute(image)
+        cache.misses += 1
+    if h % s == 0:
+        cache.key, cache.raw, cache.end_line = key, raw, int(origin_line) + h
+    else:
+        cache.reset()
+    return raw
+
+
 def _find_components_coarse(
-    image: np.ndarray, bg: Background, settings: CaptureSettings, scale: int
+    image: np.ndarray,
+    bg: Background,
+    settings: CaptureSettings,
+    scale: int,
+    *,
+    skip_above: int | None = None,
+    cache: CoarseCache | None = None,
+    origin_line: int | None = None,
 ) -> list[_Component]:
     """先粗后细的连通域：缩小图上找候选区域 → 只在候选区域的原图上算掩码与连通域。
 
@@ -774,12 +861,12 @@ def _find_components_coarse(
 
     与整幅处理的差别：只有粗找时一个抽样点都没踩中的细碎前景（宽度不足 ``scale`` 像素的细丝、噪点）
     会被忽略；它们本来也过不了腐蚀或 ``min_area_px``。
+
+    ``skip_above`` / ``cache`` / ``origin_line`` 见 :func:`segment`。
     """
     h, w = image.shape[:2]
     s = int(scale)
-    # 最近邻缩小（尺寸向上取整）；比 numpy 隔行隔列切片再拷贝快一个量级
-    sub = cv2.resize(image, (-(-w // s), -(-h // s)), interpolation=cv2.INTER_NEAREST)
-    raw = cv2.compare(bg.distance_at(sub, 0, s), float(settings.bg_threshold), cv2.CMP_GT)
+    raw = _coarse_raw(image, bg, settings, s, cache, origin_line)
     ctx = int(settings.erode_px) + int(settings.dilate_px)
     r = -(-ctx // s) + 1
     grown = cv2.dilate(raw, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
@@ -802,6 +889,8 @@ def _find_components_coarse(
         # 候选区域在原图上的范围（不含上下文）与 ROI（含上下文，夹在图内）
         ax0, ay0 = cx * s, cy * s
         ax1, ay1 = min(w, (cx + cw) * s), min(h, (cy + ch) * s)
+        if skip_above is not None and ay1 <= skip_above:
+            continue  # 整个候选区域都在 skip_above 行之上：调用方本来就会丢弃，不必到原图上细算
         x0, y0 = max(0, ax0 - pad), max(0, ay0 - pad)
         x1, y1 = min(w, ax1 + pad), min(h, ay1 + pad)
         roi = np.ascontiguousarray(image[y0:y1, x0:x1])
@@ -851,6 +940,9 @@ def segment(
     settings: CaptureSettings,
     *,
     coarse_scale: int | None = None,
+    skip_above: int | None = None,
+    coarse_cache: CoarseCache | None = None,
+    origin_line: int | None = None,
 ) -> list[Particle]:
     """把一幅 RGB 图分割成矿石列表（流程见模块 docstring）。
 
@@ -861,6 +953,12 @@ def segment(
         settings: 采集设置（阈值、形态学、面积过滤、margin、分水岭）。
         coarse_scale: 先粗后细的抽样间隔；``None`` = 自动（大图用 ``COARSE_SCALE``，小图整幅处理），
             ``1`` = 强制整幅处理。
+        skip_above: 给出时，整体位于第 ``skip_above`` 行之上（``y + h <= skip_above``）的矿石可以不返回。
+            运行时流水线传 ``overlap_used - 1``：这些矿石上一块已经处理过，拼接器本来就会丢弃，
+            不必再为它们到原图上细算、切图。**是"可以不返回"而不是"保证不返回"**（与别的矿石落在同一个
+            粗找候选区域里的仍会返回），调用方仍要按自己的规则去重。
+        coarse_cache: 连续多块之间复用粗找结果的缓存，须同时给 ``origin_line``；只在走先粗后细时起作用。
+        origin_line: ``image`` 第 0 行的全局行号（拼接器的 ``y_offset``），缓存靠它判断与上一幅图重叠多少行。
 
     Returns:
         按 ``trailing_y`` 升序（同值按 x 升序）的 ``Particle`` 列表；``extra["label"]`` 为连通域编号，
@@ -878,9 +976,19 @@ def segment(
     if scale > 1:
         if isinstance(bg, ColumnBackground) and bg.width != img_w:
             raise ValueError(f"图像宽度 {img_w} 与背景列数 {bg.width} 不一致，请重新学习背景")
-        comps = _find_components_coarse(image, bg, settings, scale)
+        comps = _find_components_coarse(
+            image,
+            bg,
+            settings,
+            scale,
+            skip_above=skip_above,
+            cache=coarse_cache,
+            origin_line=origin_line,
+        )
     else:
         comps = _find_components(mask_from_distance(bg.distance(image), settings), settings, image)
+        if skip_above is not None:
+            comps = [c for c in comps if c.bbox[1] + c.bbox[3] > skip_above]
     margin = int(settings.margin_px)
 
     particles: list[Particle] = []

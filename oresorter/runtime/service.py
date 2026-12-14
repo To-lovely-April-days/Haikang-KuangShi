@@ -696,6 +696,12 @@ class RuntimeService:
                     "send_dropped",
                     "last_latency_ms",
                     "line_rate_est",
+                    "chunk_lines",
+                    "eject_late",
+                    "eject_past_close",
+                    "lead_ms_min",
+                    "lead_ms_p50",
+                    "lead_ms_max",
                 )
                 if k in st
             }
