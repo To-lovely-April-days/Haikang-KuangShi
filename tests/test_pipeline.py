@@ -211,6 +211,8 @@ def test_sort_mode_sends_eject_to_mcu(ctx: AppContext):
     assert st["eject_sent"] > 0 and st["eject_failed"] == 0 and st["blown"] >= st["eject_sent"]
     assert fake.calls > 0
     assert st["classifier_backend"] == "fake"
+    for key in ("classify_prep_ms", "classify_infer_ms", "classify_batch"):
+        assert len(st[key]) == 2 and st[key][0] <= st[key][1]
     snap = ctx.stats.snapshot()
     assert snap["blown_total"] > 0 and snap["per_class_total"]["C"] > 0
     assert snap["per_class_total"]["A"] == 0

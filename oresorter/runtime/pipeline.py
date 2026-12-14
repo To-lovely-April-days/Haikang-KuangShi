@@ -30,6 +30,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -50,7 +51,7 @@ from oresorter.runtime.decision import (
 )
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
-from oresorter.vision.preprocess import to_tensor_batch
+from oresorter.vision.preprocess import to_tensor, to_tensor_batch
 from oresorter.vision.segment import (
     CoarseCache,
     Particle,
@@ -201,6 +202,18 @@ class _EarlyRec:
     conf: float = 0.0
 
 
+PREP_WORKERS = 4
+_PREP_POOL: ThreadPoolExecutor | None = None
+
+
+def _prep_pool() -> ThreadPoolExecutor:
+    """分类前预处理用的线程池（整个进程共用一个，第一次用到时才建）。"""
+    global _PREP_POOL
+    if _PREP_POOL is None:
+        _PREP_POOL = ThreadPoolExecutor(max_workers=PREP_WORKERS, thread_name_prefix="clf-prep")
+    return _PREP_POOL
+
+
 Refine = Callable[[Particle], list[Particle]]
 """把只有大致位置的未过完矿石（``extra["stub"]``）细算成带切图的矿石，坐标系与入参相同。"""
 
@@ -257,6 +270,8 @@ class ClassifySink:
         self.consecutive_predict_errors = 0
         """连续推理失败块数（成功一块即归零；替换分类器时归零）。"""
         self._early: list[_EarlyRec] = []
+        # 最近每次分类的 (预处理毫秒, 推理毫秒, 张数)：只由处理线程写，统计时读一份快照
+        self.predict_ms: deque[tuple[float, float, float]] = deque(maxlen=LEAD_WINDOW)
         self.early_sent = 0
         """累计抢先吹条数。"""
         self.early_extended = 0
@@ -306,10 +321,23 @@ class ClassifySink:
         size = int(clf.image_size)
         chunks: list[np.ndarray] = []
         classes: list[str] = []
+        prep_s = infer_s = 0.0
         for i in range(0, len(particles), self._infer_batch_max):
             crops = [p.crop_rgba for p in particles[i : i + self._infer_batch_max]]
-            probs, classes = clf.predict(to_tensor_batch(crops, size))
+            t0 = time.monotonic()
+            if len(crops) >= 2:
+                # 几张小图的预处理分到几个线程同时做（OpenCV 运算时不占解释器锁），结果与逐张做一样
+                batch = np.stack(
+                    list(_prep_pool().map(lambda c: to_tensor(c, size), crops)), axis=0
+                )
+            else:
+                batch = to_tensor_batch(crops, size)
+            t1 = time.monotonic()
+            probs, classes = clf.predict(batch)
+            prep_s += t1 - t0
+            infer_s += time.monotonic() - t1
             chunks.append(np.asarray(probs, np.float32))
+        self.predict_ms.append((prep_s * 1000.0, infer_s * 1000.0, float(len(particles))))
         return (np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]), classes
 
     def _find_early(self, x0: int, x1: int, head: int, bottom: int) -> int | None:
@@ -1265,6 +1293,10 @@ class Pipeline:
             d["predict_errors"] = self.sink.predict_errors
             d["early_sent"] = self.sink.early_sent
             d["early_extended"] = self.sink.early_extended
+            pm = list(self.sink.predict_ms)
+            for k, name in enumerate(("classify_prep_ms", "classify_infer_ms", "classify_batch")):
+                vals = sorted(v[k] for v in pm)
+                d[name] = [round(vals[len(vals) // 2], 1), round(vals[-1], 1)] if vals else None
             clf = self.sink.classifier
             d["classifier_backend"] = str(getattr(clf, "backend", "")) if clf is not None else None
             d["line_rate_est"] = round(self.sink.line_clock.rate, 1)

@@ -708,6 +708,9 @@ class RuntimeService:
                     "busy_segment_ms",
                     "busy_classify_ms",
                     "classifier_backend",
+                    "classify_prep_ms",
+                    "classify_infer_ms",
+                    "classify_batch",
                 )
                 if k in st
             }

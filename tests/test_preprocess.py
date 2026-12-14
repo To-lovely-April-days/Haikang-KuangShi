@@ -77,3 +77,20 @@ def test_mask_from_background_blue():
     assert alpha[20, 20] == 255 and alpha[2, 2] == 0
     rgba = pp.rgb_to_rgba(rgb)
     assert rgba.shape == (40, 40, 4)
+
+
+def test_apply_mask_fast_path_matches_reference():
+    """背景置黑走 OpenCV 的快路径，结果必须与逐像素写法逐字节一致（训练与推理共用，不能有差别）。"""
+    from oresorter.vision.preprocess import apply_mask as pp_apply_mask
+
+    rng = np.random.default_rng(5)
+    for _ in range(60):
+        h, w = int(rng.integers(1, 200)), int(rng.integers(1, 200))
+        c = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        if rng.random() < 0.3:
+            c = c[::2, ::-1]  # 非连续数组
+        for fill in (0, 7):
+            ref = c[:, :, :3].copy()
+            ref[c[:, :, 3] < 128] = fill
+            got = pp_apply_mask(c, fill)
+            assert got.dtype == np.uint8 and np.array_equal(got, ref)

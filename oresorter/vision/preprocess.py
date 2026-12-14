@@ -25,6 +25,12 @@ def apply_mask(crop_rgba: np.ndarray, fill: int = BG_FILL) -> np.ndarray:
         raise ValueError("空图像")
     if crop_rgba.shape[2] == 3:
         return np.ascontiguousarray(crop_rgba)
+    if fill == 0 and crop_rgba.dtype == np.uint8:
+        # 常用情况（背景置黑）走 OpenCV：结果与下面的逐像素写法完全一样，快十倍左右
+        rgba = np.ascontiguousarray(crop_rgba)
+        fg = cv2.compare(rgba[:, :, 3], MASK_THRESHOLD - 1, cv2.CMP_GT)
+        rgb = cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB)
+        return cv2.bitwise_and(rgb, rgb, mask=fg)
     rgb = crop_rgba[:, :, :3].copy()
     bg = crop_rgba[:, :, 3] < MASK_THRESHOLD
     rgb[bg] = fill
