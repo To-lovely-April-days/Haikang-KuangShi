@@ -113,7 +113,7 @@ ALL_JOB_TYPES: tuple[JobType, ...] = (
     JobType.deploy,
     JobType.backup,
 )
-NOZZLE_FIELDS = ("start_px", "end_px", "offset_x")
+NOZZLE_FIELDS = ("start_px", "end_px", "offset_x", "nozzle_reverse")
 DEVICE_PARAM_FIELDS = (
     "awb_mode",
     "exposure_us",
@@ -807,6 +807,7 @@ class RuntimeService:
             {
                 "start_px": cam_cfg.start_px,
                 "end_px": cam_cfg.end_px,
+                "nozzle_reverse": cam_cfg.nozzle_reverse,
                 "runtime_chunk_lines": cam_cfg.runtime_chunk_lines,
                 "nozzles": cam_cfg.nozzles,
                 "limits": camera_limits(),
@@ -902,6 +903,7 @@ class RuntimeService:
             {
                 "start_px": applied_cfg.start_px,
                 "end_px": applied_cfg.end_px,
+                "nozzle_reverse": applied_cfg.nozzle_reverse,
                 "runtime_chunk_lines": applied_cfg.runtime_chunk_lines,
             }
         )

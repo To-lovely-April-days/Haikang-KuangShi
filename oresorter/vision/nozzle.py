@@ -7,7 +7,9 @@
 
     前 ⌈r/2⌉ 个喷头各分 q+1 个像素，后 ⌊r/2⌋ 个喷头各分 q+1 个像素，中间喷头各分 q 个像素。
 
-喷头局部编号 1..n 自 ``start_px`` 一侧（x 小的一端）起。全局编号 = ``camera_index · n + 局部编号``，
+喷头局部编号 1..n 自 ``start_px`` 一侧（x 小的一端）起；``reverse=True`` 时反过来，自 ``end_px`` 一侧起
+（喷阀板装反 / 相机画面左右与喷阀排列相反时用）：像素怎么分不变，只是同一段像素对应的编号变成 ``n + 1 − 原编号``。
+全局编号 = ``camera_index · n + 局部编号``，
 对应 HMI "孔位 0~768"（12 × 64）。
 
 本模块只做纯整数几何运算，不涉及 IO。
@@ -43,15 +45,33 @@ class NozzleMap:
         end_px: 结束像素（不含），有效像素为 ``[start_px, end_px)``。
         n: 该相机对应的喷头数，默认 64。
         camera_index: 相机在全局喷头编号中的序号（0 起），用于 ``to_global``。
+        reverse: 喷头编号方向反过来（1 号在 ``end_px`` 一侧）。
 
     Raises:
         ValueError: ``n < 1``、``start_px ≥ end_px``、有效像素少于喷头数、``camera_index < 0``。
         TypeError: 参数不是整数。
     """
 
-    __slots__ = ("_bounds", "_camera_index", "_end_px", "_n", "_q", "_r", "_start_px")
+    __slots__ = (
+        "_bounds",
+        "_camera_index",
+        "_end_px",
+        "_n",
+        "_q",
+        "_r",
+        "_reverse",
+        "_start_px",
+    )
 
-    def __init__(self, start_px: int, end_px: int, n: int = 64, *, camera_index: int = 0) -> None:
+    def __init__(
+        self,
+        start_px: int,
+        end_px: int,
+        n: int = 64,
+        *,
+        camera_index: int = 0,
+        reverse: bool = False,
+    ) -> None:
         start_px = _as_int(start_px, "start_px")
         end_px = _as_int(end_px, "end_px")
         n = _as_int(n, "n")
@@ -87,6 +107,7 @@ class NozzleMap:
         self._q = q
         self._r = r
         self._bounds = bounds
+        self._reverse = bool(reverse)
 
         log.debug(
             "喷头映射表已建立",
@@ -97,14 +118,21 @@ class NozzleMap:
                 "nozzles": n,
                 "quotient": q,
                 "remainder": r,
+                "reverse": self._reverse,
             },
         )
 
     # ------------------------------------------------------------------ 构造
     @classmethod
     def from_camera(cls, cfg: CameraConfig, camera_index: int = 0) -> NozzleMap:
-        """从相机配置构造：取 ``cfg.start_px`` / ``cfg.end_px`` / ``cfg.nozzles``。"""
-        return cls(cfg.start_px, cfg.end_px, cfg.nozzles, camera_index=camera_index)
+        """从相机配置构造：取 ``cfg.start_px`` / ``cfg.end_px`` / ``cfg.nozzles`` / ``cfg.nozzle_reverse``。"""
+        return cls(
+            cfg.start_px,
+            cfg.end_px,
+            cfg.nozzles,
+            camera_index=camera_index,
+            reverse=cfg.nozzle_reverse,
+        )
 
     # ------------------------------------------------------------------ 属性
     @property
@@ -128,6 +156,11 @@ class NozzleMap:
         return self._camera_index
 
     @property
+    def reverse(self) -> bool:
+        """喷头编号方向是否反过来（1 号在 ``end_px`` 一侧）。"""
+        return self._reverse
+
+    @property
     def quotient(self) -> int:
         """商 q：中间喷头每个分到的像素数。"""
         return self._q
@@ -149,18 +182,21 @@ class NozzleMap:
         首个从 ``start_px`` 起，最后一个到 ``end_px − 1``，连续无缝无重叠。每次调用返回新列表。
         """
         b = self._bounds
-        return [(b[i], b[i + 1] - 1) for i in range(self._n)]
+        out = [(b[i], b[i + 1] - 1) for i in range(self._n)]
+        return out[::-1] if self._reverse else out
 
     def widths(self) -> list[int]:
         """第 1..n 号喷头各自分到的像素数（原始需求 64 行表的一行）。"""
         b = self._bounds
-        return [b[i + 1] - b[i] for i in range(self._n)]
+        out = [b[i + 1] - b[i] for i in range(self._n)]
+        return out[::-1] if self._reverse else out
 
     def range_of(self, nozzle: int) -> tuple[int, int]:
         """第 ``nozzle`` 号（1..n）喷头的像素闭区间。越界抛 ``ValueError``。"""
         nozzle = _as_int(nozzle, "nozzle")
         self._check_local(nozzle)
-        return self._bounds[nozzle - 1], self._bounds[nozzle] - 1
+        k = self._n + 1 - nozzle if self._reverse else nozzle
+        return self._bounds[k - 1], self._bounds[k] - 1
 
     def pixel_to_nozzle(self, x: int) -> int | None:
         """像素列 ``x`` 所属的局部喷头编号 1..n；``x`` 不在 ``[start_px, end_px)`` 内返回 ``None``。"""
@@ -168,7 +204,8 @@ class NozzleMap:
         if x < self._start_px or x >= self._end_px:
             return None
         # bounds 中 ≤ x 的元素个数恰为所属喷头编号（bounds[k-1] ≤ x < bounds[k] ⇒ k）
-        return bisect_right(self._bounds, x)
+        k = bisect_right(self._bounds, x)
+        return self._n + 1 - k if self._reverse else k
 
     def span(self, x0: int, x1: int, expand: int = 0) -> tuple[int, int] | None:
         """颗粒 x 范围（闭区间 ``[x0, x1]``）覆盖的局部喷头区间 ``(first, last)``。
@@ -194,6 +231,8 @@ class NozzleMap:
         hi = min(x1, self._end_px - 1)
         first = bisect_right(self._bounds, lo)
         last = bisect_right(self._bounds, hi)
+        if self._reverse:
+            first, last = self._n + 1 - last, self._n + 1 - first
         first = max(1, first - expand)
         last = min(self._n, last + expand)
         return first, last
@@ -221,6 +260,7 @@ class NozzleMap:
             "nozzles": self._n,
             "quotient": self._q,
             "remainder": self._r,
+            "reverse": self._reverse,
             "ranges": [
                 {"nozzle": i + 1, "px_from": a, "px_to": b}
                 for i, (a, b) in enumerate(self.ranges())
@@ -235,18 +275,19 @@ class NozzleMap:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, NozzleMap):
             return NotImplemented
-        return (self._start_px, self._end_px, self._n, self._camera_index) == (
+        return (self._start_px, self._end_px, self._n, self._camera_index, self._reverse) == (
             other._start_px,
             other._end_px,
             other._n,
             other._camera_index,
+            other._reverse,
         )
 
     def __hash__(self) -> int:
-        return hash((self._start_px, self._end_px, self._n, self._camera_index))
+        return hash((self._start_px, self._end_px, self._n, self._camera_index, self._reverse))
 
     def __repr__(self) -> str:
         return (
             f"NozzleMap(start_px={self._start_px}, end_px={self._end_px}, n={self._n}, "
-            f"camera_index={self._camera_index}, q={self._q}, r={self._r})"
+            f"camera_index={self._camera_index}, reverse={self._reverse}, q={self._q}, r={self._r})"
         )

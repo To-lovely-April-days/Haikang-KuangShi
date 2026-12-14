@@ -197,11 +197,16 @@ def wait_until(pred: Callable[[], bool], timeout: float, step: float = 0.05) -> 
     return True
 
 
+def own_threads() -> int:
+    """当前线程数，不算进程级共享线程池（细分割 / 分类预处理）：它们按设计常驻到进程退出，不是泄漏。"""
+    return sum(1 for t in threading.enumerate() if not t.name.startswith(("seg-fine", "clf-prep")))
+
+
 def assert_threads_back_to(baseline: int) -> None:
     """脚本自己最多等 2 s；这里再给 3 s 余量后断言线程数与开始时相同。"""
-    wait_until(lambda: threading.active_count() <= baseline, timeout=3.0)
+    wait_until(lambda: own_threads() <= baseline, timeout=3.0)
     names = sorted(t.name for t in threading.enumerate())
-    assert threading.active_count() == baseline, f"线程未回到基线 {baseline}: {names}"
+    assert own_threads() == baseline, f"线程未回到基线 {baseline}: {names}"
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -287,7 +292,7 @@ def test_parse_args_defaults_and_rejections(soak, tmp_path: Path):
 
 def test_main_returns_1_on_bad_args_without_running(soak, tmp_path: Path, capsys):
     """用法错误走退出码 1（2 表示“超限”），说明写到 stderr（不是裸 traceback）；``--help`` 仍是 SystemExit(0)。"""
-    base = threading.active_count()
+    base = own_threads()
     cfg = str(write_cfg(tmp_path))
     assert soak.main(["--config", cfg, "--duration", "nope"]) == 1
     err = capsys.readouterr().err
@@ -305,7 +310,7 @@ def test_main_returns_1_on_bad_args_without_running(soak, tmp_path: Path, capsys
     with pytest.raises(SystemExit) as ei:
         soak.main(["--help"])
     assert ei.value.code == 0
-    assert threading.active_count() == base
+    assert own_threads() == base
     assert not (tmp_path / "data").exists(), "参数错误不应碰数据目录"
 
 
@@ -334,7 +339,7 @@ def test_build_config_forces_mock_and_speed(soak, tmp_path: Path):
 def test_quick_train_run_records_summary_and_cleans_up(soak, tmp_path: Path, capsys):
     cfg_path = write_cfg(tmp_path)
     out = tmp_path / "logs" / "run.jsonl"
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     t0 = time.monotonic()
     rc = soak.main(
         [
@@ -452,7 +457,7 @@ def test_sigint_stops_early_with_model_dir_and_csv(soak, tmp_path: Path, trained
     """``--model-dir`` 导入外部模型到临时槽位；CSV 记录；运行中 SIGINT → 优雅结束、汇总照常、退出码 0。"""
     cfg_path = write_cfg(tmp_path)
     out = tmp_path / "soak.csv"
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     fired = threading.Event()
 
     def fire() -> None:
@@ -524,7 +529,7 @@ def test_reuses_deployed_model_without_touching_store(
     shutil.copytree(trained_model_dir, data_dir / "models" / "2")
     atomic_write_json(data_dir / "state.json", {"deployed_model_id": 2})
     out = tmp_path / "reuse.jsonl"
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     rc = soak.main(
         [
             "--config",
@@ -565,7 +570,7 @@ def test_model_dir_inside_store_kept_and_max_dropped_exit_2(
     shutil.copytree(trained_model_dir, data_dir / "models" / "3")
     out_dir = tmp_path / "outdir"
     out_dir.mkdir()
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     rc = soak.main(
         [
             "--config",
@@ -622,7 +627,7 @@ def test_failed_quick_train_and_import_leave_no_temp_model(
     且 store.create 过的 soak-temp 临时槽位（含样本/缩略图）被删除，不占用用户模型库。"""
     cfg_path = write_cfg(tmp_path)
     data_dir = tmp_path / "data"
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     common = ["--config", str(cfg_path), "--duration", "2", "--interval", "1", "--speed", "0"]
 
     created: list[Path] = []
@@ -674,7 +679,7 @@ def test_startup_fault_from_stale_deployed_model_not_counted(
     (store.train_dir(2) / "best.pt").write_bytes(b"this is not a checkpoint")
     atomic_write_json(data_dir / "state.json", {"deployed_model_id": 2})
     out = tmp_path / "stale.jsonl"
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     rc = soak.main(
         [
             "--config",
@@ -737,7 +742,7 @@ def test_fault_during_run_stops_immediately_with_exit_2(
             ctx.faults.clear("PIPELINE_ERROR")
             injected.set()
 
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     th = threading.Thread(target=inject, name="soak-fault-injector", daemon=True)
     th.start()
     t0 = time.monotonic()
@@ -786,7 +791,7 @@ def test_runs_at_info_log_level(soak, tmp_path: Path, trained_model_dir: Path):
     saved_root, saved_stitch = root.level, stitch.level
     root.setLevel(logging.INFO)
     stitch.setLevel(logging.ERROR)  # 不限速时每次丢块都告警，单独压掉
-    base_threads = threading.active_count()
+    base_threads = own_threads()
     try:
         rc = soak.main(
             [
@@ -835,12 +840,12 @@ def test_second_signal_forces_keyboard_interrupt_and_main_returns_1(
         raise KeyboardInterrupt("再次收到 SIGINT，强制退出")
 
     monkeypatch.setattr(soak.SoakRunner, "run", interrupted_run)
-    base = threading.active_count()
+    base = own_threads()
     rc = soak.main(["--config", str(write_cfg(tmp_path)), "--duration", "2m", "--interval", "1"])
     assert rc == 1
     assert "强制退出" in capsys.readouterr().err
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
-    assert threading.active_count() == base
+    assert own_threads() == base
 
 
 def test_chunk_growth_reference_and_gap(soak, tmp_path: Path):

@@ -615,6 +615,11 @@
             "title": "Line Rate Hz",
             "type": "integer"
           },
+          "nozzle_reverse": {
+            "default": false,
+            "title": "Nozzle Reverse",
+            "type": "boolean"
+          },
           "nozzles": {
             "anyOf": [
               {
@@ -1394,6 +1399,11 @@
           "remainder": {
             "title": "Remainder",
             "type": "integer"
+          },
+          "reverse": {
+            "default": false,
+            "title": "Reverse",
+            "type": "boolean"
           },
           "start_px": {
             "title": "Start Px",

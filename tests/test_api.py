@@ -595,6 +595,19 @@ def test_cameras_params_awb_nozzle_map(client):
     assert nm["quotient"] == 14 and nm["remainder"] == 0
     assert nm["ranges"][0] == {"nozzle": 1, "px_from": 64, "px_to": 77}
     assert len(nm["ranges"]) == 64
+    # 喷阀顺序反向：同一段像素换成另一头的编号，查询接口读得回来
+    assert p["nozzle_reverse"] is False and nm["reverse"] is False
+    r = client.put(f"{API}/cameras/1/params", json={"nozzle_reverse": True})
+    assert r.status_code == 200 and r.json()["applied"]["nozzle_reverse"] is True
+    assert ctx.cfg.camera(1).nozzle_reverse is True
+    assert client.get(f"{API}/cameras/1/params").json()["nozzle_reverse"] is True
+    nm = client.get(f"{API}/cameras/1/nozzle-map").json()
+    assert nm["reverse"] is True
+    assert nm["ranges"][-1] == {"nozzle": 64, "px_from": 64, "px_to": 77}
+    r = client.put(f"{API}/cameras/1/params", json={"nozzle_reverse": "abc"})
+    assert r.status_code == 400
+    r = client.put(f"{API}/cameras/1/params", json={"nozzle_reverse": False})
+    assert r.status_code == 200 and ctx.cfg.camera(1).nozzle_reverse is False
     r = client.get(f"{API}/cameras/9/nozzle-map")
     assert r.status_code == 404
     r = client.put(f"{API}/cameras/1/params", json={"exposure_us": 99999})

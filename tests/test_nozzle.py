@@ -267,7 +267,8 @@ def test_constructor_rejects_non_integers() -> None:
 def test_to_dict_matches_docs03() -> None:
     m = NozzleMap(0, 4096, 64)
     d = m.to_dict()
-    assert set(d) == {"start_px", "end_px", "nozzles", "quotient", "remainder", "ranges"}
+    assert set(d) == {"start_px", "end_px", "nozzles", "quotient", "remainder", "reverse", "ranges"}
+    assert d["reverse"] is False
     assert d["start_px"] == 0 and d["end_px"] == 4096
     assert d["nozzles"] == 64 and d["quotient"] == 64 and d["remainder"] == 0
     assert len(d["ranges"]) == 64
@@ -310,3 +311,62 @@ def test_equality_and_repr() -> None:
     assert a == b and hash(a) == hash(b)
     assert a != c
     assert "q=10" in repr(a) and "r=0" in repr(a)
+
+
+# --------------------------------------------------------------------------------------
+# 喷阀顺序反向（reverse）：像素怎么分不变，编号变成 n + 1 − 原编号
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("start", "end", "n"), [(0, 4096, 64), (230, 4033, 64), (100, 3000, 32)])
+def test_reverse_mirrors_numbers(start: int, end: int, n: int) -> None:
+    fwd = NozzleMap(start, end, n)
+    rev = NozzleMap(start, end, n, reverse=True)
+    assert rev.reverse is True and fwd.reverse is False
+    assert rev.ranges() == fwd.ranges()[::-1]
+    assert rev.widths() == fwd.widths()[::-1]
+    for k in range(1, n + 1):
+        assert rev.range_of(k) == fwd.range_of(n + 1 - k)
+    for x in (start, start + 1, (start + end) // 2, end - 2, end - 1):
+        assert rev.pixel_to_nozzle(x) == n + 1 - fwd.pixel_to_nozzle(x)
+    assert rev.pixel_to_nozzle(start) == n and rev.pixel_to_nozzle(end - 1) == 1
+    assert rev.pixel_to_nozzle(start - 1) is None and rev.pixel_to_nozzle(end) is None
+
+
+def test_reverse_span_and_global() -> None:
+    fwd = NozzleMap(0, 640, 64, camera_index=1)
+    rev = NozzleMap(0, 640, 64, camera_index=1, reverse=True)
+    # 像素 25~47 → 正向 3~5 号，反向 60~62 号；区间仍是 first ≤ last
+    assert fwd.span(25, 47) == (3, 5)
+    assert rev.span(25, 47) == (60, 62)
+    assert rev.span(47, 25) == (60, 62)
+    # 扩展后仍裁到 1..n
+    assert rev.span(0, 5, expand=2) == (62, 64)
+    assert rev.span(630, 639, expand=2) == (1, 3)
+    assert rev.span(700, 800) is None
+    assert rev.global_span(25, 47) == (124, 126)
+    rng = np.random.default_rng(7)
+    for _ in range(500):
+        x0, x1 = sorted(int(v) for v in rng.integers(-50, 700, size=2))
+        e = int(rng.integers(0, 4))
+        f = fwd.span(x0, x1, e)
+        r = rev.span(x0, x1, e)
+        assert (f is None) == (r is None)
+        if f is not None:
+            assert r == (65 - f[1], 65 - f[0])
+
+
+def test_reverse_to_dict_and_from_camera() -> None:
+    d = NozzleMap(0, 4096, 64, reverse=True).to_dict()
+    assert d["reverse"] is True
+    assert [r["nozzle"] for r in d["ranges"]] == list(range(1, 65))
+    assert d["ranges"][0] == {"nozzle": 1, "px_from": 4032, "px_to": 4095}
+    assert d["ranges"][-1] == {"nozzle": 64, "px_from": 0, "px_to": 63}
+
+    cam = CameraConfig(id=1, start_px=100, end_px=3000, nozzles=32, nozzle_reverse=True)
+    m = NozzleMap.from_camera(cam)
+    assert m.reverse is True
+    assert m == NozzleMap(100, 3000, 32, reverse=True)
+    assert m != NozzleMap(100, 3000, 32)
+    assert "reverse=True" in repr(m)
+    assert CameraConfig(id=1).nozzle_reverse is False

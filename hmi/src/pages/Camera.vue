@@ -75,6 +75,12 @@ const nozzle = computed(() => {
   const valid = P.value.end_px - P.value.start_px;
   return `有效 ${valid} 像素 · ${n} 孔 · 每孔 ${Math.floor(valid / n)} 像素，余 ${valid % n}`;
 });
+// 喷阀顺序：画面从左到右对应 1→N 号喷阀还是 N→1 号（吹的位置左右反了就切过来）
+async function setReverse(v: boolean) {
+  if (!P.value || !!P.value.nozzle_reverse === v) return;
+  const n = P.value.nozzles || 64;
+  await apply({ nozzle_reverse: v }, v ? `喷阀顺序已改为 ${n} → 1` : `喷阀顺序已改为 1 → ${n}`);
+}
 
 // ---- 预览 ----
 const imgUrl = ref("");
@@ -178,6 +184,11 @@ const edgePx = computed(() => Math.min(500, Math.floor((P.value?.width ?? 4096) 
       <span style="font-size: 16px">结束像素</span>
       <Stepper title="结束像素" :value="P.end_px" :min="P.start_px + (P.nozzles || 64)" :max="lim('px', [0, 4096])[1]" @commit="(v) => apply({ end_px: v }, '结束像素已保存')" />
       <span class="chip info plain">{{ nozzle }}</span>
+      <span style="font-size: 16px">喷阀顺序</span>
+      <div style="display: flex; gap: 6px" role="group" aria-label="喷阀顺序">
+        <button class="btn sm" :class="{ ghost: !!P.nozzle_reverse }" :aria-pressed="!P.nozzle_reverse" @click="setReverse(false)">1 → {{ P.nozzles || 64 }}</button>
+        <button class="btn sm" :class="{ ghost: !P.nozzle_reverse }" :aria-pressed="!!P.nozzle_reverse" @click="setReverse(true)">{{ P.nozzles || 64 }} → 1</button>
+      </div>
       <div style="margin-left: auto; display: flex; gap: 10px">
         <button class="btn" :class="{ danger: live }" :disabled="!online" @click="live ? stopPreview() : startPreview()">{{ live ? "停止采集" : "连续采集" }}</button>
         <button class="btn ghost" :disabled="!online" @click="single">单次采集</button>
@@ -195,6 +206,6 @@ const edgePx = computed(() => Math.min(500, Math.floor((P.value?.width ?? 4096) 
         <span v-if="mode === 'edges' && imgUrl" aria-hidden="true" style="position: absolute; left: calc(50% - 4px); top: 0; bottom: 0; width: 8px; background: #0b0d12"></span>
       </div>
     </div>
-    <span class="hint" style="font-size: 13px">连续采集显示画面最左和最右两段，白线是起始 / 结束像素的位置，改起止像素后白线跟着移动。运行中改宽度、高度需要停止后重新运行才生效。</span>
+    <span class="hint" style="font-size: 13px">连续采集显示画面最左和最右两段，白线是起始 / 结束像素的位置，改起止像素后白线跟着移动。吹的位置左右反了，把“喷阀顺序”切到另一边，立即生效。运行中改宽度、高度需要停止后重新运行才生效。</span>
   </main>
 </template>

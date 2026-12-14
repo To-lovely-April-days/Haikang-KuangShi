@@ -228,6 +228,7 @@ class CameraParamsOut(_Out):
     runtime_chunk_lines: int
     start_px: int
     end_px: int
+    nozzle_reverse: bool = False
     line_rate_hz: int
     trigger: Literal["internal", "encoder"]
     nozzles: int | None = None
@@ -255,6 +256,7 @@ class NozzleMapOut(_Out):
     nozzles: int
     quotient: int
     remainder: int
+    reverse: bool = False
     ranges: list[NozzleRangeOut]
 
 

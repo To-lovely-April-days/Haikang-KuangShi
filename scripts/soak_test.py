@@ -104,6 +104,8 @@ DEPLOY_TIMEOUT_S = 900.0
 DEPLOY_POLL_S = 0.5
 THREAD_SETTLE_S = 2.0
 """停止后等待线程数回到基线的时限。"""
+SHARED_POOL_PREFIXES = ("seg-fine", "clf-prep")
+"""进程级共享线程池的线程名前缀（oresorter.vision.segment / oresorter.runtime.pipeline）。"""
 FINAL_SAMPLE_MIN_GAP_S = 0.5
 """结束时距上一次采样超过该间隔才补一次最终采样。"""
 GROWTH_MIN_GAP_S = 1.0
@@ -752,8 +754,17 @@ class SoakRunner:
     @staticmethod
     def _settle_threads(baseline: int) -> None:
         deadline = time.monotonic() + THREAD_SETTLE_S
-        while threading.active_count() > baseline and time.monotonic() < deadline:
+        while SoakRunner._own_thread_count() > baseline and time.monotonic() < deadline:
             time.sleep(0.05)
+
+    @staticmethod
+    def _is_shared_pool(t: threading.Thread) -> bool:
+        """进程级共享线程池（细分割 / 分类预处理）的线程：按设计常驻到进程退出，不算泄漏。"""
+        return t.name.startswith(SHARED_POOL_PREFIXES)
+
+    @staticmethod
+    def _own_thread_count() -> int:
+        return sum(1 for t in threading.enumerate() if not SoakRunner._is_shared_pool(t))
 
     # ---- 主流程 ----
     def run(self) -> int:
@@ -942,7 +953,9 @@ class SoakRunner:
 
         threads_end = threading.active_count()
         leaked = [
-            t.name for t in threading.enumerate() if t.ident not in baseline_idents and t.is_alive()
+            t.name
+            for t in threading.enumerate()
+            if t.ident not in baseline_idents and t.is_alive() and not self._is_shared_pool(t)
         ]
         if t_run0 is None:
             # 运行阶段没有开始：没有汇总可写，只报告错误（被信号中断也归此路径：没有可判定的数据）
