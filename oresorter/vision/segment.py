@@ -26,8 +26,10 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -106,6 +108,23 @@ COARSE_SCALE = 4
 
 COARSE_MIN_PIXELS = 512 * 1024
 """像素数不小于它的图才走先粗后细；小图直接整幅处理（粗找的固定开销不划算）。"""
+
+FINE_WORKERS = max(1, min(4, (os.cpu_count() or 1) - 1))
+"""几颗矿石同时到原图上细算时用几个线程（留一个核给采集和通信）；1 = 不并行。"""
+
+_FINE_POOL: ThreadPoolExecutor | None = None
+
+
+def _fine_pool() -> ThreadPoolExecutor:
+    """细算用的线程池（整个进程共用一个，第一次用到时才建）。"""
+    global _FINE_POOL
+    if _FINE_POOL is None:
+        _FINE_POOL = ThreadPoolExecutor(max_workers=FINE_WORKERS, thread_name_prefix="seg-fine")
+    return _FINE_POOL
+
+
+STUB_TOP_ROWS = 32
+"""``lazy_bottom`` 给没过完的矿石定顶沿时，在候选区域顶部细看多少行。"""
 
 COARSE_OVERSIZE_FACTOR = 2.0
 """粗找时一个区域的前景估计面积超过 ``max_area_px`` 的这个倍数就直接丢弃（背景没取对时整幅画面
@@ -194,6 +213,8 @@ class _Component:
     mask: np.ndarray
     """bbox 大小的 bool 掩码。"""
     split_from: int | None = None
+    stub: bool = False
+    """只有粗找得到的大致位置、没有到原图上细算（见 :func:`segment` 的 ``lazy_bottom``）。"""
 
 
 # --------------------------------------------------------------------------------------
@@ -839,6 +860,124 @@ def _coarse_raw(
     return raw
 
 
+def _bottom_stub(
+    image: np.ndarray,
+    bg: Background,
+    settings: CaptureSettings,
+    labels: np.ndarray,
+    raw_area: int,
+    k: int,
+    box: tuple[int, int, int, int],
+    s: int,
+    pad: int,
+    skip_above: int | None,
+) -> _Component | None:
+    """触到图像底边的候选区域：如果里面**只有还没过完的矿石**，只返回大致位置，不到整块原图上细算。
+
+    返回 None 表示这一块里有矿石刚好过完（或拿不准），照常细算。
+
+    判据：只在"调用方这一块会处理的那些行"（第 ``skip_above`` 行到底边）上算出与整块细算逐像素一致的
+    前景掩码，要求其中每个连通域都连到图像最后一行、且至少有一个。这样候选区域里任何一颗矿石，要么
+    尾沿在 ``skip_above`` 之上（调用方本来就丢弃），要么连到底边（调用方留给下一块），不存在"这一块
+    该处理"的矿石，所以不细算不会漏掉任何一颗（两颗挨得很近、其中一颗已经过完的情况会走细算）。
+
+    返回的 ``bbox``：左右是候选区域（比真实外框各大几个像素、不会更小），下沿是图像底边，上沿是真实
+    顶沿（在候选区域顶部 ``STUB_TOP_ROWS`` 行内找不到前景时退回候选区域顶边，只会偏早不会偏晚）。
+    """
+    cx, cy, cw, ch = box
+    h, w = image.shape[:2]
+    ax0, ay0 = cx * s, cy * s
+    ax1 = min(w, (cx + cw) * s)
+    x0, x1 = max(0, ax0 - pad), min(w, ax1 + pad)
+    r0 = max(ay0, 0 if skip_above is None else int(skip_above))
+    margin = int(settings.erode_px) + int(settings.dilate_px) + 1
+    y0 = max(0, ay0 - pad, r0 - margin)
+    roi = np.ascontiguousarray(image[y0:h, x0:x1])
+    mask = mask_from_distance(bg.distance_at(roi, x0, 1), settings)
+    own = (labels[cy : cy + ch, cx : cx + cw] == k).astype(np.uint8)
+    own = cv2.resize(own, (cw * s, ch * s), interpolation=cv2.INTER_NEAREST)
+    sub = mask[r0 - y0 :, ax0 - x0 : ax1 - x0]
+    sub[own[r0 - ay0 : h - ay0, : ax1 - ax0] == 0] = 0
+    n, lab = cv2.connectedComponents(sub, connectivity=8, ltype=cv2.CV_32S)
+    if n < 2:
+        return None
+    bottom = np.unique(lab[-1])
+    if len(bottom) - (1 if bottom[0] == 0 else 0) != n - 1:
+        return None
+    # 顶沿要准：拼接器靠它判断下一块里这颗矿石有没有被处理图顶边截断
+    top = ay0
+    if r0 == ay0:
+        rows = np.flatnonzero(sub.any(axis=1))
+        top = ay0 + int(rows[0])
+    else:
+        t1 = min(r0, ay0 + STUB_TOP_ROWS + margin)
+        ty0 = max(0, ay0 - pad)
+        strip = np.ascontiguousarray(image[ty0:t1, x0:x1])
+        tmask = mask_from_distance(bg.distance_at(strip, x0, 1), settings)
+        tsub = tmask[ay0 - ty0 : t1 - ty0 - margin, ax0 - x0 : ax1 - x0]
+        tsub[own[: tsub.shape[0], : ax1 - ax0] == 0] = 0
+        rows = np.flatnonzero(tsub.any(axis=1))
+        if len(rows):
+            top = ay0 + int(rows[0])
+    return _Component(
+        label=0,
+        bbox=(ax0, top, ax1 - ax0, h - top),
+        area=int(raw_area) * s * s,
+        cx=(ax0 + ax1) / 2.0,
+        cy=(top + h) / 2.0,
+        mask=np.zeros((0, 0), bool),
+        stub=True,
+    )
+
+
+def segment_bottom_region(
+    image: np.ndarray,
+    bg: Background | None,
+    settings: CaptureSettings,
+    x0: int,
+    x1: int,
+    y0: int,
+) -> list[Particle]:
+    """把 ``lazy_bottom`` 给出的"大致位置"细算成真正的矿石（带掩码和切图）。
+
+    在列 ``[x0, x1]``、行 ``y0`` 到图像底边这一块原图上按整幅处理的流程分割，返回其中触到底边、
+    且落在这段列范围内的矿石（通常一颗；两颗挨得很近时可能两颗）。用于"抢先吹"：矿石还没过完，
+    需要拿已看到的部分去分类。
+    """
+    img_h, img_w = _check_rgb(image)
+    bg = resolve_background(bg, settings)
+    pad = int(settings.erode_px) + int(settings.dilate_px) + 1
+    xa, xb = max(0, int(x0) - pad), min(img_w, int(x1) + 1 + pad)
+    ya = max(0, int(y0) - pad)
+    if xb <= xa or ya >= img_h:
+        return []
+    roi = np.ascontiguousarray(image[ya:img_h, xa:xb])
+    mask = mask_from_distance(bg.distance_at(roi, xa, 1), settings)
+    margin = int(settings.margin_px)
+    out: list[Particle] = []
+    for comp in _find_components(mask, settings, roi):
+        bx, by, bw, bh = comp.bbox
+        if by + bh != roi.shape[0] or bx + xa < int(x0) or bx + xa + bw - 1 > int(x1):
+            continue
+        comp.bbox = (bx + xa, by + ya, bw, bh)
+        comp.cx += xa
+        comp.cy += ya
+        out.append(
+            Particle(
+                bbox=comp.bbox,
+                centroid_x=comp.cx,
+                centroid_y=comp.cy,
+                area=comp.area,
+                trailing_y=img_h - 1,
+                crop_rgba=_make_crop(image, comp, bg, margin),
+                touches_top=(comp.bbox[1] == 0),
+                touches_bottom=True,
+                extra={"label": int(comp.label)},
+            )
+        )
+    return out
+
+
 def _find_components_coarse(
     image: np.ndarray,
     bg: Background,
@@ -848,6 +987,7 @@ def _find_components_coarse(
     skip_above: int | None = None,
     cache: CoarseCache | None = None,
     origin_line: int | None = None,
+    lazy_bottom: bool = False,
 ) -> list[_Component]:
     """先粗后细的连通域：缩小图上找候选区域 → 只在候选区域的原图上算掩码与连通域。
 
@@ -862,7 +1002,7 @@ def _find_components_coarse(
     与整幅处理的差别：只有粗找时一个抽样点都没踩中的细碎前景（宽度不足 ``scale`` 像素的细丝、噪点）
     会被忽略；它们本来也过不了腐蚀或 ``min_area_px``。
 
-    ``skip_above`` / ``cache`` / ``origin_line`` 见 :func:`segment`。
+    ``skip_above`` / ``cache`` / ``origin_line`` / ``lazy_bottom`` 见 :func:`segment`。
     """
     h, w = image.shape[:2]
     s = int(scale)
@@ -877,20 +1017,30 @@ def _find_components_coarse(
     min_area = int(settings.min_area_px)
     oversize = COARSE_OVERSIZE_FACTOR * float(settings.max_area_px)
     pad = ctx + 1
-    out: list[_Component] = []
-    base = 0
+    splitting = settings.split_touching or settings.split_concave
+    jobs: list[tuple[int, int, int, int, int]] = []
     for k in range(1, int(n)):
         cx, cy, cw, ch, carea = (int(v) for v in stats[k])
         if carea * s * s < min_area:
             continue
-        splitting = settings.split_touching or settings.split_concave
         if not splitting and raw_count[k] * s * s > oversize:
             continue
+        if skip_above is not None and min(h, (cy + ch) * s) <= skip_above:
+            continue  # 整个候选区域都在 skip_above 行之上：调用方本来就会丢弃，不必到原图上细算
+        jobs.append((k, cx, cy, cw, ch))
+
+    def fine(job: tuple[int, int, int, int, int]) -> _Component | list[_Component]:
+        """一个候选区域到原图上细算：返回"只有大致位置"的一颗，或 ROI 内的连通域（已换成整图坐标）。"""
+        k, cx, cy, cw, ch = job
         # 候选区域在原图上的范围（不含上下文）与 ROI（含上下文，夹在图内）
         ax0, ay0 = cx * s, cy * s
         ax1, ay1 = min(w, (cx + cw) * s), min(h, (cy + ch) * s)
-        if skip_above is not None and ay1 <= skip_above:
-            continue  # 整个候选区域都在 skip_above 行之上：调用方本来就会丢弃，不必到原图上细算
+        if lazy_bottom and not splitting and ay1 >= h:
+            stub = _bottom_stub(
+                image, bg, settings, labels, raw_count[k], k, (cx, cy, cw, ch), s, pad, skip_above
+            )
+            if stub is not None:
+                return stub
         x0, y0 = max(0, ax0 - pad), max(0, ay0 - pad)
         x1, y1 = min(w, ax1 + pad), min(h, ay1 + pad)
         roi = np.ascontiguousarray(image[y0:y1, x0:x1])
@@ -901,18 +1051,34 @@ def _find_components_coarse(
         allow[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = own[: ay1 - ay0, : ax1 - ax0]
         mask[allow == 0] = 0
         comps = _find_components(mask, settings, roi)
-        top = 0
         for c in comps:
             bx, by, bw, bh = c.bbox
-            top = max(top, c.label, c.split_from or 0)
             c.bbox = (bx + x0, by + y0, bw, bh)
             c.cx += x0
             c.cy += y0
+        return comps
+
+    # 几颗矿石同时出现时各算各的：OpenCV / numpy 在大块运算时不占解释器锁，多核能同时跑
+    if len(jobs) >= 2 and FINE_WORKERS > 1:
+        results = list(_fine_pool().map(fine, jobs))
+    else:
+        results = [fine(j) for j in jobs]
+    out: list[_Component] = []
+    base = 0
+    for res in results:  # 编号按候选区域的顺序依次排，与逐个算时完全一样
+        if isinstance(res, _Component):
+            base += 1
+            res.label = base
+            out.append(res)
+            continue
+        top = 0
+        for c in res:
+            top = max(top, c.label, c.split_from or 0)
             c.label += base
             if c.split_from is not None:
                 c.split_from += base
         base += top
-        out.extend(comps)
+        out.extend(res)
     return out
 
 
@@ -921,16 +1087,21 @@ def _make_crop(image: np.ndarray, comp: _Component, bg: Background, margin: int)
     img_h, img_w = image.shape[:2]
     x, y, w, h = comp.bbox
     x0, y0, x1, y1 = x - margin, y - margin, x + w + margin, y + h + margin
+    alpha = np.zeros((h + 2 * margin, w + 2 * margin), np.uint8)
+    alpha[margin : margin + h, margin : margin + w] = comp.mask
+    alpha *= 255
+    if x0 >= 0 and y0 >= 0 and x1 <= img_w and y1 <= img_h:
+        # 常见情况：整个裁切框都在图内。用 OpenCV 一次铺好 RGB 再换上 alpha，比逐通道写快几倍
+        crop = cv2.cvtColor(np.ascontiguousarray(image[y0:y1, x0:x1]), cv2.COLOR_RGB2RGBA)
+        cv2.mixChannels([alpha], [crop], [0, 3])
+        return crop
     crop = np.empty((h + 2 * margin, w + 2 * margin, 4), np.uint8)
-    crop[:, :, 3] = 0
     sx0, sy0 = max(x0, 0), max(y0, 0)
     sx1, sy1 = min(x1, img_w), min(y1, img_h)
-    if (sx0, sy0, sx1, sy1) != (x0, y0, x1, y1):
-        # 只有裁切框越出图像时才需要先铺背景色（常见情况是整个框都在图内，省掉一次整块填充）
-        crop[:, :, :3] = bg.row_rgb(x0, x1)[None, :, :]
+    crop[:, :, :3] = bg.row_rgb(x0, x1)[None, :, :]
     if sx1 > sx0 and sy1 > sy0:
         crop[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0, :3] = image[sy0:sy1, sx0:sx1]
-    crop[margin : margin + h, margin : margin + w, 3] = comp.mask.astype(np.uint8) * 255
+    crop[:, :, 3] = alpha
     return crop
 
 
@@ -943,6 +1114,7 @@ def segment(
     skip_above: int | None = None,
     coarse_cache: CoarseCache | None = None,
     origin_line: int | None = None,
+    lazy_bottom: bool = False,
 ) -> list[Particle]:
     """把一幅 RGB 图分割成矿石列表（流程见模块 docstring）。
 
@@ -959,6 +1131,11 @@ def segment(
             粗找候选区域里的仍会返回），调用方仍要按自己的规则去重。
         coarse_cache: 连续多块之间复用粗找结果的缓存，须同时给 ``origin_line``；只在走先粗后细时起作用。
         origin_line: ``image`` 第 0 行的全局行号（拼接器的 ``y_offset``），缓存靠它判断与上一幅图重叠多少行。
+        lazy_bottom: True 时，触到图像底边、还没过完的矿石只给出粗找得到的**大致位置**，不到原图上细算：
+            返回的 ``Particle`` 带 ``extra["stub"] = True``、``touches_bottom = True``，``bbox`` 是粗找的
+            候选区域的列范围（左右各大几个像素、不会更小）、真实顶沿、图像底边，``crop_rgba`` 是空数组。运行时流水线用：
+            这些矿石本块反正要留给下一块，每块都细算、切图是白费（矿石多时处理会跟不上）。
+            需要它的图时用 :func:`segment_bottom_region` 细算。只在走先粗后细、且没开拆粘连时起作用。
 
     Returns:
         按 ``trailing_y`` 升序（同值按 x 升序）的 ``Particle`` 列表；``extra["label"]`` 为连通域编号，
@@ -984,6 +1161,7 @@ def segment(
             skip_above=skip_above,
             cache=coarse_cache,
             origin_line=origin_line,
+            lazy_bottom=lazy_bottom,
         )
     else:
         comps = _find_components(mask_from_distance(bg.distance(image), settings), settings, image)
@@ -997,6 +1175,22 @@ def segment(
         extra: dict[str, Any] = {"label": int(comp.label)}
         if comp.split_from is not None:
             extra["split_from"] = int(comp.split_from)
+        if comp.stub:
+            extra["stub"] = True
+            particles.append(
+                Particle(
+                    bbox=comp.bbox,
+                    centroid_x=comp.cx,
+                    centroid_y=comp.cy,
+                    area=comp.area,
+                    trailing_y=y + h - 1,
+                    crop_rgba=np.zeros((0, 0, 4), np.uint8),
+                    touches_top=(y == 0),
+                    touches_bottom=True,
+                    extra=extra,
+                )
+            )
+            continue
         particles.append(
             Particle(
                 bbox=comp.bbox,

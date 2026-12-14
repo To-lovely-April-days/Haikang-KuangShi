@@ -804,3 +804,52 @@ def test_last_chunk_is_metadata_only_and_last_frame_is_alias():
     )
     assert info.line_end == f.line_end
     assert not hasattr(info, "image")
+
+
+# --------------------------------------------------------------------------------------
+# rolling：处理图放在滚动缓冲区里，每块只拷贝新来的行
+# --------------------------------------------------------------------------------------
+
+
+def test_rolling_gives_identical_processing_images():
+    """各种块高、丢块、行号跳变、宽度变化下，rolling 与默认做法返回的处理图逐像素一致。"""
+    rng = np.random.default_rng(3)
+    a, b = ChunkStitcher(96), ChunkStitcher(96, rolling=True)
+    seq, line, width = 0, 0, 40
+    for step in range(400):
+        h = int(rng.choice([8, 16, 32, 32, 32, 64, 200]))
+        r = rng.random()
+        if r < 0.03:
+            seq += 2  # 丢块
+        elif r < 0.05:
+            line += 7  # 行号跳变
+        elif r < 0.06:
+            width = 40 if width == 48 else 48
+        img = rng.integers(0, 255, (h, width, 3), dtype=np.uint8)
+        f = Frame(seq=seq, line_start=line, image=img, ts=0.0, camera_id=1)
+        pa, ya = a.push(f)
+        pb, yb = b.push(f)
+        assert ya == yb and a.overlap_used == b.overlap_used
+        assert np.array_equal(pa, pb), step
+        seq += 1
+        line += h
+    assert a.stats() == b.stats()
+
+
+def test_rolling_copies_only_new_rows():
+    s = ChunkStitcher(64, rolling=True)
+    imgs = [np.full((16, 8, 3), k, np.uint8) for k in range(40)]
+    views = []
+    for k, img in enumerate(imgs):
+        proc, _ = s.push(Frame(seq=k, line_start=k * 16, image=img, ts=0.0, camera_id=1))
+        views.append(proc)
+    # 连续块的处理图都是同一块缓冲区的视图
+    assert all(np.shares_memory(v, s._buf) for v in views[1:])
+    assert (
+        views[-1].shape[0] == 80
+        and int(views[-1][-1, 0, 0]) == 39
+        and int(views[-1][0, 0, 0]) == 35
+    )
+    s.reset()
+    proc, y = s.push(Frame(seq=0, line_start=0, image=imgs[0], ts=0.0, camera_id=1))
+    assert proc is imgs[0] and y == 0

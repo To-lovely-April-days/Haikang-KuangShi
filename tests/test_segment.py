@@ -1007,3 +1007,128 @@ def test_stitcher_results_unchanged_by_skip_and_cache():
     sa, sb = a.stats(), b.stats()
     assert sb["selected"] == sa["selected"] and sb["deferred"] == sa["deferred"]
     assert sb["truncated"] == sa["truncated"] and sb["skipped_seen"] < sa["skipped_seen"]
+
+
+# --------------------------------------------------------------------------------------
+# lazy_bottom：还没过完的矿石只定位、不细算
+# --------------------------------------------------------------------------------------
+
+
+def _lazy_belt(seed: int, lines: int, width: int = 1024, stones: int = 40) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    belt = np.empty((lines, width, 3), np.uint8)
+    belt[:] = (0, 0, 255)
+    for _ in range(stones):
+        cx, cy = int(rng.integers(40, width - 40)), int(rng.integers(40, lines - 40))
+        col = (int(rng.integers(120, 255)), int(rng.integers(20, 80)), int(rng.integers(10, 60)))
+        if rng.random() < 0.5:
+            axes = (int(rng.integers(8, 50)), int(rng.integers(8, 220)))
+            cv2.ellipse(belt, (cx, cy), axes, float(rng.integers(0, 180)), 0, 360, col, -1)
+        else:
+            cv2.rectangle(
+                belt,
+                (cx, cy),
+                (cx + int(rng.integers(6, 80)), cy + int(rng.integers(6, 300))),
+                col,
+                -1,
+            )
+    return belt
+
+
+@pytest.mark.parametrize(("chunk", "overlap"), [(128, 768), (256, 768), (256, 256)])
+def test_lazy_bottom_selects_same_particles_as_full(chunk, overlap):
+    """逐块对比：开 lazy_bottom 后拼接器选出的矿石（外框、尾沿、面积、切图）与整幅细算完全一样。"""
+    from oresorter.camera.base import Frame
+    from oresorter.vision.stitch import ChunkStitcher
+
+    st = CaptureSettings(bg_mode="color", bg_color=[0, 0, 255])
+    total = stubs = 0
+    for seed in range(6):
+        belt = _lazy_belt(seed, chunk * 40)
+        a, b = ChunkStitcher(overlap), ChunkStitcher(overlap)
+        cache = sg.CoarseCache()
+        for k in range(40):
+            f = Frame(
+                seq=k,
+                line_start=k * chunk,
+                image=belt[k * chunk : (k + 1) * chunk],
+                ts=0.0,
+                camera_id=1,
+            )
+            want = a.process(f, lambda im: sg.segment(im, None, st, coarse_scale=4))
+
+            def seg(im, b=b, cache=cache):
+                u = b.overlap_used
+                return sg.segment(
+                    im,
+                    None,
+                    st,
+                    coarse_scale=4,
+                    skip_above=u - 1 if u > 0 else None,
+                    coarse_cache=cache,
+                    origin_line=b.y_offset,
+                    lazy_bottom=True,
+                )
+
+            got = b.process(f, seg)
+            stubs += sum(1 for p in b.pending if p.extra.get("stub"))
+            assert [(p.bbox, p.trailing_line, p.area) for p in got] == [
+                (p.bbox, p.trailing_line, p.area) for p in want
+            ]
+            for g, w_ in zip(got, want, strict=True):
+                assert not g.extra.get("stub")
+                assert np.array_equal(g.crop_rgba, w_.crop_rgba)
+                # 截断标记只允许偏保守：原来判截断的，这里一定也判截断
+                assert g.truncated or not w_.truncated
+            total += len(want)
+    assert total > 100 and stubs > 100
+
+
+def test_lazy_bottom_stub_shape_and_refine():
+    st = CaptureSettings(bg_mode="color", bg_color=[0, 0, 255])
+    img = np.empty((1024, 1024, 3), np.uint8)
+    img[:] = (0, 0, 255)
+    cv2.rectangle(img, (300, 700), (420, 1023), (220, 40, 30), -1)  # 触底，还没过完
+    cv2.rectangle(img, (600, 200), (700, 400), (220, 40, 30), -1)  # 完整
+    full = sg.segment(img, None, st, coarse_scale=4)
+    lazy = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True)
+    assert len(full) == len(lazy) == 2
+    fb = next(p for p in full if p.touches_bottom)
+    stub = next(p for p in lazy if p.extra.get("stub"))
+    whole = next(p for p in lazy if not p.extra.get("stub"))
+    assert stub.touches_bottom and stub.crop_rgba.size == 0
+    x, y, w, h = stub.bbox
+    fx, fy, fw, _ = fb.bbox
+    assert y == fy and y + h == 1024  # 顶沿准确，下沿是图像底边
+    assert x <= fx and x + w >= fx + fw and (fx - x) <= 16 and (x + w - fx - fw) <= 16
+    assert whole.bbox == next(p for p in full if not p.touches_bottom).bbox
+    parts = sg.segment_bottom_region(img, None, st, x, x + w - 1, y)
+    assert len(parts) == 1
+    assert parts[0].bbox == fb.bbox and parts[0].area == fb.area
+    assert np.array_equal(parts[0].crop_rgba, fb.crop_rgba)
+
+
+def test_lazy_bottom_computes_when_a_neighbour_has_just_finished():
+    """两颗挨得很近（粗找连成一块）：一颗已经过完、一颗还没过完 → 不能偷懒，过完的那颗必须给出来。"""
+    st = CaptureSettings(bg_mode="color", bg_color=[0, 0, 255])
+    img = np.empty((1024, 1024, 3), np.uint8)
+    img[:] = (0, 0, 255)
+    cv2.rectangle(img, (300, 600), (400, 1023), (220, 40, 30), -1)  # 没过完
+    cv2.rectangle(img, (406, 500), (500, 900), (220, 40, 30), -1)  # 已过完，离左边那颗 5 像素
+    full = sg.segment(img, None, st, coarse_scale=4)
+    assert len(full) == 2  # 细算能分开
+    lazy = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True)
+    assert sorted(p.bbox for p in lazy) == sorted(p.bbox for p in full)
+    assert not any(p.extra.get("stub") for p in lazy)
+    # 过完的那颗尾沿在 skip_above 之上时（上一块已经处理过），才可以只定位
+    lazy2 = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True, skip_above=950)
+    assert [bool(p.extra.get("stub")) for p in lazy2] == [True]
+
+
+def test_lazy_bottom_off_when_splitting_enabled():
+    st = CaptureSettings(bg_mode="color", bg_color=[0, 0, 255], split_touching=True)
+    img = np.empty((1024, 1024, 3), np.uint8)
+    img[:] = (0, 0, 255)
+    cv2.rectangle(img, (300, 700), (420, 1023), (220, 40, 30), -1)
+    parts = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True)
+    assert len(parts) == 1 and not parts[0].extra.get("stub") and parts[0].crop_rgba.size > 0

@@ -707,6 +707,7 @@ class RuntimeService:
                     "busy_wait_ms",
                     "busy_segment_ms",
                     "busy_classify_ms",
+                    "classifier_backend",
                 )
                 if k in st
             }

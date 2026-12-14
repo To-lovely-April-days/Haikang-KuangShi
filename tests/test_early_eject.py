@@ -52,9 +52,18 @@ def _belt(stones: list[tuple[int, int, int, int]], lines: int) -> np.ndarray:
 
 
 def _run(
-    belt: np.ndarray, valve: ValveParams, *, clf=None, enabled: bool = True, overlap: int = 768
+    belt: np.ndarray,
+    valve: ValveParams,
+    *,
+    clf=None,
+    enabled: bool = True,
+    overlap: int = 768,
+    lazy: bool = False,
 ):
-    """逐块喂给 拼接器 + 分选 sink，返回 ``(sink, [(块号, EjectItem)], 累计 blown, 全部 decisions)``。"""
+    """逐块喂给 拼接器 + 分选 sink，返回 ``(sink, [(块号, EjectItem)], 累计 blown, 全部 decisions)``。
+
+    ``lazy=True`` 按运行时流水线的做法：没过完的矿石只定位不细算，抢先吹时再按需细算。
+    """
     clf = clf if clf is not None else _Clf()
     st = CaptureSettings(
         bg_mode="color", bg_color=list(BLUE), erode_px=0, dilate_px=0, min_area_px=50
@@ -70,6 +79,7 @@ def _run(
     )
     sink.set_blow_enabled(enabled)
     stitcher = ChunkStitcher(overlap)
+    cache = sg.CoarseCache()
     out: list[tuple[int, EjectItem]] = []
     blown = 0
     decisions = []
@@ -81,23 +91,50 @@ def _run(
             ts=(k + 1) * CHUNK / RATE,
             camera_id=1,
         )
-        parts = stitcher.process(f, lambda im: sg.segment(im, None, st))
-        res = sink.handle(f, parts, stitcher.pending)
+        proc: list[np.ndarray] = []
+
+        def seg(im: np.ndarray, proc=proc):
+            proc.append(im)
+            if not lazy:
+                return sg.segment(im, None, st)
+            used = stitcher.overlap_used
+            return sg.segment(
+                im,
+                None,
+                st,
+                coarse_scale=4,
+                skip_above=used - 1 if used > 0 else None,
+                coarse_cache=cache,
+                origin_line=stitcher.y_offset,
+                lazy_bottom=True,
+            )
+
+        def refine(p, proc=proc):
+            x, y, w, _ = p.bbox
+            return sg.segment_bottom_region(proc[0], None, st, x, x + w - 1, y)
+
+        parts = stitcher.process(f, seg)
+        res = sink.handle(f, parts, stitcher.pending, refine if lazy else None)
         out += [(k, it) for it in res.eject]
         blown += res.blown
         decisions += res.decisions or []
     return sink, out, blown, decisions
 
 
+@pytest.fixture(params=[False, True], ids=["full", "lazy"])
+def lazy(request) -> bool:
+    return bool(request.param)
+
+
 def _t(line: int) -> float:
     return (line + 1) / RATE
 
 
-def test_off_by_default_waits_for_whole_stone():
+def test_off_by_default_waits_for_whole_stone(lazy):
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5)
     assert v.early_ms == 0
-    sink, items, blown, _ = _run(belt, v)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
     assert sink.early_sent == 0 and blown == 1 and len(items) == 1
     k, it = items[0]
     assert k == (200 + 600) // CHUNK  # 尾部（第 799 行）所在的块之后那一块才发得出来
@@ -105,10 +142,10 @@ def test_off_by_default_waits_for_whole_stone():
     assert it.t_open + it.duration == pytest.approx(_t(799) + 0.062, abs=1e-4)
 
 
-def test_early_sends_before_stone_finishes_then_extends_to_real_tail():
+def test_early_sends_before_stone_finishes_then_extends_to_real_tail(lazy):
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)  # 10 ms ≈ 215 行
-    sink, items, blown, decisions = _run(belt, v)
+    sink, items, blown, decisions = _run(belt, v, lazy=lazy)
     assert sink.early_sent == 1 and sink.early_extended == 1 and blown == 1
     assert len(items) == 2
     (k1, first), (k2, ext) = items
@@ -124,28 +161,28 @@ def test_early_sends_before_stone_finishes_then_extends_to_real_tail():
     assert sink._early == []  # 对上号后记录清掉
 
 
-def test_early_single_item_when_min_blow_covers_the_stone():
+def test_early_single_item_when_min_blow_covers_the_stone(lazy):
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=40, early_ms=10)  # 石头长 28 ms < 40 ms
-    sink, items, blown, _ = _run(belt, v)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
     assert sink.early_sent == 1 and sink.early_extended == 0 and blown == 1
     assert len(items) == 1 and items[0][0] == 3
     assert items[0][1].duration == pytest.approx(0.040, abs=1e-6)
 
 
-def test_short_stone_goes_through_normal_path():
+def test_short_stone_goes_through_normal_path(lazy):
     belt = _belt([(300, 200, 80, 100)], CHUNK * 8)  # 100 行，不到 215 行
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
-    sink, items, blown, _ = _run(belt, v)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
     assert sink.early_sent == 0 and blown == 1 and len(items) == 1
 
 
-def test_no_duplicates_with_several_stones():
+def test_no_duplicates_with_several_stones(lazy):
     stones = [(100, 150, 60, 500), (400, 300, 90, 90), (700, 180, 70, 700), (850, 900, 50, 260)]
     belt = _belt(stones, CHUNK * 16)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=8)
-    sink, items, blown, _ = _run(belt, v)
-    _, off_items, off_blown, _ = _run(belt, v.model_copy(update={"early_ms": 0.0}))
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
+    _, off_items, off_blown, _ = _run(belt, v.model_copy(update={"early_ms": 0.0}), lazy=lazy)
     assert blown == off_blown == 4
     assert sink.early_sent == 3 and len(off_items) == 4
 
@@ -172,7 +209,7 @@ def test_no_duplicates_with_several_stones():
     assert sum(first_chunk[key] < off_chunk[key] for key in off_chunk) == 3
 
 
-def test_early_not_blown_falls_back_to_full_decision():
+def test_early_not_blown_falls_back_to_full_decision(lazy):
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
     sink, items, blown, _ = _run(belt, v, clf=_Clf("A"))  # A 不在吹气类别里
@@ -180,23 +217,46 @@ def test_early_not_blown_falls_back_to_full_decision():
     assert sink._early == []
 
 
-def test_early_blow_is_not_withdrawn_by_full_decision():
-    class Flip(_Clf):
-        def predict(self, batch):  # 第一次（前半段）判 C，之后（整颗）判 A
-            self.cls = "C" if self.calls == 0 else "A"
-            return super().predict(batch)
-
+def test_early_blow_is_not_withdrawn_by_full_decision(lazy):
+    """抢先判为吹的：整颗过完时不再分类（省一次推理），类别记抢先判断的那个。"""
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
-    sink, items, blown, decisions = _run(belt, v, clf=Flip())
+    clf = _Clf()
+    sink, items, blown, decisions = _run(belt, v, clf=clf, lazy=lazy)
     assert sink.early_sent == 1 and blown == 1 and len(items) == 2
-    assert decisions[0].blow and decisions[0].reason == REASON_EARLY and decisions[0].cls == "A"
+    assert clf.calls == 1 and clf.items == 1
+    assert [(d.blow, d.cls, d.reason) for d in decisions] == [(True, "C", REASON_EARLY)]
 
 
-def test_blow_disabled_means_no_early():
+def test_lazy_does_not_reclassify_a_stone_judged_not_to_blow_until_it_finishes():
+    belt = _belt([(300, 200, 80, 900)], CHUNK * 14)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    clf = _Clf("A")
+    sink, items, blown, decisions = _run(belt, v, clf=clf, lazy=True)
+    assert items == [] and blown == 0 and sink.early_sent == 0
+    assert clf.calls == 2  # 抢先一次 + 整颗过完一次，中间那几块不重复算
+    assert [(d.blow, d.cls) for d in decisions] == [(False, "A")]
+
+
+def test_lazy_refines_stub_only_when_needed():
+    """抢先吹关着时，没过完的矿石一次都不细算（不调用 refine）。"""
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    calls = []
+    orig = sg.segment_bottom_region
+    try:
+        sg.segment_bottom_region = lambda *a, **k: calls.append(1) or orig(*a, **k)
+        _run(belt, ValveParams(delay=60, min_blow=5), lazy=True)
+        assert calls == []
+        _run(belt, ValveParams(delay=60, min_blow=5, early_ms=10), lazy=True)
+        assert len(calls) == 1
+    finally:
+        sg.segment_bottom_region = orig
+
+
+def test_blow_disabled_means_no_early(lazy):
     belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
     v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
-    sink, items, blown, _ = _run(belt, v, enabled=False)
+    sink, items, blown, _ = _run(belt, v, enabled=False, lazy=lazy)
     assert sink.early_sent == 0 and items == [] and blown == 0
 
 

@@ -51,7 +51,13 @@ from oresorter.runtime.decision import (
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor_batch
-from oresorter.vision.segment import CoarseCache, Particle, foreground_mask, segment
+from oresorter.vision.segment import (
+    CoarseCache,
+    Particle,
+    foreground_mask,
+    segment,
+    segment_bottom_region,
+)
 from oresorter.vision.stitch import ChunkStitcher
 
 if TYPE_CHECKING:
@@ -191,6 +197,12 @@ class _EarlyRec:
     """已下发的那一段到什么时刻关阀（主机时钟，秒）；``blow=False`` 时无意义。"""
     first: int
     last: int
+    cls: str = ""
+    conf: float = 0.0
+
+
+Refine = Callable[[Particle], list[Particle]]
+"""把只有大致位置的未过完矿石（``extra["stub"]``）细算成带切图的矿石，坐标系与入参相同。"""
 
 
 class ClassifySink:
@@ -308,15 +320,23 @@ class ClassifySink:
         return None
 
     def handle(
-        self, frame: Frame, particles: list[Particle], pending: Sequence[Particle] = ()
+        self,
+        frame: Frame,
+        particles: list[Particle],
+        pending: Sequence[Particle] = (),
+        refine: Refine | None = None,
     ) -> SinkResult:
         """分类 + 决策 + 喷阀映射；分类器不可用（正在切换/已关闭）时按 ``no_classifier`` 处理本块。
 
         ``pending`` 是还没过完相机的矿石（``ChunkStitcher.pending``）。``valve.early_ms > 0`` 时，其中
         已露出 ``early_ms`` 以上的会按已看到的部分先判断一次（"抢先吹"）：判为吹就立刻下发
         "从头部吹到目前看到的位置（不短于 ``min_blow``）"，等整颗过完再按真实尾部补发一段。
-        这样指令不必等矿石整颗过完相机，相机离喷嘴很近时才赶得上。抢先判为吹的不会被整颗的判断撤回；
+        这样指令不必等矿石整颗过完相机，相机离喷嘴很近时才赶得上。抢先判为吹的不会被整颗的判断撤回，
+        整颗过完时也不再分类一次（省一次推理，类别统计记抢先判断的那个类别）；
         抢先判为不吹的，整颗过完后仍按原来的流程再判一次。
+
+        ``pending`` 里只有大致位置的矿石（分割时 ``lazy_bottom``）要先用 ``refine`` 细算出切图才能分类；
+        没给 ``refine`` 时这些矿石不参与抢先吹。
         """
         with self._lock:
             clf = self._classifier
@@ -341,15 +361,47 @@ class ClassifySink:
                 if head < 0 or p.height < early_lines:
                     continue
                 x0, x1 = p.x_range
-                if self._find_early(x0, x1, head, head + p.height - 1) is None:
+                if self._find_early(x0, x1, head, head + p.height - 1) is not None:
+                    continue
+                if not p.extra.get("stub"):
                     cands.append(p)
+                    continue
+                if refine is None:
+                    continue
+                parts = refine(p)
+                if not parts:
+                    # 细看之后没有成形的矿石（碎屑）：记一笔，免得每块都再细算一次
+                    self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
+                    continue
+                for q in parts:
+                    q.extra["seq"] = p.extra.get("seq")
+                    q.extra["y_offset"] = p.extra.get("y_offset", 0)
+                    q.extra["head_line"] = int(p.extra.get("y_offset", 0)) + q.bbox[1]
+                    cands.append(q)
         n = len(particles)
         if n == 0 and not cands:
             return SinkResult(decisions=[])
-        everything = [*particles, *cands]
+        # 整颗过完的先和抢先吹记录对号：抢先吹过的不再分类，只补尾巴
+        matched: dict[int, _EarlyRec] = {}
+        if enabled and self._early:
+            for k, p in enumerate(particles):
+                if p.trailing_line < 0:
+                    continue
+                x0, x1 = p.x_range
+                tail = int(p.trailing_line)
+                rec_i = self._find_early(x0, x1, tail - p.height + 1, tail)
+                if rec_i is None:
+                    continue
+                rec = self._early.pop(rec_i)
+                if rec.blow:
+                    matched[k] = rec
+        rest_p = [p for k, p in enumerate(particles) if k not in matched]
+        everything = [*rest_p, *cands]
         all_decisions: list[Decision]
         if clf is None:
             all_decisions = [Decision.no_classifier() for _ in everything]
+        elif not everything:
+            all_decisions = []
         else:
             try:
                 probs, classes = self._predict(clf, everything)
@@ -373,31 +425,20 @@ class ClassifySink:
                         extra={"camera": frame.camera_id, "seq": frame.seq, "err": str(exc)},
                     )
                 all_decisions = [Decision.no_classifier() for _ in everything]
-        decisions, early_decisions = all_decisions[:n], all_decisions[n:]
+        rest_d, early_decisions = all_decisions[: len(rest_p)], all_decisions[len(rest_p) :]
 
         items: list[EjectItem] = []
         early_sent = 0
-        # 1) 整颗过完的：抢先吹过的只补尾巴，其余走原流程
-        rest_p: list[Particle] = []
-        rest_d: list[Decision] = []
-        for k, (p, d) in enumerate(zip(particles, decisions, strict=True)):
-            rec_i = None
-            if enabled and self._early and p.trailing_line >= 0:
-                x0, x1 = p.x_range
-                tail = int(p.trailing_line)
-                rec_i = self._find_early(x0, x1, tail - p.height + 1, tail)
-            if rec_i is None:
-                rest_p.append(p)
-                rest_d.append(d)
+        # 1) 抢先吹过的：真实尾部比已下发那段更晚就补一段
+        decisions: list[Decision] = []
+        rest_iter = iter(rest_d)
+        for k, p in enumerate(particles):
+            rec = matched.get(k)
+            if rec is None:
+                decisions.append(next(rest_iter))
                 continue
-            rec = self._early.pop(rec_i)
-            if not rec.blow:
-                rest_p.append(p)
-                rest_d.append(d)
-                continue
-            if not d.blow:
-                decisions[k] = Decision(True, d.cls, d.conf, REASON_EARLY)
-            t_close = line_time(tail) + valve.delay / 1000.0 + valve.lag / 1000.0
+            decisions.append(Decision(True, rec.cls, rec.conf, REASON_EARLY))
+            t_close = line_time(int(p.trailing_line)) + valve.delay / 1000.0 + valve.lag / 1000.0
             start = rec.t_close + EARLY_EXTEND_GAP_S
             if t_close - start >= EARLY_EXTEND_MIN_S:
                 items.append(
@@ -420,7 +461,9 @@ class ClassifySink:
             t_open, duration = blow_window(line_time(head), line_time(head + p.height - 1), valve)
             items.append(EjectItem(t_open, duration, int(span[0]), int(span[1])))
             self._early.append(
-                _EarlyRec(x0, x1, head, True, t_open + duration, int(span[0]), int(span[1]))
+                _EarlyRec(
+                    x0, x1, head, True, t_open + duration, int(span[0]), int(span[1]), d.cls, d.conf
+                )
             )
             early_sent += 1
         self.early_sent += early_sent
@@ -600,7 +643,8 @@ class Pipeline:
         self.latency_warn_ms = float(pcfg.latency_warn_ms)
         self.queue_size = int(pcfg.queue_size)
         self.chunk_lines = int(self.cam_cfg.runtime_chunk_lines)
-        self.stitcher = ChunkStitcher(pcfg.overlap_lines)
+        # rolling：处理图只在本块处理期间使用（切图都是拷贝），不必每块整幅重拼
+        self.stitcher = ChunkStitcher(pcfg.overlap_lines, rolling=True)
 
         self._seg_lock = threading.RLock()
         self._settings: CaptureSettings = cfg.capture
@@ -888,10 +932,13 @@ class Pipeline:
         settings, bg = self._require_background()
         adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
 
+        proc: list[np.ndarray] = []
+
         def seg(image: np.ndarray) -> list[Particle]:
             # 重叠区里上一块已经处理过的矿石不再细算；空皮带时只算新来的那一块（见 CoarseCache）。
             # 背景自适应会原地改背景，粗找缓存就不能用了。
             used = self.stitcher.overlap_used
+            proc.append(image)
             parts = segment(
                 image,
                 bg,
@@ -899,6 +946,7 @@ class Pipeline:
                 skip_above=used - 1 if used > 0 else None,
                 coarse_cache=None if adapt else self._coarse_cache,
                 origin_line=self.stitcher.y_offset,
+                lazy_bottom=True,  # 还没过完的矿石只定位、不细算：它们这一块反正要留给下一块
             )
             if adapt:
                 self._adapt_background(image, bg, settings)
@@ -908,7 +956,12 @@ class Pipeline:
         particles = self.stitcher.process(frame, seg)
         t_seg = time.monotonic()
         if isinstance(self.sink, ClassifySink):
-            res = self.sink.handle(frame, particles, self.stitcher.pending)
+
+            def refine(p: Particle) -> list[Particle]:
+                x, y, w, _ = p.bbox
+                return segment_bottom_region(proc[0], bg, settings, x, x + w - 1, y)
+
+            res = self.sink.handle(frame, particles, self.stitcher.pending, refine)
         else:
             res = self.sink.handle(frame, particles)
         now = time.monotonic()
@@ -1212,6 +1265,8 @@ class Pipeline:
             d["predict_errors"] = self.sink.predict_errors
             d["early_sent"] = self.sink.early_sent
             d["early_extended"] = self.sink.early_extended
+            clf = self.sink.classifier
+            d["classifier_backend"] = str(getattr(clf, "backend", "")) if clf is not None else None
             d["line_rate_est"] = round(self.sink.line_clock.rate, 1)
             d["consecutive_predict_errors"] = self.sink.consecutive_predict_errors
         if isinstance(self.sink, CaptureSink):

@@ -77,6 +77,10 @@ class ChunkInfo:
         )
 
 
+ROLL_FACTOR = 3
+"""滚动缓冲区的行数 = "尾部 + 新块"的多少倍（见 ``ChunkStitcher(rolling=True)``）。"""
+
+
 class ChunkStitcher:
     """跨块拼接器：``push`` 拼处理图，``select`` 去重并换算全局行号，``process`` 一步到位。
 
@@ -84,9 +88,15 @@ class ChunkStitcher:
         overlap: 携带的上一块处理图尾部行数（``PipelineConfig.overlap_lines``），应 ≥ 最大矿石长度。
         max_object_lines: 预期的最大矿石长度（行）；给出且大于 ``overlap`` 时在构造时告警，
             并对高度超过它的颗粒打 ``extra["oversize"]`` 标记与告警。``None`` 表示不检查。
+        rolling: True 时处理图放在一块滚动缓冲区里：每块只拷贝新来的那几行，不再把"尾部 + 新块"整幅
+            重新拼一遍、再拷一份尾部（4096 宽、重叠 768 行时每块少拷约 19 MB，算力盒上是好几毫秒）。
+            代价：``push`` 返回的处理图是缓冲区的视图，**只保证到下一次 push 之前有效**，不能留着以后用
+            （要留就自己 ``copy()``）。运行时流水线用 True；默认 False 保持"每次返回独立数组"。
     """
 
-    def __init__(self, overlap: int, *, max_object_lines: int | None = None) -> None:
+    def __init__(
+        self, overlap: int, *, max_object_lines: int | None = None, rolling: bool = False
+    ) -> None:
         try:
             overlap = operator.index(overlap)
         except TypeError as e:
@@ -109,6 +119,10 @@ class ChunkStitcher:
                 )
         self.overlap: int = overlap
         self.max_object_lines: int | None = max_object_lines
+        self.rolling: bool = bool(rolling)
+        # 滚动缓冲区（rolling=True）：有效数据到第 _buf_end 行为止，尾部就是它前面的 keep 行
+        self._buf: np.ndarray | None = None
+        self._buf_end = 0
         self._tail: np.ndarray | None = None
         self._last: ChunkInfo | None = None
         self._overlap_used = 0
@@ -195,7 +209,12 @@ class ChunkStitcher:
         if reason is None:
             assert tail is not None  # 上面的分支保证
             used = int(tail.shape[0])
-            proc = np.concatenate((tail, img), axis=0) if used > 0 else img
+            if used <= 0:
+                proc = img
+            elif self.rolling:
+                proc = self._roll_append(tail, img)
+            else:
+                proc = np.concatenate((tail, img), axis=0)
             self._deferred_prev = self._deferred_cur
         else:
             used = 0
@@ -228,10 +247,48 @@ class ChunkStitcher:
         self._proc_h = proc_h
         keep = min(self.overlap, proc_h)
         # 只保留处理图尾部拷贝，不引用整块；overlap == 0 时为 (0, w, 3) 的空数组（仍视为“有尾部”）
-        self._tail = proc[proc_h - keep :].copy()
+        if self.rolling and used > 0:
+            self._tail = proc[proc_h - keep :]  # 已经在滚动缓冲区里，不用再拷
+        elif self.rolling:
+            self._tail = self._roll_start(proc[proc_h - keep :])
+        else:
+            self._tail = proc[proc_h - keep :].copy()
         self._last = info
         self._frames += 1
         return proc, self._y_offset
+
+    def _roll_start(self, tail: np.ndarray) -> np.ndarray:
+        """把断块后的第一段尾部放进滚动缓冲区开头，返回它在缓冲区里的视图。"""
+        keep, w = int(tail.shape[0]), int(tail.shape[1])
+        rows = ROLL_FACTOR * (self.overlap + max(keep, 1))
+        buf = self._buf
+        if buf is None or buf.shape[1] != w or buf.shape[0] < rows:
+            buf = self._buf = np.empty((rows, w, 3), np.uint8)
+        buf[:keep] = tail
+        self._buf_end = keep
+        return buf[:keep]
+
+    def _roll_append(self, tail: np.ndarray, img: np.ndarray) -> np.ndarray:
+        """把新块接到滚动缓冲区里尾部的后面，返回"尾部 + 新块"的视图（只拷贝新块）。
+
+        缓冲区写满时把尾部挪回开头再接（约每 ``ROLL_FACTOR`` 幅处理图的行数挪一次）；挪动会改写以前
+        返回的处理图，所以处理图只保证到下一次 push 之前有效。
+        """
+        used, h = int(tail.shape[0]), int(img.shape[0])
+        buf, end = self._buf, self._buf_end
+        assert buf is not None
+        if end + h > buf.shape[0]:
+            need = ROLL_FACTOR * (used + h)
+            if buf.shape[0] < need:
+                new = np.empty((need, buf.shape[1], 3), np.uint8)
+                new[:used] = tail
+                buf = self._buf = new
+            else:
+                buf[:used] = tail
+            end = used
+        buf[end : end + h] = img
+        self._buf_end = end + h
+        return buf[end - used : end + h]
 
     # ---- 去重 ----
     def _crossed_top(self, p: Particle, y_offset: int) -> tuple[bool, str]:
@@ -379,6 +436,7 @@ class ChunkStitcher:
         """清空尾部缓存、块记录与全部计数；下一块按首块处理（不计 resets / lost）。"""
         self._pending = []
         self._tail = None
+        self._buf_end = 0
         self._last = None
         self._overlap_used = 0
         self._y_offset = 0
