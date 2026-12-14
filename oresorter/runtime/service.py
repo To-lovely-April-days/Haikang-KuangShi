@@ -702,6 +702,11 @@ class RuntimeService:
                     "lead_ms_min",
                     "lead_ms_p50",
                     "lead_ms_max",
+                    "early_sent",
+                    "early_extended",
+                    "busy_wait_ms",
+                    "busy_segment_ms",
+                    "busy_classify_ms",
                 )
                 if k in st
             }

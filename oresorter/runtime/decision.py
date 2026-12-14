@@ -44,6 +44,8 @@ REASON_LOW_CONFIDENCE = "low_confidence"
 REASON_SIZE_OUT_OF_RANGE = "size_out_of_range"
 REASON_TRUNCATED = "truncated"
 REASON_NO_CLASSIFIER = "no_classifier"
+REASON_EARLY = "early"
+"""抢先吹（``valve.early_ms``）：整颗过完之前已按前半段判为吹并下发，整颗的判断不再改变它。"""
 REASONS: tuple[str, ...] = (
     REASON_BLOW,
     REASON_CLASS_NOT_SELECTED,

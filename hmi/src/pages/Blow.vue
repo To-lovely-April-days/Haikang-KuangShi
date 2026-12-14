@@ -100,6 +100,7 @@ const TIMING = [
   { key: "lead", label: "提前量", hint: "提前开阀", decimal: true },
   { key: "lag", label: "滞后量", hint: "尾部过后多吹", decimal: true },
   { key: "min_blow", label: "最短吹气", hint: "小石头至少吹这么久", decimal: true },
+  { key: "early_ms", label: "抢先吹", hint: "石头露出这么久就先判断，0=关", decimal: true },
   { key: "max_blow", label: "时长上限", hint: "单次最长，下发下位机", decimal: true },
 ];
 async function saveValve(key: string, value: number) {

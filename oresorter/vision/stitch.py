@@ -118,6 +118,8 @@ class ChunkStitcher:
         self._deferred_prev: list[_DeferredSpan] | None = None
         # 本块 select 记录的延后颗粒；None = 本块尚未 select
         self._deferred_cur: list[_DeferredSpan] | None = None
+        # 本块 select 延后的颗粒本身（还在经过相机、触到处理图底边的那些），供"抢先吹"使用
+        self._pending: list[Particle] = []
         self._frames = 0
         self._dropped = 0
         self._resets = 0
@@ -218,6 +220,7 @@ class ChunkStitcher:
                     },
                 )
         self._deferred_cur = None
+        self._pending = []
 
         self._overlap_used = used
         self._y_offset = info.line_start - used
@@ -280,6 +283,7 @@ class ChunkStitcher:
         seq = self._last.seq
         camera = self._last.camera_id
         deferred_now: list[_DeferredSpan] = []
+        pending: list[Particle] = []
         out: list[Particle] = []
         for p in particles:
             x, y, w, h = p.bbox
@@ -293,6 +297,10 @@ class ChunkStitcher:
                 p.touches_bottom = True
                 self._deferred += 1
                 deferred_now.append((x, x + w - 1, y_offset + y))
+                p.extra["seq"] = seq
+                p.extra["y_offset"] = y_offset
+                p.extra["head_line"] = y_offset + y
+                pending.append(p)
                 continue
             if y <= 0:
                 p.touches_top = True
@@ -327,9 +335,19 @@ class ChunkStitcher:
             p.extra["y_offset"] = y_offset
             out.append(p)
         self._deferred_cur = deferred_now
+        self._pending = pending
         out.sort(key=lambda q: q.trailing_line)
         self._selected += len(out)
         return out
+
+    @property
+    def pending(self) -> list[Particle]:
+        """最近一次 ``select`` 延后的颗粒：还没过完相机、触到处理图底边的矿石（只看到了前半段）。
+
+        每颗带 ``extra["head_line"]``（头部全局行号；顶到处理图顶边时是处理图首行，真实头部更早）、
+        ``extra["y_offset"]``、``extra["seq"]``；``trailing_line`` 仍为 -1。下一次 ``push`` 后失效。
+        """
+        return self._pending
 
     def process(self, frame: Frame, segment_fn: SegmentFn) -> list[Particle]:
         """``push`` → ``segment_fn(处理图)`` → ``select``，返回本块应处理的颗粒。"""
@@ -359,6 +377,7 @@ class ChunkStitcher:
 
     def reset(self) -> None:
         """清空尾部缓存、块记录与全部计数；下一块按首块处理（不计 resets / lost）。"""
+        self._pending = []
         self._tail = None
         self._last = None
         self._overlap_used = 0

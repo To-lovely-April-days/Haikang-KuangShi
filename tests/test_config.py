@@ -28,6 +28,7 @@ def test_defaults_match_docs():
         "lead": 3.0,
         "lag": 2.0,
         "min_blow": 5.0,
+        "early_ms": 0.0,
         "max_blow": 200.0,
         "test_blow": 20.0,
     }
@@ -174,6 +175,7 @@ def test_limits_shape(tmp_path: Path):
         "lead": [0, 50],
         "lag": [0, 50],
         "min_blow": [0.1, 200],
+        "early_ms": [0, 100],
         "max_blow": [1, 500],
         "test_blow": [0.1, 500],
     }

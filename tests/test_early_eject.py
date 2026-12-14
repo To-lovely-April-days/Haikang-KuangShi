@@ -1,0 +1,226 @@
+"""抢先吹（``valve.early_ms``）：矿石没过完相机就按已看到的部分先下发，整颗过完再补尾巴。"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import pytest
+
+from oresorter.camera.base import Frame
+from oresorter.config import BlowParams, CaptureSettings, ValveParams
+from oresorter.mcu.link import EjectItem
+from oresorter.runtime.decision import REASON_EARLY
+from oresorter.runtime.pipeline import EARLY_EXTEND_GAP_S, ClassifySink
+from oresorter.vision import segment as sg
+from oresorter.vision.nozzle import NozzleMap
+from oresorter.vision.stitch import ChunkStitcher
+
+RATE = 21500.0
+W = 1024
+CHUNK = 128
+CLASSES = ["A", "B", "C"]
+BLUE, RED = (0, 0, 255), (220, 30, 30)
+
+
+class _Clf:
+    """按图块高度出结果的分类器替身：``tall_only`` 时只有够高的图判为 C（模拟"前半段看不出来"）。"""
+
+    backend = "fake"
+    image_size = 32
+    classes = CLASSES
+
+    def __init__(self, cls: str = "C"):
+        self.cls = cls
+        self.calls = 0
+        self.items = 0
+
+    def predict(self, batch: np.ndarray):
+        self.calls += 1
+        self.items += batch.shape[0]
+        probs = np.full((batch.shape[0], 3), 0.05, np.float32)
+        probs[:, CLASSES.index(self.cls)] = 0.9
+        return probs, list(CLASSES)
+
+
+def _belt(stones: list[tuple[int, int, int, int]], lines: int) -> np.ndarray:
+    """``stones``：``(x0, y0, w, h)`` 的实心矩形矿石。"""
+    img = np.empty((lines, W, 3), np.uint8)
+    img[:] = BLUE
+    for x0, y0, w, h in stones:
+        cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), RED, -1)
+    return img
+
+
+def _run(
+    belt: np.ndarray, valve: ValveParams, *, clf=None, enabled: bool = True, overlap: int = 768
+):
+    """逐块喂给 拼接器 + 分选 sink，返回 ``(sink, [(块号, EjectItem)], 累计 blown, 全部 decisions)``。"""
+    clf = clf if clf is not None else _Clf()
+    st = CaptureSettings(
+        bg_mode="color", bg_color=list(BLUE), erode_px=0, dilate_px=0, min_area_px=50
+    )
+    sink = ClassifySink(
+        clf,
+        NozzleMap(0, W, 64),
+        blow=BlowParams(classes=["C"], min_confidence=100),
+        valve=lambda: valve,
+        line_rate_hz=RATE,
+        offset_x=0,
+        max_area_px=2_000_000,
+    )
+    sink.set_blow_enabled(enabled)
+    stitcher = ChunkStitcher(overlap)
+    out: list[tuple[int, EjectItem]] = []
+    blown = 0
+    decisions = []
+    for k in range(belt.shape[0] // CHUNK):
+        f = Frame(
+            seq=k,
+            line_start=k * CHUNK,
+            image=belt[k * CHUNK : (k + 1) * CHUNK],
+            ts=(k + 1) * CHUNK / RATE,
+            camera_id=1,
+        )
+        parts = stitcher.process(f, lambda im: sg.segment(im, None, st))
+        res = sink.handle(f, parts, stitcher.pending)
+        out += [(k, it) for it in res.eject]
+        blown += res.blown
+        decisions += res.decisions or []
+    return sink, out, blown, decisions
+
+
+def _t(line: int) -> float:
+    return (line + 1) / RATE
+
+
+def test_off_by_default_waits_for_whole_stone():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5)
+    assert v.early_ms == 0
+    sink, items, blown, _ = _run(belt, v)
+    assert sink.early_sent == 0 and blown == 1 and len(items) == 1
+    k, it = items[0]
+    assert k == (200 + 600) // CHUNK  # 尾部（第 799 行）所在的块之后那一块才发得出来
+    assert it.t_open == pytest.approx(_t(200) + 0.057, abs=1e-4)
+    assert it.t_open + it.duration == pytest.approx(_t(799) + 0.062, abs=1e-4)
+
+
+def test_early_sends_before_stone_finishes_then_extends_to_real_tail():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)  # 10 ms ≈ 215 行
+    sink, items, blown, decisions = _run(belt, v)
+    assert sink.early_sent == 1 and sink.early_extended == 1 and blown == 1
+    assert len(items) == 2
+    (k1, first), (k2, ext) = items
+    # 露出 215 行以上的第一块就发：第 3 块结束时看到第 200~511 行（312 行），上一块只有 184 行
+    assert k1 == 3 and k2 == (200 + 600) // CHUNK
+    assert first.t_open == pytest.approx(_t(200) + 0.057, abs=1e-4)
+    assert first.t_open + first.duration == pytest.approx(_t(511) + 0.062, abs=1e-4)
+    # 补发的尾巴：同样的喷头，紧接着前一段，吹到真实尾部
+    assert (ext.nozzle_first, ext.nozzle_last) == (first.nozzle_first, first.nozzle_last)
+    assert ext.t_open == pytest.approx(first.t_open + first.duration + EARLY_EXTEND_GAP_S, abs=1e-6)
+    assert ext.t_open + ext.duration == pytest.approx(_t(799) + 0.062, abs=1e-4)
+    assert [d.blow for d in decisions] == [True]
+    assert sink._early == []  # 对上号后记录清掉
+
+
+def test_early_single_item_when_min_blow_covers_the_stone():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=40, early_ms=10)  # 石头长 28 ms < 40 ms
+    sink, items, blown, _ = _run(belt, v)
+    assert sink.early_sent == 1 and sink.early_extended == 0 and blown == 1
+    assert len(items) == 1 and items[0][0] == 3
+    assert items[0][1].duration == pytest.approx(0.040, abs=1e-6)
+
+
+def test_short_stone_goes_through_normal_path():
+    belt = _belt([(300, 200, 80, 100)], CHUNK * 8)  # 100 行，不到 215 行
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    sink, items, blown, _ = _run(belt, v)
+    assert sink.early_sent == 0 and blown == 1 and len(items) == 1
+
+
+def test_no_duplicates_with_several_stones():
+    stones = [(100, 150, 60, 500), (400, 300, 90, 90), (700, 180, 70, 700), (850, 900, 50, 260)]
+    belt = _belt(stones, CHUNK * 16)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=8)
+    sink, items, blown, _ = _run(belt, v)
+    _, off_items, off_blown, _ = _run(belt, v.model_copy(update={"early_ms": 0.0}))
+    assert blown == off_blown == 4
+    assert sink.early_sent == 3 and len(off_items) == 4
+
+    # 每颗石头：抢先吹与不抢先吹，总的吹气区间（最早开阀 ~ 最晚关阀）一致，喷头一致
+    def cover(its):
+        d: dict[tuple[int, int], tuple[float, float]] = {}
+        for _, it in its:
+            key = (it.nozzle_first, it.nozzle_last)
+            a, b = d.get(key, (it.t_open, it.t_open + it.duration))
+            d[key] = (min(a, it.t_open), max(b, it.t_open + it.duration))
+        return d
+
+    got, want = cover(items), cover(off_items)
+    assert got.keys() == want.keys()
+    for key in want:
+        assert got[key][0] == pytest.approx(want[key][0], abs=1e-4)
+        # 关阀时刻：差不到"间隙 + 最短补发时长"（3 ms）的尾巴不补发，所以允许早这么多，但不会更晚
+        assert want[key][1] - 0.003 - 1e-4 <= got[key][1] <= want[key][1] + 1e-4
+    # 抢先吹的那三颗都比等整颗过完更早发出
+    first_chunk = {}
+    for k, it in items:
+        first_chunk.setdefault((it.nozzle_first, it.nozzle_last), k)
+    off_chunk = {(it.nozzle_first, it.nozzle_last): k for k, it in off_items}
+    assert sum(first_chunk[key] < off_chunk[key] for key in off_chunk) == 3
+
+
+def test_early_not_blown_falls_back_to_full_decision():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    sink, items, blown, _ = _run(belt, v, clf=_Clf("A"))  # A 不在吹气类别里
+    assert sink.early_sent == 0 and items == [] and blown == 0
+    assert sink._early == []
+
+
+def test_early_blow_is_not_withdrawn_by_full_decision():
+    class Flip(_Clf):
+        def predict(self, batch):  # 第一次（前半段）判 C，之后（整颗）判 A
+            self.cls = "C" if self.calls == 0 else "A"
+            return super().predict(batch)
+
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    sink, items, blown, decisions = _run(belt, v, clf=Flip())
+    assert sink.early_sent == 1 and blown == 1 and len(items) == 2
+    assert decisions[0].blow and decisions[0].reason == REASON_EARLY and decisions[0].cls == "A"
+
+
+def test_blow_disabled_means_no_early():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    sink, items, blown, _ = _run(belt, v, enabled=False)
+    assert sink.early_sent == 0 and items == [] and blown == 0
+
+
+def test_stitcher_pending_lists_stones_still_passing():
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    st = CaptureSettings(
+        bg_mode="color", bg_color=list(BLUE), erode_px=0, dilate_px=0, min_area_px=50
+    )
+    stitcher = ChunkStitcher(768)
+    seen = []
+    for k in range(12):
+        f = Frame(
+            seq=k,
+            line_start=k * CHUNK,
+            image=belt[k * CHUNK : (k + 1) * CHUNK],
+            ts=0.0,
+            camera_id=1,
+        )
+        done = stitcher.process(f, lambda im: sg.segment(im, None, st))
+        seen.append((len(done), [(p.extra["head_line"], p.height) for p in stitcher.pending]))
+    assert seen[0] == (0, [])
+    assert seen[1] == (0, [(200, 56)])
+    assert seen[3] == (0, [(200, 312)])
+    assert seen[5] == (0, [(200, 568)])
+    assert seen[6] == (1, [])  # 整颗过完：进入 select 的结果，不再 pending
+    stitcher.reset()
+    assert stitcher.pending == []

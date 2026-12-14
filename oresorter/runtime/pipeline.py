@@ -29,7 +29,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -40,7 +40,14 @@ from oresorter.config import BlowParams, CaptureSettings, ValveParams
 from oresorter.data.samples import SampleRepo, StoreError
 from oresorter.log import get_logger
 from oresorter.mcu.link import EjectItem, McuError
-from oresorter.runtime.decision import Decision, LineClock, decide_batch, eject_items_counted
+from oresorter.runtime.decision import (
+    REASON_EARLY,
+    Decision,
+    LineClock,
+    blow_window,
+    decide_batch,
+    eject_items_counted,
+)
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor_batch
@@ -61,6 +68,18 @@ BG_ADAPT_SAVE_EVERY_S = 60.0
 """背景自适应开启时，列背景多久原子保存一次。"""
 SEND_QUEUE_MAX = 64
 """发送队列最多积压的批数（一块一批）；满则丢最旧。"""
+EARLY_MIN_LINES = 32
+"""抢先吹：至少露出这么多行才判断（再少图太小，分类没有意义）。"""
+EARLY_HEAD_TOL_LINES = 16
+"""抢先吹：前后两次看到同一颗矿石时，头部行号允许的出入（分割边缘抖动）。"""
+EARLY_KEEP_LINES = 8192
+"""抢先吹记录最多保留到矿石头部离开这么多行之后（正常情况下整颗过完时就对上号删掉了）。"""
+EARLY_MAX_RECORDS = 512
+EARLY_EXTEND_GAP_S = 0.001
+"""补发的尾巴比前一段的关阀时刻晚这么久开阀：两段不重叠，下位机按"到点开、到点关"各自执行也不会
+把后一段提前关掉；1 ms 的间隙电磁阀来不及动作，气流不会断。"""
+EARLY_EXTEND_MIN_S = 0.002
+"""尾巴短于它就不补发了。"""
 LEAD_WINDOW = 200
 """喷阀指令提前量统计的滑动窗口（最近多少条指令）。"""
 ACQUIRE_POLL_S = 0.25
@@ -130,6 +149,8 @@ class SinkResult:
     """决定吹但映射不到喷头（落在起止像素外）而跳过的数量。"""
     decisions: list[Decision] | None = None
     samples_added: int = 0
+    early: int = 0
+    """本块抢先吹（矿石没过完就先下发）的条数。"""
 
 
 class ParticleSink(Protocol):
@@ -155,6 +176,21 @@ class ChunkResult:
     @property
     def decisions(self) -> list[Decision] | None:
         return self.result.decisions
+
+
+@dataclass(slots=True)
+class _EarlyRec:
+    """一颗已经做过"抢先判断"的矿石：等它整颗过完时对上号，避免重复下发。"""
+
+    x0: int
+    x1: int
+    head: int
+    """头部全局行号。"""
+    blow: bool
+    t_close: float
+    """已下发的那一段到什么时刻关阀（主机时钟，秒）；``blow=False`` 时无意义。"""
+    first: int
+    last: int
 
 
 class ClassifySink:
@@ -208,6 +244,11 @@ class ClassifySink:
         """累计推理失败块数。"""
         self.consecutive_predict_errors = 0
         """连续推理失败块数（成功一块即归零；替换分类器时归零）。"""
+        self._early: list[_EarlyRec] = []
+        self.early_sent = 0
+        """累计抢先吹条数。"""
+        self.early_extended = 0
+        """其中整颗过完后又补发了一段尾巴的条数。"""
 
     # ---- 热更新 ----
     def set_classifier(self, classifier: Classifier | None) -> Classifier | None:
@@ -259,8 +300,24 @@ class ClassifySink:
             chunks.append(np.asarray(probs, np.float32))
         return (np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]), classes
 
-    def handle(self, frame: Frame, particles: list[Particle]) -> SinkResult:
-        """分类 + 决策 + 喷阀映射；分类器不可用（正在切换/已关闭）时按 ``no_classifier`` 处理本块。"""
+    def _find_early(self, x0: int, x1: int, head: int, bottom: int) -> int | None:
+        """在抢先吹记录里找与 ``[x0, x1]`` 列区间重叠、且头部行落在 ``[head − 容差, bottom]`` 内的那条。"""
+        for k, rec in enumerate(self._early):
+            if rec.x0 <= x1 and x0 <= rec.x1 and head - EARLY_HEAD_TOL_LINES <= rec.head <= bottom:
+                return k
+        return None
+
+    def handle(
+        self, frame: Frame, particles: list[Particle], pending: Sequence[Particle] = ()
+    ) -> SinkResult:
+        """分类 + 决策 + 喷阀映射；分类器不可用（正在切换/已关闭）时按 ``no_classifier`` 处理本块。
+
+        ``pending`` 是还没过完相机的矿石（``ChunkStitcher.pending``）。``valve.early_ms > 0`` 时，其中
+        已露出 ``early_ms`` 以上的会按已看到的部分先判断一次（"抢先吹"）：判为吹就立刻下发
+        "从头部吹到目前看到的位置（不短于 ``min_blow``）"，等整颗过完再按真实尾部补发一段。
+        这样指令不必等矿石整颗过完相机，相机离喷嘴很近时才赶得上。抢先判为吹的不会被整颗的判断撤回；
+        抢先判为不吹的，整颗过完后仍按原来的流程再判一次。
+        """
         with self._lock:
             clf = self._classifier
             blow = self._blow
@@ -270,17 +327,34 @@ class ClassifySink:
             enabled = self._blow_enabled
             blow_truncated = self._blow_truncated
         self.line_clock.update(frame)  # 每块都喂，哪怕这一块没有颗粒
+        valve = self._valve()
+        line_time = self.line_clock.time_of
+        # 过期的抢先吹记录（矿石早已离开处理窗口，或断块后再也等不到整颗）
+        if self._early:
+            floor = int(frame.line_start) - EARLY_KEEP_LINES
+            self._early = [r for r in self._early if r.head >= floor][-EARLY_MAX_RECORDS:]
+        cands: list[Particle] = []
+        if enabled and clf is not None and valve.early_ms > 0:
+            early_lines = max(EARLY_MIN_LINES, int(valve.early_ms / 1000.0 * self.line_clock.rate))
+            for p in pending:
+                head = int(p.extra.get("head_line", -1))
+                if head < 0 or p.height < early_lines:
+                    continue
+                x0, x1 = p.x_range
+                if self._find_early(x0, x1, head, head + p.height - 1) is None:
+                    cands.append(p)
         n = len(particles)
-        if n == 0:
+        if n == 0 and not cands:
             return SinkResult(decisions=[])
-        decisions: list[Decision]
+        everything = [*particles, *cands]
+        all_decisions: list[Decision]
         if clf is None:
-            decisions = [Decision.no_classifier() for _ in particles]
+            all_decisions = [Decision.no_classifier() for _ in everything]
         else:
             try:
-                probs, classes = self._predict(clf, particles)
-                decisions = decide_batch(
-                    particles,
+                probs, classes = self._predict(clf, everything)
+                all_decisions = decide_batch(
+                    everything,
                     probs,
                     classes,
                     blow,
@@ -298,7 +372,59 @@ class ClassifySink:
                         "分类器推理失败，本块按未部署处理",
                         extra={"camera": frame.camera_id, "seq": frame.seq, "err": str(exc)},
                     )
-                decisions = [Decision.no_classifier() for _ in particles]
+                all_decisions = [Decision.no_classifier() for _ in everything]
+        decisions, early_decisions = all_decisions[:n], all_decisions[n:]
+
+        items: list[EjectItem] = []
+        early_sent = 0
+        # 1) 整颗过完的：抢先吹过的只补尾巴，其余走原流程
+        rest_p: list[Particle] = []
+        rest_d: list[Decision] = []
+        for k, (p, d) in enumerate(zip(particles, decisions, strict=True)):
+            rec_i = None
+            if enabled and self._early and p.trailing_line >= 0:
+                x0, x1 = p.x_range
+                tail = int(p.trailing_line)
+                rec_i = self._find_early(x0, x1, tail - p.height + 1, tail)
+            if rec_i is None:
+                rest_p.append(p)
+                rest_d.append(d)
+                continue
+            rec = self._early.pop(rec_i)
+            if not rec.blow:
+                rest_p.append(p)
+                rest_d.append(d)
+                continue
+            if not d.blow:
+                decisions[k] = Decision(True, d.cls, d.conf, REASON_EARLY)
+            t_close = line_time(tail) + valve.delay / 1000.0 + valve.lag / 1000.0
+            start = rec.t_close + EARLY_EXTEND_GAP_S
+            if t_close - start >= EARLY_EXTEND_MIN_S:
+                items.append(
+                    EjectItem(
+                        t_open=start,
+                        duration=min(t_close - start, valve.max_blow / 1000.0),
+                        nozzle_first=rec.first,
+                        nozzle_last=rec.last,
+                    )
+                )
+                self.early_extended += 1
+        # 2) 还没过完、露出够长的：按已看到的部分先判一次
+        for p, d in zip(cands, early_decisions, strict=True):
+            head = int(p.extra["head_line"])
+            x0, x1 = p.x_range
+            span = nozzle_map.global_span(x0 + offset_x, x1 + offset_x, expand) if d.blow else None
+            if span is None:
+                self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
+                continue
+            t_open, duration = blow_window(line_time(head), line_time(head + p.height - 1), valve)
+            items.append(EjectItem(t_open, duration, int(span[0]), int(span[1])))
+            self._early.append(
+                _EarlyRec(x0, x1, head, True, t_open + duration, int(span[0]), int(span[1]))
+            )
+            early_sent += 1
+        self.early_sent += early_sent
+
         per_class: Counter[str] = Counter()
         for p, d in zip(particles, decisions, strict=True):
             if d.cls:
@@ -309,13 +435,13 @@ class ClassifySink:
             p.extra["reason"] = d.reason
         if not enabled:
             return SinkResult(n_particles=n, per_class=dict(per_class), decisions=decisions)
-        items, skipped = eject_items_counted(
-            particles,
-            decisions,
+        rest_items, skipped = eject_items_counted(
+            rest_p,
+            rest_d,
             nozzle_map,
             offset_x=offset_x,
-            line_time=self.line_clock.time_of,
-            valve=self._valve(),
+            line_time=line_time,
+            valve=valve,
             expand=expand,
         )
         blown = sum(1 for d in decisions if d.blow)
@@ -323,9 +449,10 @@ class ClassifySink:
             n_particles=n,
             blown=blown,
             per_class=dict(per_class),
-            eject=items,
+            eject=[*items, *rest_items],
             skipped=skipped,
             decisions=decisions,
+            early=early_sent,
         )
 
 
@@ -526,6 +653,8 @@ class Pipeline:
         # 喷阀指令提前量（开阀时刻 − 交给串口的时刻，毫秒）：负数 = 发出时已经过了开阀时刻
         self._lead_ms: deque[float] = deque(maxlen=LEAD_WINDOW)
         self._lead_lock = threading.Lock()
+        # 有矿石的块各环节耗时（毫秒）：(收到图到开始处理, 拼接+分割, 分类+决策)
+        self._busy_ms: deque[tuple[float, float, float]] = deque(maxlen=LEAD_WINDOW)
         self._eject_late = 0
         self._eject_past_close = 0
         # 粗找结果在相邻块之间复用（只由处理线程读写）
@@ -635,6 +764,7 @@ class Pipeline:
         self._coarse_cache.reset()
         with self._lead_lock:
             self._lead_ms.clear()
+            self._busy_ms.clear()
             self._eject_late = 0
             self._eject_past_close = 0
         with self._q_cond:
@@ -774,9 +904,24 @@ class Pipeline:
                 self._adapt_background(image, bg, settings)
             return parts
 
+        t_start = time.monotonic()
         particles = self.stitcher.process(frame, seg)
-        res = self.sink.handle(frame, particles)
+        t_seg = time.monotonic()
+        if isinstance(self.sink, ClassifySink):
+            res = self.sink.handle(frame, particles, self.stitcher.pending)
+        else:
+            res = self.sink.handle(frame, particles)
         now = time.monotonic()
+        if particles or res.eject:
+            # 只记有矿石的块：空块占绝大多数，混在一起看不出有矿石时到底花了多久
+            with self._lead_lock:
+                self._busy_ms.append(
+                    (
+                        (t_start - float(frame.ts)) * 1000.0,
+                        (t_seg - t_start) * 1000.0,
+                        (now - t_seg) * 1000.0,
+                    )
+                )
         latency_ms = max(0.0, (now - float(frame.ts)) * 1000.0)
         if self.mode == "sort":
             self.ctx.stats.on_chunk(latency_ms, res.n_particles, res.blown, res.per_class or None)
@@ -994,6 +1139,7 @@ class Pipeline:
         with self._lead_lock:
             leads = sorted(self._lead_ms)
             late, past = self._eject_late, self._eject_past_close
+            busy = list(self._busy_ms)
         out: dict[str, Any] = {
             "eject_late": late,
             "eject_past_close": past,
@@ -1005,6 +1151,10 @@ class Pipeline:
             out["lead_ms_min"] = round(leads[0], 1)
             out["lead_ms_p50"] = round(leads[len(leads) // 2], 1)
             out["lead_ms_max"] = round(leads[-1], 1)
+        # 有矿石的块各环节耗时：[中位数, 最大值]，毫秒
+        for k, name in enumerate(("busy_wait_ms", "busy_segment_ms", "busy_classify_ms")):
+            vals = sorted(b[k] for b in busy)
+            out[name] = [round(vals[len(vals) // 2], 1), round(vals[-1], 1)] if vals else None
         return out
 
     # ---- 健康与统计 ----
@@ -1060,6 +1210,8 @@ class Pipeline:
         d.update(self._lead_stats())
         if isinstance(self.sink, ClassifySink):
             d["predict_errors"] = self.sink.predict_errors
+            d["early_sent"] = self.sink.early_sent
+            d["early_extended"] = self.sink.early_extended
             d["line_rate_est"] = round(self.sink.line_clock.rate, 1)
             d["consecutive_predict_errors"] = self.sink.consecutive_predict_errors
         if isinstance(self.sink, CaptureSink):
