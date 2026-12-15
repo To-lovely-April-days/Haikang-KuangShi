@@ -122,6 +122,7 @@ DEVICE_PARAM_FIELDS = (
     "height",
     "line_rate_hz",
     "trigger",
+    "wb_ratio",
 )
 
 
@@ -808,6 +809,8 @@ class RuntimeService:
                 "start_px": cam_cfg.start_px,
                 "end_px": cam_cfg.end_px,
                 "nozzle_reverse": cam_cfg.nozzle_reverse,
+                "wb_ratio": self._read_wb_ratio(cam),
+                "wb_ratio_saved": cam_cfg.wb_ratio,
                 "runtime_chunk_lines": cam_cfg.runtime_chunk_lines,
                 "nozzles": cam_cfg.nozzles,
                 "limits": camera_limits(),
@@ -815,6 +818,28 @@ class RuntimeService:
             }
         )
         return d
+
+    @staticmethod
+    def _read_wb_ratio(cam: Camera) -> list[int] | None:
+        """相机里当前的白平衡系数（读不到为 None）；读取失败不影响别的操作。"""
+        try:
+            v = cam.wb_ratio()
+        except CameraError:
+            return None
+        return None if v is None else [int(x) for x in v]
+
+    def _save_wb_ratio(self, camera_id: int, cam: Camera, patch: dict[str, Any]) -> CameraConfig:
+        """做完一次白平衡后：把相机算出的系数读出来，和 ``patch`` 一起存进配置。"""
+        ratio = self._read_wb_ratio(cam)
+        if ratio is not None:
+            patch = {**patch, "wb_ratio": ratio}
+        try:
+            applied_cfg, _ = self.ctx.config.update_camera(camera_id, patch)
+        except ConfigError:
+            # 相机读回的系数超出配置允许的范围：系数不存，其余照常保存
+            patch.pop("wb_ratio", None)
+            applied_cfg, _ = self.ctx.config.update_camera(camera_id, patch)
+        return applied_cfg
 
     @staticmethod
     def _actual_line_rate(cam: Camera) -> float | None:
@@ -865,6 +890,8 @@ class RuntimeService:
         applied_cfg, warnings = self.ctx.config.update_camera(camera_id, patch)
         warnings = list(warnings)
         device_changed = any(k in patch for k in DEVICE_PARAM_FIELDS)
+        if "wb_ratio" in patch:
+            cam.cfg = applied_cfg  # 驱动下发时从 cfg 取要写回的白平衡系数
         if device_changed:
             if cam.connected:
                 try:
@@ -884,6 +911,9 @@ class RuntimeService:
                         )
                         with contextlib.suppress(ConfigError):
                             applied_cfg, _ = self.ctx.config.update_camera(camera_id, diffs)
+                    if patch.get("awb_mode") == "once":
+                        # 这次下发里做了一次白平衡：把新系数存下来，否则下次会被旧的盖回去
+                        applied_cfg = self._save_wb_ratio(camera_id, cam, {"awb_mode": "off"})
             else:
                 warnings.append("相机离线，参数已保存，连接后生效")
             if self._pipeline_for(camera_id) is not None and any(
@@ -904,6 +934,7 @@ class RuntimeService:
                 "start_px": applied_cfg.start_px,
                 "end_px": applied_cfg.end_px,
                 "nozzle_reverse": applied_cfg.nozzle_reverse,
+                "wb_ratio_saved": applied_cfg.wb_ratio,
                 "runtime_chunk_lines": applied_cfg.runtime_chunk_lines,
             }
         )
@@ -916,9 +947,9 @@ class RuntimeService:
             cam.awb_once()
         except CameraDisconnected as exc:
             raise DeviceOffline("camera", str(exc), camera_id=camera_id) from exc
-        applied_cfg, _ = self.ctx.config.update_camera(camera_id, {"awb_mode": "off"})
+        applied_cfg = self._save_wb_ratio(camera_id, cam, {"awb_mode": "off"})
         cam.cfg = applied_cfg
-        return {"applied": True}
+        return {"applied": True, "wb_ratio": applied_cfg.wb_ratio}
 
     def nozzle_map(self, camera_id: int) -> dict[str, Any]:
         """``GET /cameras/{id}/nozzle-map``。"""

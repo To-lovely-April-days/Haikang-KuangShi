@@ -69,6 +69,19 @@ async function awbOnce() {
   if (await run(() => post(`/cameras/${cameraId.value}/awb-once`), "白平衡已完成")) await query(true);
 }
 
+// 白平衡系数：做一次白平衡后盒子会记住，相机断电重连自动写回
+const wbText = computed(() => {
+  const saved = P.value?.wb_ratio_saved;
+  const now = P.value?.wb_ratio;
+  const fmt = (v: number[]) => `红 ${v[0]} 绿 ${v[1]} 蓝 ${v[2]}`;
+  if (saved?.length === 3) {
+    const lost = now?.length === 3 && saved.some((x: number, i: number) => x !== now[i]);
+    return lost ? `已保存 ${fmt(saved)}，相机当前 ${fmt(now)}` : `已保存 ${fmt(saved)}`;
+  }
+  if (now?.length === 3) return `当前 ${fmt(now)}，还没保存，对着白纸做一次`;
+  return "对着白纸做一次";
+});
+
 const nozzle = computed(() => {
   if (!P.value) return "";
   const n = P.value.nozzles || 64;
@@ -171,7 +184,7 @@ const edgePx = computed(() => Math.min(500, Math.floor((P.value?.width ?? 4096) 
           <option value="encoder">编码器</option>
         </select>
       </label>
-      <div class="field" style="font-size: 15px"><span class="hint" style="font-size: 13px">对着白纸做一次</span><button class="btn ghost sm" :disabled="!online" @click="awbOnce">执行一次白平衡</button></div>
+      <div class="field" style="font-size: 15px"><span class="hint" style="font-size: 13px">{{ wbText }}</span><button class="btn ghost sm" :disabled="!online" @click="awbOnce">执行一次白平衡</button></div>
       <div class="field" style="font-size: 15px"><span>图像宽度</span><NumField title="图像宽度" :value="draft.width" :min="lim('width', [64, 4096])[0]" :max="lim('width', [64, 4096])[1]" @commit="(v) => (draft.width = v)" /></div>
       <div class="field" style="font-size: 15px"><span>图像高度</span><NumField title="图像高度" :value="draft.height" :min="lim('height', [64, 4096])[0]" :max="lim('height', [64, 4096])[1]" @commit="(v) => (draft.height = v)" /></div>
       <div class="field" style="justify-content: flex-end"><button class="btn" style="width: 100%" :disabled="!changed.length" @click="send">{{ changed.length ? `下发（${changed.length} 项有修改）` : "下发" }}</button></div>

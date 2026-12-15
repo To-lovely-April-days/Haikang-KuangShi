@@ -173,6 +173,10 @@ class Camera(ABC):
         """
         return None
 
+    def wb_ratio(self) -> list[int] | None:
+        """相机里当前的白平衡红 / 绿 / 蓝系数；读不到 / 不支持返回 ``None``。"""
+        return None
+
     @abstractmethod
     def set_params(self, p: CameraParams) -> CameraParams:
         """下发参数，返回相机实际接受的值（相机可能对齐步进）。"""

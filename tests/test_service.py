@@ -954,7 +954,7 @@ def test_snapshot_cameras_and_images(ctx: AppContext):
         svc.update_camera_params(1, {"exposure_us": 99999})
     with pytest.raises(ConfigError):
         svc.update_camera_params(1, {"ip": "1.2.3.4"})
-    assert svc.awb_once(1) == {"applied": True}
+    assert svc.awb_once(1) == {"applied": True, "wb_ratio": None}
     assert ctx.cfg.camera(1).awb_mode == "off" and ctx.cameras[1].get_params().awb_mode == "off"
 
     shot = svc.snapshot_image(1, height=512, max_width=400, overlay=True)

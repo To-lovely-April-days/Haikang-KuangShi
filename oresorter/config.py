@@ -260,6 +260,11 @@ class CameraConfig(StrictModel):
     runtime_chunk_lines: int = Field(512, ge=128, le=1024)
     start_px: int = Field(0, ge=0, le=MAX_SENSOR_PX)
     end_px: int = Field(MAX_SENSOR_PX, ge=0, le=MAX_SENSOR_PX)
+    wb_ratio: list[int] | None = Field(
+        None,
+        description="白平衡红 / 绿 / 蓝三个通道的系数（相机 BalanceRatio）。做一次白平衡后由后端读出保存，"
+        "awb_mode=off 时每次连接相机都写回去，相机断电也不会丢；None = 没保存过，不改相机里的值",
+    )
     nozzle_reverse: bool = Field(
         False,
         description="喷头编号方向：False = 1 号在起始像素一侧（1→N），True = 反过来（N→1）",
@@ -279,6 +284,12 @@ class CameraConfig(StrictModel):
         if self.end_px - self.start_px < self.nozzles:
             raise ValueError(
                 f"有效像素 {self.end_px - self.start_px} 少于喷头数 {self.nozzles}，无法映射"
+            )
+        if self.wb_ratio is not None and (
+            len(self.wb_ratio) != 3 or any(not 1 <= int(v) <= 65535 for v in self.wb_ratio)
+        ):
+            raise ValueError(
+                f"wb_ratio 必须是 3 个 1~65535 的整数（红 / 绿 / 蓝），收到 {self.wb_ratio}"
             )
         if self.kind == "hik" and not (self.ip or self.serial):
             raise ValueError("hik 相机必须提供 ip 或 serial")
@@ -544,6 +555,7 @@ CAMERA_EDITABLE: tuple[str, ...] = (
     "start_px",
     "end_px",
     "nozzle_reverse",
+    "wb_ratio",
     "line_rate_hz",
     "trigger",
 )

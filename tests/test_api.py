@@ -595,6 +595,8 @@ def test_cameras_params_awb_nozzle_map(client):
     assert nm["quotient"] == 14 and nm["remainder"] == 0
     assert nm["ranges"][0] == {"nozzle": 1, "px_from": 64, "px_to": 77}
     assert len(nm["ranges"]) == 64
+    # 白平衡系数：Mock 相机读不到 → 都是 None，做一次白平衡也不保存
+    assert p["wb_ratio"] is None and p["wb_ratio_saved"] is None
     # 喷阀顺序反向：同一段像素换成另一头的编号，查询接口读得回来
     assert p["nozzle_reverse"] is False and nm["reverse"] is False
     r = client.put(f"{API}/cameras/1/params", json={"nozzle_reverse": True})
@@ -620,8 +622,28 @@ def test_cameras_params_awb_nozzle_map(client):
     assert r.status_code == 404
 
     r = client.post(f"{API}/cameras/1/awb-once")
-    assert r.status_code == 200 and r.json() == {"applied": True}
+    assert r.status_code == 200 and r.json() == {"applied": True, "wb_ratio": None}
     assert ctx.cfg.camera(1).awb_mode == "off" and ctx.cameras[1].get_params().awb_mode == "off"
+    assert ctx.cfg.camera(1).wb_ratio is None
+    # 相机读得出系数时：做一次白平衡后存进配置，查询时两个值都给
+    ctx.cameras[1].wb_ratio = lambda: [1500, 1024, 2100]  # type: ignore[method-assign]
+    r = client.post(f"{API}/cameras/1/awb-once")
+    assert r.status_code == 200 and r.json()["wb_ratio"] == [1500, 1024, 2100]
+    assert ctx.cfg.camera(1).wb_ratio == [1500, 1024, 2100]
+    assert ctx.cameras[1].cfg.wb_ratio == [1500, 1024, 2100]
+    p2 = client.get(f"{API}/cameras/1/params").json()
+    assert p2["wb_ratio"] == [1500, 1024, 2100] and p2["wb_ratio_saved"] == [1500, 1024, 2100]
+    # 下发里带"一次"白平衡同样会保存新系数
+    ctx.cameras[1].wb_ratio = lambda: [1400, 1024, 2000]  # type: ignore[method-assign]
+    r = client.put(f"{API}/cameras/1/params", json={"awb_mode": "once"})
+    assert r.status_code == 200 and r.json()["applied"]["wb_ratio_saved"] == [1400, 1024, 2000]
+    assert ctx.cfg.camera(1).awb_mode == "off"
+    # 手动写系数：格式不对拒绝
+    r = client.put(f"{API}/cameras/1/params", json={"wb_ratio": [1, 2]})
+    assert r.status_code == 400
+    r = client.put(f"{API}/cameras/1/params", json={"wb_ratio": [900, 1024, 1300]})
+    assert r.status_code == 200 and ctx.cameras[1].cfg.wb_ratio == [900, 1024, 1300]
+    del ctx.cameras[1].wb_ratio  # type: ignore[attr-defined]
     r = client.post(f"{API}/cameras/9/awb-once")
     assert r.status_code == 404
 

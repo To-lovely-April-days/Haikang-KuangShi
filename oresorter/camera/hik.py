@@ -65,6 +65,9 @@ NODE_HEIGHT = "Height"  # 线阵相机：一帧包含的行数（流式时 = chu
 NODE_EXPOSURE_AUTO = "ExposureAuto"
 NODE_EXPOSURE = "ExposureTime"  # 单位 µs
 NODE_AWB = "BalanceWhiteAuto"  # Off / Once / Continuous
+NODE_WB_SELECTOR = "BalanceRatioSelector"  # Red / Green / Blue
+NODE_WB_RATIO = "BalanceRatio"  # 所选通道的白平衡系数（整数）
+WB_CHANNELS: tuple[str, ...] = ("Red", "Green", "Blue")
 NODE_LINE_RATE_ENABLE = "AcquisitionLineRateEnable"
 NODE_LINE_RATE = "AcquisitionLineRate"  # Hz
 NODE_RESULTING_LINE_RATE = "ResultingLineRate"  # Hz，只读：相机实际能达到的行频
@@ -490,6 +493,20 @@ class HikCamera(Camera):
             )
             self._params = CameraParams(**p.to_dict())
             return p
+
+    def wb_ratio(self) -> list[int] | None:
+        with self._lock:
+            if not self.connected:
+                return None
+            try:
+                out = []
+                for ch in WB_CHANNELS:
+                    self._set_enum(NODE_WB_SELECTOR, ch)
+                    out.append(self._get_int(NODE_WB_RATIO))
+                return out
+            except CameraError as exc:
+                log.info("读取白平衡系数失败", extra={"camera": self.id, "err": str(exc)})
+                return None
 
     def resulting_line_rate(self) -> float | None:
         with self._lock:
@@ -1115,7 +1132,30 @@ class HikCamera(Camera):
             self._awb_once_locked()
             return "off"
         self._set_enum(NODE_AWB, AWB_SYMBOLS.get(mode, "Off"))
+        if mode == "off":
+            self._restore_wb_ratio()
         return mode
+
+    def _restore_wb_ratio(self) -> None:
+        """把保存的白平衡系数写回相机（调用方持锁）。
+
+        相机断电后会回到它自己存的出厂值，之前"做一次白平衡"的结果就丢了，颜色随之变化；
+        所以白平衡关闭（锁定）时，每次下发参数都把保存的系数写一遍。没保存过则不动相机。
+        """
+        ratio = self.cfg.wb_ratio
+        if not ratio:
+            return
+        try:
+            for ch, v in zip(WB_CHANNELS, ratio, strict=True):
+                self._set_enum(NODE_WB_SELECTOR, ch)
+                self._set_int(NODE_WB_RATIO, int(v))
+        except CameraDisconnected:
+            raise
+        except CameraError as exc:
+            log.warning(
+                "写回白平衡系数失败，相机保持当前值",
+                extra={"camera": self.id, "wb_ratio": list(ratio), "err": str(exc)},
+            )
 
     def _awb_once_locked(self) -> None:
         """BalanceWhiteAuto=Once → 让相机采到图完成计算 → 锁定为 Off（调用方持锁）。"""

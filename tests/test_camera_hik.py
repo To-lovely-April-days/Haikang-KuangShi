@@ -206,6 +206,8 @@ def default_nodes() -> dict:
             "BayerRG8",
         ),
         "BalanceWhiteAuto": _EnumNode({"Off": 0, "Continuous": 1, "Once": 2}, "Off"),
+        "BalanceRatioSelector": _EnumNode({"Red": 0, "Green": 1, "Blue": 2}, "Red"),
+        "BalanceRatio": _IntNode(1024, 1, 16376, 1),
         "ExposureAuto": _EnumNode({"Off": 0, "Once": 1, "Continuous": 2}, "Off"),
         "TriggerSelector": _EnumNode({"FrameBurstStart": 6, "LineStart": 9}, "LineStart"),
         "TriggerMode": _EnumNode({"Off": 0, "On": 1}, "Off"),
@@ -249,6 +251,8 @@ class FakeWorld:
             },
         ]
         self.nodes = default_nodes()
+        self.wb = [1024, 1024, 1024]  # 相机里红 / 绿 / 蓝的白平衡系数
+        self.wb_once = [1500, 1024, 2100]  # 做一次白平衡后相机算出来的系数
         self.online = True
         self.enum_fail_code = MV_OK
         self.open_fail_code = MV_E_ACCESS_DENIED
@@ -412,10 +416,16 @@ class FakeMvCamera:
             return MV_E_GC_ACCESS, None
         return MV_OK, n
 
+    def _wb_channel(self) -> int:
+        return self.world.nodes["BalanceRatioSelector"].cur
+
     def MV_CC_GetIntValueEx(self, key, st):
         ret, n = self._node(key, _IntNode)
         if ret:
             return ret
+        if key == "BalanceRatio":
+            # 真相机上 BalanceRatio 读写的是 BalanceRatioSelector 选中的那个通道
+            n.cur = self.world.wb[self._wb_channel()]
         st.nCurValue, st.nMin, st.nMax, st.nInc = n.cur, n.lo, n.hi, n.inc
         return MV_OK
 
@@ -432,6 +442,8 @@ class FakeMvCamera:
         if key == "OffsetX" and v + self.world.nodes["Width"].cur > 4096:
             return MV_E_GC_RANGE
         n.cur = v
+        if key == "BalanceRatio":
+            self.world.wb[self._wb_channel()] = v
         return MV_OK
 
     def MV_CC_GetFloatValue(self, key, st):
@@ -466,6 +478,8 @@ class FakeMvCamera:
         if sym not in n.entries:
             return MV_E_GC_ARGUMENT
         n.cur = n.entries[sym]
+        if key == "BalanceWhiteAuto" and sym == "Once":
+            self.world.wb = list(self.world.wb_once)
         return MV_OK
 
     def MV_CC_GetEnumEntrySymbolic(self, key, entry):
@@ -826,6 +840,55 @@ def test_enum_failure_is_camera_error(world, cam):
     world.enum_fail_code = MV_E_NETER
     with pytest.raises(CameraError, match="0x80000206"):
         cam.open()
+
+
+def test_wb_ratio_read_and_not_touched_without_saved_value(world):
+    """没保存过系数：连接时不改相机里的白平衡，只能读出来。"""
+    world.wb = [881, 1024, 1600]
+    cam = new_cam(world, awb_mode="off")
+    cam.open()
+    assert cam.get_params().awb_mode == "off"
+    assert [c for c in world.set_calls("SetInt") if c[1] == "BalanceRatio"] == []
+    assert cam.wb_ratio() == [881, 1024, 1600]
+    assert world.wb == [881, 1024, 1600]
+    cam.close()
+
+
+def test_saved_wb_ratio_restored_after_camera_power_cycle(world):
+    """相机断电后白平衡回到出厂值：重连时把保存的系数写回去。"""
+    cam = new_cam(world, awb_mode="off", wb_ratio=[1500, 1024, 2100])
+    cam.open()
+    assert world.wb == [1500, 1024, 2100]
+    world.online = False
+    world.fire_exception(hik.MV_EXCEPTION_DEV_DISCONNECT)
+    wait_until(lambda: not cam.connected, what="掉线")
+    world.wb = [1024, 1024, 1024]  # 断电：相机里的系数丢了
+    world.online = True
+    wait_until(lambda: cam.connected, what="重连")
+    assert world.wb == [1500, 1024, 2100]
+    assert cam.wb_ratio() == [1500, 1024, 2100]
+    cam.close()
+
+
+def test_wb_once_gives_new_ratio_and_does_not_write_old_one_back(world):
+    """做一次白平衡：相机算出新系数，旧的保存值不能在这一步盖回去。"""
+    world.auto_emit = True
+    cam = new_cam(world, awb_mode="off", wb_ratio=[900, 1024, 1300])
+    cam.open()
+    assert world.wb == [900, 1024, 1300]
+    cam.awb_once()
+    assert world.wb == [1500, 1024, 2100]
+    assert cam.wb_ratio() == [1500, 1024, 2100]
+    cam.close()
+
+
+def test_wb_ratio_write_failure_only_warns(world):
+    """相机没有这个节点 / 拒绝写入：只告警，不影响连接。"""
+    del world.nodes["BalanceRatio"]
+    cam = new_cam(world, awb_mode="off", wb_ratio=[1500, 1024, 2100])
+    cam.open()
+    assert cam.connected and cam.wb_ratio() is None
+    cam.close()
 
 
 def test_open_awb_once_locks_to_off(world):
