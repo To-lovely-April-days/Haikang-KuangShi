@@ -496,3 +496,92 @@ def test_urllib_transport_roundtrip(tmp_path: Path):
     with pytest.raises(BoxError) as ei:
         client.get_json("/state", timeout=2)  # 服务已关
     assert ei.value.code == "OFFLINE"
+
+
+# --------------------------------------------------------------------------------------
+# 一键启停 / 计数汇总 / 按层复制设置
+# --------------------------------------------------------------------------------------
+
+
+def _roster(fleet: Fleet) -> TestClient:
+    m = fleet.master
+    for i, host, layer in ((1, "box1", "upper"), (2, "box2", "upper"), (9, "box9", "lower")):
+        assert (
+            m.put(f"/api/v1/fleet/boxes/{i}", json={"host": host, "layer": layer}).status_code
+            == 200
+        )
+    return m
+
+
+def test_fleet_run_all_boxes(fleet: Fleet):
+    m = _roster(fleet)
+    assert m.post("/api/v1/fleet/run", json={"action": "go", "layer": "all"}).status_code == 400
+    assert m.post("/api/v1/fleet/run", json={"action": "stop"}).status_code == 400
+
+    # 都还没调用方案：各盒子自己拒绝，原因原样带回来；连不上的也各算各的
+    r = m.post("/api/v1/fleet/run", json={"action": "start", "layer": "all"})
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    res = {b["id"]: b for b in doc["boxes"]}
+    assert (doc["ok"], doc["failed"]) == (0, 3) and sorted(res) == [1, 2, 9]
+    assert "NO_MODEL_DEPLOYED" in res[1]["reasons"] and "连不上" in res[9]["message"]
+
+    # box1 部署后：上层一起运行 → box1 跑起来，box2 仍被拒
+    b1 = fleet.boxes["box1"]
+    assert (
+        wait_job(b1, b1.post("/api/v1/models/1/deploy").json()["job_id"])["status"] == "succeeded"
+    )
+    doc = m.post("/api/v1/fleet/run", json={"action": "start", "layer": "upper"}).json()
+    res = {b["id"]: b for b in doc["boxes"]}
+    assert res[1]["ok"] and res[1]["run_state"] == "running" and not res[2]["ok"]
+    st = {s["id"]: s for s in m.get("/api/v1/fleet/status").json()}  # 启停后缓存已作废
+    assert st[1]["run_state"] == "running" and set(st[1]["stats"]) == {
+        "particles_per_min",
+        "blown_per_min",
+        "particles_total",
+        "blown_total",
+    }
+    assert st[9]["stats"] is None
+
+    doc = m.post("/api/v1/fleet/run", json={"action": "stop", "box_ids": [1]}).json()
+    assert doc["ok"] == 1 and doc["boxes"][0]["run_state"] == "stopped"
+    assert b1.get("/api/v1/state").json()["run_state"] == "stopped"
+
+
+def test_fleet_copy_settings(fleet: Fleet):
+    m = _roster(fleet)
+    b1, b2 = fleet.boxes["box1"], fleet.boxes["box2"]
+    assert (
+        b1.put("/api/v1/params/blow", json={"classes": ["A"], "min_confidence": 99}).status_code
+        == 200
+    )
+    cam = b1.get("/api/v1/cameras/1/params").json()
+    r = b1.put("/api/v1/cameras/1/params", json={"exposure_us": cam["exposure_us"] + 7})
+    assert r.status_code == 200, r.text
+    want_exp = b1.get("/api/v1/cameras/1/params").json()["exposure_us"]
+    px_before = b2.get("/api/v1/cameras/1/params").json()["start_px"]
+
+    body = {"source_box": 1, "items": ["blow", "camera"], "layer": "upper"}
+    assert m.post("/api/v1/fleet/copy", json={**body, "items": []}).status_code == 400
+    assert m.post("/api/v1/fleet/copy", json={**body, "items": ["valve"]}).status_code == 400
+    assert m.post("/api/v1/fleet/copy", json={**body, "source_box": 9}).status_code == 503
+    assert (
+        m.post("/api/v1/fleet/copy", json={**body, "box_ids": [1]}).status_code == 409
+    )  # 只有来源自己
+
+    r = m.post("/api/v1/fleet/copy", json=body)
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    assert (doc["ok"], doc["failed"]) == (1, 0) and [b["id"] for b in doc["boxes"]] == [2]
+    assert doc["settings"]["blow"]["classes"] == ["A"]
+    assert set(doc["settings"]["camera"]) == {"exposure_us", "line_rate_hz"}  # 不含白平衡
+    blow = b2.get("/api/v1/params").json()["blow"]
+    assert blow["classes"] == ["A"] and blow["min_confidence"] == 99
+    cam2 = b2.get("/api/v1/cameras/1/params").json()
+    assert cam2["exposure_us"] == want_exp and cam2["start_px"] == px_before  # 喷阀标定不动
+
+    # 只复制吹气设置到另一层；那层的盒子连不上 → 逐盒子报失败
+    doc = m.post(
+        "/api/v1/fleet/copy", json={"source_box": 1, "items": ["blow"], "layer": "lower"}
+    ).json()
+    assert (doc["ok"], doc["failed"]) == (0, 1) and "连不上" in doc["boxes"][0]["message"]

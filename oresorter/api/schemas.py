@@ -463,6 +463,39 @@ class FleetDeployIn(RequestIdBody):
     )
 
 
+class FleetRunIn(RequestIdBody):
+    action: Literal["start", "pause", "stop"]
+    layer: Literal["upper", "lower", "all"] | None = Field(
+        None, description="哪一层；all = 全部在用的盒子"
+    )
+    box_ids: list[int] | None = Field(None, description="只操作这些盒子（给了就不看 layer）")
+
+
+class FleetCopyIn(RequestIdBody):
+    source_box: int = Field(ge=1, description="以哪个盒子的设置为准")
+    items: list[Literal["blow", "camera"]] = Field(
+        description="blow = 吹气设置；camera = 相机曝光与行频（不含白平衡）"
+    )
+    layer: Literal["upper", "lower"] | None = None
+    box_ids: list[int] | None = None
+
+
+class FleetBoxResultOut(_Out):
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    ok: bool
+    message: str
+
+
+class FleetBatchOut(_Out):
+    model_config = ConfigDict(extra="allow")
+
+    ok: int
+    failed: int
+    boxes: list[FleetBoxResultOut]
+
+
 class FleetDeployStartedOut(_Out):
     job_id: str
     targets: list[int]

@@ -1189,6 +1189,127 @@
         "title": "FaultOut",
         "type": "object"
       },
+      "FleetBatchOut": {
+        "additionalProperties": true,
+        "properties": {
+          "boxes": {
+            "items": {
+              "$ref": "#/components/schemas/FleetBoxResultOut"
+            },
+            "title": "Boxes",
+            "type": "array"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "failed",
+          "boxes"
+        ],
+        "title": "FleetBatchOut",
+        "type": "object"
+      },
+      "FleetBoxResultOut": {
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "ok",
+          "message"
+        ],
+        "title": "FleetBoxResultOut",
+        "type": "object"
+      },
+      "FleetCopyIn": {
+        "additionalProperties": false,
+        "properties": {
+          "box_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Box Ids"
+          },
+          "items": {
+            "description": "blow = 吹气设置；camera = 相机曝光与行频（不含白平衡）",
+            "items": {
+              "enum": [
+                "blow",
+                "camera"
+              ],
+              "type": "string"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "enum": [
+                  "upper",
+                  "lower"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "source_box": {
+            "description": "以哪个盒子的设置为准",
+            "minimum": 1.0,
+            "title": "Source Box",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_box",
+          "items"
+        ],
+        "title": "FleetCopyIn",
+        "type": "object"
+      },
       "FleetDeployIn": {
         "additionalProperties": false,
         "properties": {
@@ -1327,6 +1448,69 @@
           "layers"
         ],
         "title": "FleetOut",
+        "type": "object"
+      },
+      "FleetRunIn": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "pause",
+              "stop"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "box_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "只操作这些盒子（给了就不看 layer）",
+            "title": "Box Ids"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "enum": [
+                  "upper",
+                  "lower",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "哪一层；all = 全部在用的盒子",
+            "title": "Layer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "FleetRunIn",
         "type": "object"
       },
       "HealthOut": {
@@ -3444,6 +3628,37 @@
         ]
       }
     },
+    "/api/v1/fleet/copy": {
+      "post": {
+        "operationId": "fleet_copy_api_v1_fleet_copy_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetCopyIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetBatchOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fleet Copy",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
     "/api/v1/fleet/deploy": {
       "get": {
         "operationId": "fleet_deploy_progress_api_v1_fleet_deploy_get",
@@ -3498,6 +3713,37 @@
           }
         },
         "summary": "Fleet Deploy",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/run": {
+      "post": {
+        "operationId": "fleet_run_api_v1_fleet_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetRunIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetBatchOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fleet Run",
         "tags": [
           "fleet"
         ]

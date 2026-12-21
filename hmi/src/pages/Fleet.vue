@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 盒子管理（只在总控上出现）：12 个盒子的地址、所在层、在线状态；把某个盒子上训练好的模型部署到一层。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { get, post, put } from "../api";
+import { REASON_TEXT, get, post, put } from "../api";
 import { S, jobDone, refreshFleet, refreshFleetStatus } from "../store";
 import { confirm, run, toast } from "../ui";
 
@@ -124,6 +124,90 @@ async function deploy() {
   pollProgress();
 }
 const stageChip = (b: any) => (b.ok === true ? "ok" : b.ok === false ? "bad" : "info");
+
+// ---- 右侧三个分页：运行 / 模型 / 设置 ----
+const tab = ref<"run" | "model" | "copy">("run");
+const TABS = [
+  { key: "run", label: "运行" },
+  { key: "model", label: "模型" },
+  { key: "copy", label: "设置" },
+] as const;
+type Scope = "all" | "upper" | "lower";
+const SCOPE_TEXT: Record<Scope, string> = { all: "全部", upper: "上层", lower: "下层" };
+const scopeCount = (s: Scope) => (s === "all" ? usable.value.filter((b) => b.layer !== "none").length : layerCount(s));
+/** 盒子返回的"不能运行的原因"换成操作员看得懂的话。 */
+const resultText = (b: any) => {
+  const known = (b.reasons ?? []).map((r: string) => REASON_TEXT[r]).filter(Boolean);
+  return known.length ? known.join("；") : b.message;
+};
+
+// ---- 一键启停 + 计数汇总 ----
+const runScope = ref<Scope>("all");
+const runBusy = ref("");
+const runResult = ref<any | null>(null);
+const ACTION_TEXT: Record<string, string> = { start: "运行", pause: "暂停", stop: "停止" };
+async function runAll(action: "start" | "pause" | "stop") {
+  if (runBusy.value || !scopeCount(runScope.value)) return;
+  const who = `${SCOPE_TEXT[runScope.value]} ${scopeCount(runScope.value)} 个盒子`;
+  if (action !== "pause" && !(await confirm(`一起${ACTION_TEXT[action]}`, `让${who}一起${ACTION_TEXT[action]}吗？`, { okText: ACTION_TEXT[action] }))) return;
+  runBusy.value = action;
+  const r = await run(() => post("/fleet/run", { action, layer: runScope.value }));
+  runBusy.value = "";
+  if (!r) return;
+  runResult.value = r;
+  toast(r.failed ? `${ACTION_TEXT[action]}：${r.ok} 个成功，${r.failed} 个没成功` : `${who}已${ACTION_TEXT[action]}`, r.failed ? "warn" : "ok", 5000);
+  refreshFleetStatus(true).catch(() => {});
+}
+const layerStats = computed(() =>
+  (["upper", "lower"] as const).map((key) => {
+    const ids = new Set(usable.value.filter((b) => b.layer === key).map((b) => b.id));
+    const rows = S.fleetStatus.filter((s) => ids.has(s.id) && s.online);
+    const sum = (k: string) => rows.reduce((a, s) => a + (s.stats?.[k] ?? 0), 0);
+    return {
+      key,
+      label: LAYER_TEXT[key],
+      boxes: ids.size,
+      running: rows.filter((s) => s.run_state === "running").length,
+      particles: sum("particles_per_min"),
+      blown: sum("blown_per_min"),
+      total: sum("particles_total"),
+      blownTotal: sum("blown_total"),
+    };
+  }),
+);
+
+// ---- 按层复制设置 ----
+const copySource = ref<number | null>(null);
+const copyBlow = ref(true);
+const copyCamera = ref(false);
+const copyLayer = ref<"upper" | "lower">("upper");
+const copyBusy = ref(false);
+const copyResult = ref<any | null>(null);
+watch(copySource, (id) => {
+  const b = boxes.value.find((x) => x.id === id);
+  if (b && (b.layer === "upper" || b.layer === "lower")) copyLayer.value = b.layer;
+});
+const copyTargets = computed(() => usable.value.filter((b) => b.layer === copyLayer.value && b.id !== copySource.value).length);
+const canCopy = computed(() => !copyBusy.value && copySource.value != null && (copyBlow.value || copyCamera.value) && copyTargets.value > 0);
+const copyHint = computed(() => {
+  if (copySource.value == null) return "选一个已经调好的盒子，把它的设置复制给同一层的其它盒子。";
+  if (!copyBlow.value && !copyCamera.value) return "至少勾一项。";
+  if (!copyTargets.value) return `${LAYER_TEXT[copyLayer.value]}除了它没有别的盒子。`;
+  return `会改${LAYER_TEXT[copyLayer.value]}的另外 ${copyTargets.value} 个盒子。喷阀标定、吹气延时、白平衡不会动。`;
+});
+async function copySettings() {
+  if (!canCopy.value) return;
+  const items = [copyBlow.value && "blow", copyCamera.value && "camera"].filter(Boolean) as string[];
+  const names = [copyBlow.value && "吹气设置", copyCamera.value && "相机曝光和行频"].filter(Boolean).join("、");
+  const text = `把 ${copySource.value} 号盒子的${names}复制到${LAYER_TEXT[copyLayer.value]}的另外 ${copyTargets.value} 个盒子吗？\n这些盒子上原来的这几项设置会被覆盖。`;
+  if (!(await confirm("复制设置", text, { okText: "复制" }))) return;
+  copyBusy.value = true;
+  const r = await run(() => post("/fleet/copy", { source_box: copySource.value, items, layer: copyLayer.value }));
+  copyBusy.value = false;
+  if (!r) return;
+  copyResult.value = r;
+  toast(r.failed ? `复制结束：${r.ok} 个成功，${r.failed} 个失败` : "已复制到全部盒子", r.failed ? "warn" : "ok", 5000);
+}
 </script>
 
 <template>
@@ -166,44 +250,109 @@ const stageChip = (b: any) => (b.ok === true ? "ok" : b.ok === false ? "bad" : "
     </section>
 
     <section class="panel" style="display: flex; flex-direction: column; gap: 12px; min-height: 0">
-      <h2 class="ptitle">按层部署模型</h2>
-      <label class="fleet-f">
-        模型在哪个盒子上
-        <select v-model="sourceId" class="sel" :disabled="!!jobId">
-          <option :value="null" disabled>请选择</option>
-          <option v-for="b in usable" :key="b.id" :value="b.id">{{ b.id }} 号盒子（{{ LAYER_TEXT[b.layer] }}）</option>
-        </select>
-      </label>
-      <label class="fleet-f">
-        模型
-        <select v-model="modelId" class="sel" :disabled="!!jobId || !sourceModels.length">
-          <option :value="null" disabled>{{ sourceModels.length ? "请选择" : "—" }}</option>
-          <option v-for="m in sourceModels" :key="m.id" :value="m.id" :disabled="!m.trained_at">{{ m.id }}　{{ m.name }}{{ m.trained_at ? (m.deployed ? "（使用中）" : "") : "（未训练）" }}</option>
-        </select>
-      </label>
-      <div class="fleet-f">
-        部署到
-        <div style="display: flex; gap: 8px">
-          <button class="btn" style="flex: 1" :class="{ ghost: layer !== 'upper' }" :aria-pressed="layer === 'upper'" :disabled="!!jobId" @click="layer = 'upper'">上层（{{ layerCount("upper") }}）</button>
-          <button class="btn" style="flex: 1" :class="{ ghost: layer !== 'lower' }" :aria-pressed="layer === 'lower'" :disabled="!!jobId" @click="layer = 'lower'">下层（{{ layerCount("lower") }}）</button>
-        </div>
+      <div class="tabs" role="tablist" style="flex-wrap: nowrap">
+        <button v-for="t in TABS" :key="t.key" class="tab fleet-tab" :class="{ on: tab === t.key }" role="tab" :aria-selected="tab === t.key" @click="tab = t.key">{{ t.label }}</button>
       </div>
-      <p class="hint" style="margin: 0; font-size: 13px">{{ deployHint }}</p>
-      <button class="btn" :disabled="!canDeploy" @click="deploy">{{ jobId ? "正在部署…" : "部署" }}</button>
 
-      <div v-if="job" style="display: flex; flex-direction: column; gap: 6px">
-        <div style="display: flex; justify-content: space-between; font-size: 13px"><span>{{ job.stage }}</span><span>{{ Math.round((job.progress ?? 0) * 100) }}%</span></div>
-        <div class="bar"><i :style="{ width: Math.round((job.progress ?? 0) * 100) + '%' }"></i></div>
-      </div>
-      <div v-if="progress" style="display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow: auto; border-top: 1px solid #e1e4e8; padding-top: 8px">
-        <div class="hint" style="font-size: 13px">{{ progress.finished_at ? "上一次部署" : "本次部署" }}：{{ progress.source_box }} 号盒子的 {{ progress.model_id }} 号模型</div>
-        <div v-for="b in progress.boxes" :key="b.id" style="font-size: 13px">
-          <div style="display: flex; justify-content: space-between; gap: 8px">
-            <span>{{ b.id }} 号盒子</span><span class="chip" :class="stageChip(b)" style="font-size: 13px">{{ b.message }}</span>
+      <template v-if="tab === 'run'">
+        <div class="fleet-f">
+          对哪些盒子
+          <div style="display: flex; gap: 6px">
+            <button v-for="s in (['all', 'upper', 'lower'] as const)" :key="s" class="btn fleet-scope" :class="{ ghost: runScope !== s }" :aria-pressed="runScope === s" :disabled="!!runBusy" @click="runScope = s">{{ SCOPE_TEXT[s] }}（{{ scopeCount(s) }}）</button>
           </div>
-          <div v-for="(w, i) in b.warnings" :key="i" style="color: #6b4200">{{ w }}</div>
         </div>
-      </div>
+        <div style="display: flex; gap: 6px">
+          <button class="btn" style="flex: 1" :disabled="!!runBusy || !scopeCount(runScope)" @click="runAll('start')">运行</button>
+          <button class="btn ghost" style="flex: 1" :disabled="!!runBusy || !scopeCount(runScope)" @click="runAll('pause')">暂停</button>
+          <button class="btn ghost" style="flex: 1" :disabled="!!runBusy || !scopeCount(runScope)" @click="runAll('stop')">停止</button>
+        </div>
+        <table class="tbl fleet-stat">
+          <thead><tr><th></th><th>运行中</th><th>颗粒/分</th><th>吹出/分</th></tr></thead>
+          <tbody>
+            <tr v-for="l in layerStats" :key="l.key" :title="`累计颗粒 ${l.total}，累计吹出 ${l.blownTotal}`">
+              <td style="font-weight: 700">{{ l.label }}</td><td>{{ l.running }} / {{ l.boxes }}</td><td>{{ l.particles }}</td><td>{{ l.blown }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="runResult" class="fleet-res">
+          <div class="hint" style="font-size: 13px">上一次“{{ ACTION_TEXT[runResult.action] }}”的结果</div>
+          <div v-for="b in runResult.boxes" :key="b.id" class="fleet-res-row">
+            <span>{{ b.id }} 号</span><span :class="b.ok ? 'fleet-ok' : 'fleet-bad'">{{ b.ok ? "完成" : resultText(b) }}</span>
+          </div>
+        </div>
+        <p v-else class="hint" style="margin: 0; font-size: 13px">各盒子各自判断能不能运行；不能运行的会在这里说明原因。</p>
+      </template>
+
+      <template v-else-if="tab === 'model'">
+        <label class="fleet-f">
+          模型在哪个盒子上
+          <select v-model="sourceId" class="sel" :disabled="!!jobId">
+            <option :value="null" disabled>请选择</option>
+            <option v-for="b in usable" :key="b.id" :value="b.id">{{ b.id }} 号盒子（{{ LAYER_TEXT[b.layer] }}）</option>
+          </select>
+        </label>
+        <label class="fleet-f">
+          模型
+          <select v-model="modelId" class="sel" :disabled="!!jobId || !sourceModels.length">
+            <option :value="null" disabled>{{ sourceModels.length ? "请选择" : "—" }}</option>
+            <option v-for="m in sourceModels" :key="m.id" :value="m.id" :disabled="!m.trained_at">{{ m.id }}　{{ m.name }}{{ m.trained_at ? (m.deployed ? "（使用中）" : "") : "（未训练）" }}</option>
+          </select>
+        </label>
+        <div class="fleet-f">
+          部署到
+          <div style="display: flex; gap: 8px">
+            <button class="btn" style="flex: 1" :class="{ ghost: layer !== 'upper' }" :aria-pressed="layer === 'upper'" :disabled="!!jobId" @click="layer = 'upper'">上层（{{ layerCount("upper") }}）</button>
+            <button class="btn" style="flex: 1" :class="{ ghost: layer !== 'lower' }" :aria-pressed="layer === 'lower'" :disabled="!!jobId" @click="layer = 'lower'">下层（{{ layerCount("lower") }}）</button>
+          </div>
+        </div>
+        <p class="hint" style="margin: 0; font-size: 13px">{{ deployHint }}</p>
+        <button class="btn" :disabled="!canDeploy" @click="deploy">{{ jobId ? "正在部署…" : "部署" }}</button>
+
+        <div v-if="job" style="display: flex; flex-direction: column; gap: 6px">
+          <div style="display: flex; justify-content: space-between; font-size: 13px"><span>{{ job.stage }}</span><span>{{ Math.round((job.progress ?? 0) * 100) }}%</span></div>
+          <div class="bar"><i :style="{ width: Math.round((job.progress ?? 0) * 100) + '%' }"></i></div>
+        </div>
+        <div v-if="progress" style="display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow: auto; border-top: 1px solid #e1e4e8; padding-top: 8px">
+          <div class="hint" style="font-size: 13px">{{ progress.finished_at ? "上一次部署" : "本次部署" }}：{{ progress.source_box }} 号盒子的 {{ progress.model_id }} 号模型</div>
+          <div v-for="b in progress.boxes" :key="b.id" style="font-size: 13px">
+            <div style="display: flex; justify-content: space-between; gap: 8px">
+              <span>{{ b.id }} 号盒子</span><span class="chip" :class="stageChip(b)" style="font-size: 13px">{{ b.message }}</span>
+            </div>
+            <div v-for="(w, i) in b.warnings" :key="i" style="color: #6b4200">{{ w }}</div>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <label class="fleet-f">
+          以哪个盒子为准
+          <select v-model="copySource" class="sel" :disabled="copyBusy">
+            <option :value="null" disabled>请选择</option>
+            <option v-for="b in usable" :key="b.id" :value="b.id">{{ b.id }} 号盒子（{{ LAYER_TEXT[b.layer] }}）</option>
+          </select>
+        </label>
+        <div class="fleet-f">
+          复制哪些设置
+          <label class="fleet-ck"><input v-model="copyBlow" type="checkbox" class="check" :disabled="copyBusy" /> 吹气设置（吹哪几类、置信度、粒度）</label>
+          <label class="fleet-ck"><input v-model="copyCamera" type="checkbox" class="check" :disabled="copyBusy" /> 相机曝光和行频</label>
+        </div>
+        <div class="fleet-f">
+          复制到
+          <div style="display: flex; gap: 8px">
+            <button class="btn" style="flex: 1" :class="{ ghost: copyLayer !== 'upper' }" :aria-pressed="copyLayer === 'upper'" :disabled="copyBusy" @click="copyLayer = 'upper'">上层</button>
+            <button class="btn" style="flex: 1" :class="{ ghost: copyLayer !== 'lower' }" :aria-pressed="copyLayer === 'lower'" :disabled="copyBusy" @click="copyLayer = 'lower'">下层</button>
+          </div>
+        </div>
+        <p class="hint" style="margin: 0; font-size: 13px">{{ copyHint }}</p>
+        <button class="btn" :disabled="!canCopy" @click="copySettings">{{ copyBusy ? "正在复制…" : "复制" }}</button>
+        <div v-if="copyResult" class="fleet-res">
+          <div class="hint" style="font-size: 13px">上一次复制：以 {{ copyResult.source_box }} 号盒子为准</div>
+          <div v-for="b in copyResult.boxes" :key="b.id">
+            <div class="fleet-res-row"><span>{{ b.id }} 号</span><span :class="b.ok ? 'fleet-ok' : 'fleet-bad'">{{ b.message }}</span></div>
+            <div v-for="(w, i) in b.warnings" :key="i" style="font-size: 13px; color: #6b4200">{{ w }}</div>
+          </div>
+        </div>
+      </template>
     </section>
   </main>
 </template>
@@ -233,6 +382,59 @@ const stageChip = (b: any) => (b.ok === true ? "ok" : b.ok === false ? "bad" : "
   min-height: 34px;
   padding: 0 9px;
   font-size: 14px;
+}
+.fleet-tab {
+  flex: 1;
+  min-width: 0;
+}
+.fleet-scope {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: 14px;
+}
+.fleet-stat td,
+.fleet-stat th {
+  height: 34px;
+  padding: 0 6px;
+  font-size: 14px;
+}
+.fleet-res {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow: auto;
+  border-top: 1px solid #e1e4e8;
+  padding-top: 8px;
+}
+.fleet-res-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.fleet-res-row > span:first-child {
+  white-space: nowrap;
+}
+.fleet-res-row > span:last-child {
+  text-align: right;
+}
+.fleet-ok {
+  color: #14532d;
+  font-weight: 600;
+}
+.fleet-bad {
+  color: #8c1d14;
+  font-weight: 600;
+}
+.fleet-ck {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 14px;
+  color: #1f2329;
 }
 .fleet-f {
   display: flex;

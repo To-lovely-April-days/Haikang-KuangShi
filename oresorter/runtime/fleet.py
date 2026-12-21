@@ -47,17 +47,34 @@ FLEET_EXPORT_DIR = "exports"
 FLEET_BUNDLES_KEPT = 2
 _CHUNK = 1024 * 1024
 
+STATS_KEYS = ("particles_per_min", "blown_per_min", "particles_total", "blown_total")
+"""汇总到总控的计数（取自各盒子 ``GET /state`` 的 ``stats``）。"""
+RUN_ACTIONS = ("start", "pause", "stop")
+COPY_ITEMS = ("blow", "camera")
+CAMERA_COPY_FIELDS = ("exposure_us", "line_rate_hz")
+"""按层统一的相机成像参数。白平衡系数不复制：每台相机和光源都有个体差异，要各自对着白纸做。"""
+RUN_TIMEOUT_S = 15.0
+"""一键启停时等一个盒子答复的上限（开始运行要下发下位机、建流水线，比查状态慢）。"""
+
 LAYER_NAMES = {"upper": "上层", "lower": "下层", "none": "未用"}
 
 
 class BoxError(Exception):
     """访问某个盒子失败。``code``：``OFFLINE``（连不上 / 超时）或盒子返回的错误码。"""
 
-    def __init__(self, code: str, message: str, *, status: int | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status: int | None = None,
+        detail: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.detail = detail or {}
 
 
 class Transport(Protocol):
@@ -149,13 +166,16 @@ class BoxClient:
         if 200 <= status < 300:
             return body
         code, message = "INTERNAL", f"盒子返回 {status}"
+        detail: dict[str, Any] = {}
         try:
             err = json.loads(body.decode("utf-8")).get("error") or {}
             code = str(err.get("code") or code)
             message = str(err.get("message") or message)
+            if isinstance(err.get("detail"), dict):
+                detail = err["detail"]
         except (ValueError, AttributeError, UnicodeDecodeError):
             pass
-        raise BoxError(code, message, status=status)
+        raise BoxError(code, message, status=status, detail=detail)
 
     def get_json(self, path: str, *, timeout: float) -> Any:
         body = self._call("GET", path, timeout=timeout)
@@ -178,6 +198,16 @@ class BoxClient:
             timeout=timeout,
             params=params,
             body=json.dumps(payload or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        return json.loads(body.decode("utf-8")) if body else None
+
+    def put_json(self, path: str, payload: dict[str, Any], *, timeout: float) -> Any:
+        body = self._call(
+            "PUT",
+            path,
+            timeout=timeout,
+            body=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         return json.loads(body.decode("utf-8")) if body else None
@@ -290,6 +320,7 @@ class FleetService:
             "version": None,
             "faults": [],
             "model": None,
+            "stats": None,
         }
         if not box.host:
             return doc
@@ -302,6 +333,7 @@ class FleetService:
                 run_state=state.get("run_state"),
                 version=state.get("version"),
                 faults=[f.get("code") for f in state.get("faults") or [] if isinstance(f, dict)],
+                stats={k: (state.get("stats") or {}).get(k, 0) for k in STATS_KEYS},
             )
             if state.get("deployed_model_id") is not None:
                 cur = client.get_json("/models/current", timeout=timeout)
@@ -354,13 +386,144 @@ class FleetService:
             ) from e
         return [m for m in models if isinstance(m, dict) and m.get("created_at")]
 
+    # ------------------------------------------------------------------ 一键启停 / 按层复制设置
+    def _each(
+        self, boxes: Sequence[BoxConfig], fn: Callable[[BoxClient, BoxConfig], dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """对一批盒子并行执行一个动作，逐盒子给出 ``{"id", "ok", "message", ...}``；一个失败不影响其它。"""
+
+        def one(box: BoxConfig) -> dict[str, Any]:
+            try:
+                client = self._client(box)
+                # 先探一下在不在线：连不上的盒子几秒内就报，不用等满动作本身的超时
+                client.get_json("/health", timeout=self.cfg.request_timeout_s)
+                return {"id": box.id, "ok": True, "message": "完成", **fn(client, box)}
+            except BoxError as e:
+                hint = "（该盒子程序太旧，请先升级）" if e.status in (404, 405) else ""
+                out: dict[str, Any] = {"id": box.id, "ok": False, "message": e.message + hint}
+                if isinstance(e.detail.get("reasons"), list):
+                    out["reasons"] = e.detail["reasons"]
+                return out
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                return {"id": box.id, "ok": False, "message": f"盒子返回异常: {e}"}
+
+        results = self._map(one, list(boxes))
+        with self._lock:
+            self._status_cache = None
+        return results
+
+    def run(
+        self, action: str, *, layer: str | None = None, box_ids: Sequence[int] | None = None
+    ) -> dict[str, Any]:
+        """``POST /fleet/run``：让一层（或全部 / 指定）盒子一起运行、暂停或停止。
+
+        各盒子各自成败；不能运行的盒子把原因（``reasons``，同 docs/03 §4）带回来。
+        """
+        self._require_master()
+        if action not in RUN_ACTIONS:
+            raise ApiError("VALIDATION", f"action 只能是 {list(RUN_ACTIONS)}", {"action": action})
+        targets = self._targets(layer, box_ids, allow_all=True)
+
+        def fn(client: BoxClient, box: BoxConfig) -> dict[str, Any]:
+            out = client.post_json(f"/run/{action}", timeout=RUN_TIMEOUT_S) or {}
+            doc: dict[str, Any] = {"run_state": out.get("run_state")}
+            if out.get("mcu_ack") is False:
+                doc["message"] = "已执行，但下位机没有确认"
+            return doc
+
+        results = self._each(targets, fn)
+        ok = sum(1 for r in results if r["ok"])
+        log.info("一键启停", extra={"action": action, "ok": ok, "failed": len(results) - ok})
+        return {"action": action, "ok": ok, "failed": len(results) - ok, "boxes": results}
+
+    def copy_settings(
+        self,
+        source_box: int,
+        items: Sequence[str],
+        *,
+        layer: str | None = None,
+        box_ids: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """``POST /fleet/copy``：把来源盒子的设置复制到一层（或指定）的其它盒子。
+
+        ``items``：``blow`` = 吹哪几类、最低置信度、粒度范围；``camera`` = 相机曝光与行频（不含白平衡）。
+        喷阀标定、吹气延时等跟着盒子走的参数不在其中。来源盒子自己不动。
+        """
+        self._require_master()
+        source = self._configured(source_box)
+        wanted = [i for i in dict.fromkeys(items) if i in COPY_ITEMS]
+        if not wanted or len(wanted) != len(set(items)):
+            raise ApiError(
+                "VALIDATION", f"items 只能是 {list(COPY_ITEMS)} 且不能为空", {"items": list(items)}
+            )
+        targets = [b for b in self._targets(layer, box_ids) if b.id != source.id]
+        if not targets:
+            raise ApiError("CONFLICT", "这一层除了来源盒子没有别的盒子", {"layer": layer})
+        timeout = self.cfg.request_timeout_s
+        src = self._client(source)
+        settings: dict[str, Any] = {}
+        try:
+            if "blow" in wanted:
+                settings["blow"] = dict(src.get_json("/params", timeout=timeout)["blow"])
+            if "camera" in wanted:
+                cams = src.get_json("/cameras", timeout=timeout)
+                doc = src.get_json(f"/cameras/{cams[0]['id']}/params", timeout=timeout)
+                settings["camera"] = {k: doc[k] for k in CAMERA_COPY_FIELDS}
+        except BoxError as e:
+            raise ApiError(
+                "DEVICE_OFFLINE" if e.code in ("OFFLINE", "DEVICE_OFFLINE") else "CONFLICT",
+                f"读取 {source.id} 号盒子的设置失败：{e.message}",
+                {"box_id": source.id, "device": f"box{source.id}"},
+            ) from e
+        except (KeyError, IndexError, TypeError) as e:
+            raise ApiError(
+                "INTERNAL", f"{source.id} 号盒子返回的设置不完整: {e}", {"box_id": source.id}
+            ) from e
+
+        def fn(client: BoxClient, box: BoxConfig) -> dict[str, Any]:
+            warnings: list[str] = []
+            if "blow" in settings:
+                out = client.put_json("/params/blow", settings["blow"], timeout=timeout) or {}
+                warnings += list(out.get("warnings") or [])
+            if "camera" in settings:
+                cams = client.get_json("/cameras", timeout=timeout)
+                out = (
+                    client.put_json(
+                        f"/cameras/{cams[0]['id']}/params",
+                        settings["camera"],
+                        timeout=RUN_TIMEOUT_S,
+                    )
+                    or {}
+                )
+                warnings += list(out.get("warnings") or [])
+            return {"message": "已复制", "warnings": warnings}
+
+        results = self._each(targets, fn)
+        ok = sum(1 for r in results if r["ok"])
+        log.info("按层复制设置", extra={"source": source.id, "items": wanted, "ok": ok})
+        return {
+            "source_box": source.id,
+            "items": wanted,
+            "settings": settings,
+            "ok": ok,
+            "failed": len(results) - ok,
+            "boxes": results,
+        }
+
     # ------------------------------------------------------------------ 按层部署
-    def _targets(self, layer: str | None, box_ids: Sequence[int] | None) -> list[BoxConfig]:
+    def _targets(
+        self, layer: str | None, box_ids: Sequence[int] | None, *, allow_all: bool = False
+    ) -> list[BoxConfig]:
         cfg = self.cfg
         if box_ids:
             return [self._configured(int(i)) for i in dict.fromkeys(box_ids)]
+        if allow_all and layer == "all":
+            boxes = [b for b in cfg.boxes if b.layer != "none" and b.host]
+            if not boxes:
+                raise ApiError("CONFLICT", "还没有盒子，请先在盒子管理里设置", {"layer": layer})
+            return boxes
         if layer not in ("upper", "lower"):
-            raise ApiError("VALIDATION", "要选部署到上层还是下层", {"layer": layer})
+            raise ApiError("VALIDATION", "要选上层还是下层", {"layer": layer})
         boxes = [b for b in cfg.boxes if b.layer == layer and b.host]
         if not boxes:
             raise ApiError(

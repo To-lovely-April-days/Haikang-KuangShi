@@ -11,9 +11,12 @@ from oresorter.api.schemas import (
     BoxOut,
     BoxPatchIn,
     BoxStatusOut,
+    FleetBatchOut,
+    FleetCopyIn,
     FleetDeployIn,
     FleetDeployStartedOut,
     FleetOut,
+    FleetRunIn,
     ModelOut,
 )
 
@@ -45,6 +48,20 @@ def fleet_status(
 def box_models(box_id: int, request: Request) -> list[dict[str, Any]]:
     """某个盒子上已创建的模型；盒子连不上 → 503。"""
     return get_ctx(request).fleet.box_models(box_id)
+
+
+@router.post("/fleet/run", response_model=FleetBatchOut)
+def fleet_run(request: Request, body: FleetRunIn) -> dict[str, Any]:
+    """让一层（或全部 / 指定）盒子一起运行、暂停或停止；逐盒子返回结果。"""
+    return get_ctx(request).fleet.run(body.action, layer=body.layer, box_ids=body.box_ids)
+
+
+@router.post("/fleet/copy", response_model=FleetBatchOut)
+def fleet_copy(request: Request, body: FleetCopyIn) -> dict[str, Any]:
+    """把来源盒子的吹气设置 / 相机曝光与行频复制到一层（或指定）的其它盒子。"""
+    return get_ctx(request).fleet.copy_settings(
+        body.source_box, body.items, layer=body.layer, box_ids=body.box_ids
+    )
 
 
 @router.post("/fleet/deploy", response_model=FleetDeployStartedOut)
