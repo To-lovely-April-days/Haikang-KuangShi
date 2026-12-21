@@ -3,7 +3,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { post } from "./api";
-import { S, cameraOk, captureJob, currentModel, deployedId, faultText, faults, isMaster, kioskSettingsUrl, mcuOk, refreshFleetStatus, runChecks, runState } from "./store";
+import { LAYER_TEXT, S, boxChip, cameraOk, captureJob, currentModel, deployedId, faultText, faults, isMaster, kioskSettingsUrl, mcuOk, refreshFleetStatus, runChecks, runState } from "./store";
 import { confirm, run } from "./ui";
 import Overlays from "./components/Overlays.vue";
 
@@ -28,16 +28,34 @@ onBeforeUnmount(() => {
   clearInterval(fleetTimer);
 });
 
-// ---- 总控：只有"盒子管理"一页，每 3 秒刷新各盒子状态 ----
+// ---- 总控：首页选盒子、盒子管理、进入某个盒子（整屏内嵌它自己的界面）；每 3 秒刷新各盒子状态 ----
 const route = useRoute();
 const router = useRouter();
+const MASTER_PATH = /^\/(boxes|fleet|box\/\d+)$/;
 watch(
   [isMaster, () => route.path],
   ([master, path]) => {
-    if (master && path !== "/fleet") router.replace("/fleet");
-    if (!master && path === "/fleet" && S.fleet) router.replace("/");
+    if (master && !MASTER_PATH.test(path)) router.replace("/boxes");
+    if (!master && MASTER_PATH.test(path) && S.fleet) router.replace("/");
   },
   { immediate: true },
+);
+const usedBoxes = computed<any[]>(() => (S.fleet?.boxes ?? []).filter((b: any) => b.host));
+/** 正在看的那个盒子（路由 /box/N）；不是总控、没这个盒子或没填地址时为 null。 */
+const embed = computed(() => {
+  const m = /^\/box\/(\d+)$/.exec(route.path);
+  if (!m || !isMaster.value) return null;
+  const box = usedBoxes.value.find((b) => b.id === Number(m[1]));
+  if (!box?.url) return null;
+  const st = S.fleetStatus.find((s) => s.id === box.id);
+  return { box, chip: boxChip(box, st), src: String(box.url) };
+});
+watch(
+  () => [route.path, isMaster.value, S.fleet] as const,
+  ([path, master, fleet]) => {
+    // 地址被清掉或盒子号不存在：回到选择页
+    if (master && fleet && /^\/box\//.test(path) && !embed.value) router.replace("/boxes");
+  },
 );
 watch(
   isMaster,
@@ -126,7 +144,10 @@ const NAV = [
   { to: "/blow", label: "吹气调试", icon: "M3 8h10a3 3 0 10-3-3M3 12h15a3 3 0 11-3 3M3 16h6" },
   { to: "/advanced", label: "高级设置", icon: "M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" },
 ];
-const MASTER_NAV = [{ to: "/fleet", label: "盒子管理", icon: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z", fill: false }];
+const MASTER_NAV = [
+  { to: "/boxes", label: "选择盒子", icon: "M4 5h16v11H4zM9 20h6M12 16v4", fill: false },
+  { to: "/fleet", label: "盒子管理", icon: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z", fill: false },
+];
 const nav = computed(() => (isMaster.value ? MASTER_NAV : NAV));
 </script>
 
@@ -197,6 +218,23 @@ const nav = computed(() => (isMaster.value ? MASTER_NAV : NAV));
       </footer>
 
       <Overlays />
+    </div>
+
+    <!-- 总控里进入某个盒子：整屏显示那个盒子自己的界面，顶上留一条返回和切换 -->
+    <div v-if="embed" class="embed">
+      <div class="embed-bar">
+        <button class="embed-back" @click="router.push('/boxes')">
+          <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7" /></svg>
+          返回总控
+        </button>
+        <b class="embed-title">{{ embed.box.id }} 号盒子</b>
+        <span class="embed-sub">{{ LAYER_TEXT[embed.box.layer] }}　{{ embed.box.host }}</span>
+        <span class="embed-state" :class="embed.chip.cls">{{ embed.chip.text }}</span>
+        <span style="flex: 1"></span>
+        <span class="embed-sub">切换</span>
+        <button v-for="b in usedBoxes" :key="b.id" class="embed-no" :class="{ on: b.id === embed.box.id }" :aria-label="`切换到 ${b.id} 号盒子`" :aria-pressed="b.id === embed.box.id" @click="router.replace(`/box/${b.id}`)">{{ b.id }}</button>
+      </div>
+      <iframe :key="embed.box.id" class="embed-frame" :src="embed.src" :title="`${embed.box.id} 号盒子的控制界面`"></iframe>
     </div>
   </div>
 </template>

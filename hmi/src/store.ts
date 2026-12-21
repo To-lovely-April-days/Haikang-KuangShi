@@ -127,6 +127,16 @@ export const runChecks = computed(() => [
 
 /** 本机是不是总控（只管理其它盒子，不做分选）。 */
 export const isMaster = computed(() => S.fleet?.role === "master");
+export const LAYER_TEXT: Record<string, string> = { upper: "上层", lower: "下层", none: "未分层" };
+const BOX_RUN_TEXT: Record<string, string> = { running: "运行中", paused: "已暂停", stopped: "已停止", sampling: "采样中", fault: "故障" };
+/** 总控上一个盒子的状态小标签：box 是名单里的一行，st 是 /fleet/status 里它的那一行。 */
+export function boxChip(box: any, st: any): { cls: string; text: string } {
+  if (!box?.host) return { cls: "idle", text: "未填地址" };
+  if (!st) return { cls: "idle", text: "查询中" };
+  if (!st.online) return { cls: "bad", text: "离线" };
+  if (st.faults?.length || st.run_state === "fault") return { cls: "bad", text: "在线 · 故障" };
+  return { cls: st.run_state === "running" ? "ok" : "info", text: "在线 · " + (BOX_RUN_TEXT[st.run_state] ?? st.run_state ?? "") };
+}
 
 // ---------------------------------------------------------------- 加载
 export async function refreshFleet() {

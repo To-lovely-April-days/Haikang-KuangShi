@@ -45,3 +45,18 @@ textarea.textin{height:auto;padding:10px;resize:none}
 .slider::-moz-range-thumb{width:28px;height:44px;border-radius:4px;background:#2f6fd6;border:0}
 .linkbtn{background:none;border:0;padding:0;color:#1a438f;font-size:13px;text-decoration:underline;min-height:44px}
 .offline-bar{position:absolute;left:96px;right:0;top:72px;z-index:40;background:#a3231b;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 22px;min-height:60px}
+
+/* 总控里整屏内嵌某个盒子的界面 */
+.embed{position:absolute;inset:0;z-index:50;display:flex;flex-direction:column;background:#1b1d21;font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
+.embed *{box-sizing:border-box}
+.embed-bar{flex:none;height:52px;display:flex;align-items:center;gap:12px;padding:0 12px;background:#2b2f36;color:#fff}
+.embed-back{height:40px;padding:0 16px 0 10px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font:600 16px inherit;font-family:inherit;display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.embed-title{font-size:18px}
+.embed-sub{font-size:14px;color:#c9ced6}
+.embed-state{font-size:14px;font-weight:600;padding:3px 10px;border-radius:4px;background:#4a5260}
+.embed-state.ok{background:#1f7a3a}
+.embed-state.bad{background:#b3261e}
+.embed-state.info{background:#2f5fae}
+.embed-no{width:40px;height:40px;border:1px solid #6b7280;border-radius:4px;background:transparent;color:#fff;font:600 16px inherit;font-family:inherit;cursor:pointer}
+.embed-no.on{background:#fff;color:#1f2329;border-color:#fff}
+.embed-frame{flex:1;min-height:0;width:100%;border:0;background:#1b1d21}

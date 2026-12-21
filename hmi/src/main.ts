@@ -13,6 +13,7 @@ import Camera from "./pages/Camera.vue";
 import Advanced from "./pages/Advanced.vue";
 import Blow from "./pages/Blow.vue";
 import Fleet from "./pages/Fleet.vue";
+import Boxes from "./pages/Boxes.vue";
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -25,6 +26,9 @@ const router = createRouter({
     { path: "/advanced", component: Advanced },
     { path: "/blow", component: Blow },
     { path: "/fleet", component: Fleet },
+    { path: "/boxes", component: Boxes },
+    // 总控里进入某个盒子：界面由 App.vue 整屏内嵌那个盒子自己的界面，这里只占个路由
+    { path: "/box/:id(\\d+)", component: { render: () => null } },
     { path: "/:rest(.*)*", redirect: "/" },
   ],
 });

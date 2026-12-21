@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 盒子管理（只在总控上出现）：12 个盒子的地址、所在层、在线状态；把某个盒子上训练好的模型部署到一层。
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { useRouter } from "vue-router";
 import { REASON_TEXT, get, post, put } from "../api";
 import { S, jobDone, refreshFleet, refreshFleetStatus } from "../store";
 import { confirm, run, toast } from "../ui";
@@ -30,10 +31,25 @@ async function saveBox(box: any, patch: Record<string, any>, okText: string) {
   await refreshFleet().catch(() => {});
   if (r) refreshFleetStatus(true).catch(() => {});
 }
-function onHost(box: any, ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  const host = input.value.trim();
-  if (host === box.host) return;
+// 地址输入框用自己的草稿：状态每 3 秒刷新一次会重画表格，直接绑名单里的值的话，正在输入的内容会被刷掉。
+// 正在输入的那一格不跟着名单变，其它格子跟着名单走。
+const hostDraft = reactive<Record<number, string>>({});
+const editing = ref(0);
+watch(
+  boxes,
+  (list) => {
+    for (const b of list) if (b.id !== editing.value) hostDraft[b.id] = b.host ?? "";
+  },
+  { immediate: true },
+);
+function onHostBlur(box: any) {
+  editing.value = 0;
+  onHost(box);
+}
+function onHost(box: any) {
+  const host = (hostDraft[box.id] ?? "").trim();
+  hostDraft[box.id] = host;
+  if (host === (box.host ?? "") || saving.value === box.id) return;
   saveBox(box, host ? { host } : { host: "", layer: "none" }, host ? `${box.id} 号盒子地址已保存` : `${box.id} 号盒子已清空`);
 }
 function setLayer(box: any, layer: string) {
@@ -52,7 +68,8 @@ const modelText = (box: any) => {
   const m = statusOf.value[box.id]?.model;
   return m ? m.name || `模型 ${m.id}` : "—";
 };
-const openBox = (box: any) => window.open(box.url, "_blank", "noopener");
+const router = useRouter();
+const openBox = (box: any) => router.push(`/box/${box.id}`);
 
 // ---- 按层部署 ----
 const usable = computed(() => boxes.value.filter((b) => b.host));
@@ -231,7 +248,7 @@ async function copySettings() {
           <tr v-for="b in boxes" :key="b.id">
             <td style="font-weight: 700">{{ b.id }} 号</td>
             <td>
-              <input class="textin fleet-ip" :value="b.host" :aria-label="`${b.id} 号盒子 IP 地址`" placeholder="未填" inputmode="decimal" autocomplete="off" spellcheck="false" :disabled="saving === b.id" @change="onHost(b, $event)" @keyup.enter="($event.target as HTMLInputElement).blur()" />
+              <input class="textin fleet-ip" v-model="hostDraft[b.id]" :aria-label="`${b.id} 号盒子 IP 地址`" placeholder="未填" inputmode="decimal" autocomplete="off" spellcheck="false" :disabled="saving === b.id" @focus="editing = b.id" @blur="onHostBlur(b)" @keyup.enter="($event.target as HTMLInputElement).blur()" />
             </td>
             <td>
               <div style="display: flex; gap: 4px">
@@ -246,7 +263,7 @@ async function copySettings() {
           </tr>
         </tbody>
       </table>
-      <p class="hint" style="margin: auto 0 0; font-size: 12px">这里填的是“到哪里找这个盒子”，不会改盒子自己的地址。喷阀标定、吹气延时点“打开”到那个盒子自己的界面里设。</p>
+      <p class="hint" style="margin: auto 0 0; font-size: 12px">这里填的是“到哪里找这个盒子”，不会改盒子自己的地址。喷阀标定、吹气延时点“打开”进那个盒子自己的界面里设。</p>
     </section>
 
     <section class="panel" style="display: flex; flex-direction: column; gap: 12px; min-height: 0">
