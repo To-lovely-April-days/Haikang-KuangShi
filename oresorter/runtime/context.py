@@ -37,6 +37,7 @@ from oresorter.mcu import McuLink, build_mcu_link
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import LinkEvent, McuError, McuNack
 from oresorter.runtime.events import EventBus
+from oresorter.runtime.fleet import FleetService
 from oresorter.runtime.jobs import JobManager
 from oresorter.runtime.pipeline import CLASSIFIER_ERROR_FAULT, camera_fault_code
 from oresorter.runtime.service import RuntimeService
@@ -219,6 +220,7 @@ class AppContext:
         self.pipeline: Pipeline | None = None
         self.pipelines: dict[int, Pipeline] = {}
         self.runtime = RuntimeService(self)
+        self.fleet = FleetService(self)
 
         # 接线
         self.faults.subscribe(self._on_fault)

@@ -27,6 +27,8 @@ export const S = reactive({
   jobs: {} as Record<string, Job>,
   paramSync: {} as Record<string, { mcu_ack: boolean; error: string | null }>,
   captureCount: 0, // 当前采样任务已采张数（capture_sample 事件）
+  fleet: null as any, // GET /fleet：本机角色 + 盒子名单（总控才有名单）
+  fleetStatus: [] as any[], // GET /fleet/status：各盒子在线状态（总控定时刷新）
 });
 
 // 显示盒子的全屏启动页会带上 ?kiosk=<本地设置服务端口>；记在会话里，供"更换后端地址"入口使用
@@ -123,7 +125,16 @@ export const runChecks = computed(() => [
   { key: "sampling", label: "没有正在进行的采样", ok: runState.value !== "sampling", value: runState.value === "sampling" ? "采样中" : "正常", go: "/samples", fix: "图像页停止采集" },
 ]);
 
+/** 本机是不是总控（只管理其它盒子，不做分选）。 */
+export const isMaster = computed(() => S.fleet?.role === "master");
+
 // ---------------------------------------------------------------- 加载
+export async function refreshFleet() {
+  S.fleet = await get("/fleet");
+}
+export async function refreshFleetStatus(force = false) {
+  S.fleetStatus = await get("/fleet/status" + (force ? "?force=true" : ""));
+}
 export async function refreshModels() {
   S.models = await get("/models");
 }
@@ -157,7 +168,13 @@ export async function saveParams(section: string, patch: Record<string, any>) {
 async function loadAll() {
   S.state = await get("/state");
   for (const j of S.state?.jobs ?? []) S.jobs[j.job_id] = j;
-  await Promise.all([refreshParams(), refreshClasses(), refreshModels(), get("/cameras").then((c) => (S.cameras = c))]);
+  await Promise.all([
+    refreshParams(),
+    refreshClasses(),
+    refreshModels(),
+    get("/cameras").then((c) => (S.cameras = c)),
+    refreshFleet().catch(() => (S.fleet = null)),
+  ]);
   await refreshBackgrounds();
   S.ready = true;
 }

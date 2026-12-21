@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 RunStateName = Literal["stopped", "running", "paused", "sampling", "fault"]
 JobStatusName = Literal["queued", "running", "succeeded", "failed", "cancelled"]
-JobTypeName = Literal["capture", "train", "deploy", "valve_test", "backup"]
+JobTypeName = Literal["capture", "train", "deploy", "valve_test", "backup", "fleet_deploy"]
 ParamSection = Literal["valve", "clean", "feed", "outputs", "blow", "capture"]
 
 
@@ -406,6 +406,75 @@ class ModelOut(_Out):
     classes: list[ModelClassOut] = Field(default_factory=list)
     metrics_summary: dict[str, Any] | None = None
     needs_retrain: bool = Field(False, description="已训练且训练后样本有改动，需要重新训练")
+    origin: dict[str, Any] | None = Field(
+        None, description="从模型包导入的模型的来源信息；本机训练的为 null"
+    )
+
+
+# ---- 总控 / 多盒子（docs/03 §14）----
+
+BoxLayerName = Literal["upper", "lower", "none"]
+
+
+class BoxOut(_Out):
+    id: int
+    host: str = Field("", description="盒子地址（IP 或主机名）；空 = 还没填")
+    port: int = 8000
+    layer: BoxLayerName = "none"
+    front_camera: int = Field(description="正面相机编号（2N−1）")
+    back_camera: int = Field(description="背面相机编号（2N）")
+    back_camera_enabled: bool = Field(False, description="背面相机是否启用（暂未支持，恒为 false）")
+    url: str | None = Field(None, description="这个盒子自己的界面地址")
+
+
+class FleetOut(_Out):
+    role: Literal["sorter", "master"]
+    max_boxes: int
+    layers: list[str]
+    boxes: list[BoxOut] = Field(default_factory=list, description="非总控时为空")
+
+
+class BoxPatchIn(RequestIdBody):
+    host: str | None = None
+    port: int | None = Field(None, ge=1, le=65535)
+    layer: BoxLayerName | None = None
+
+
+class BoxStatusOut(_Out):
+    id: int
+    configured: bool
+    online: bool
+    error: str | None = None
+    run_state: str | None = None
+    version: str | None = None
+    faults: list[str | None] = Field(default_factory=list)
+    model: dict[str, Any] | None = Field(
+        None, description="正在用的模型 {id, name, trained_at, origin}"
+    )
+
+
+class FleetDeployIn(RequestIdBody):
+    source_box: int = Field(ge=1, description="模型在哪个盒子上")
+    model_id: int = Field(ge=1, description="来源盒子上的模型编号")
+    layer: Literal["upper", "lower"] | None = Field(None, description="部署到哪一层")
+    box_ids: list[int] | None = Field(None, description="只部署到这些盒子（给了就不看 layer）")
+    target_model_id: int | None = Field(
+        None, ge=1, description="放到目标盒子的哪个编号（缺省与来源同编号）"
+    )
+
+
+class FleetDeployStartedOut(_Out):
+    job_id: str
+    targets: list[int]
+
+
+class ModelImportOut(_Out):
+    model: ModelOut
+    source: dict[str, Any] | None = Field(None, description="模型包 manifest 里的来源信息")
+    warnings: list[str] = Field(
+        default_factory=list, description="模型包里的相机参数与本机差得多时的提示"
+    )
+    deploy_job_id: str | None = Field(None, description="deploy=true 时提交的部署任务")
 
 
 class ModelCreateIn(RequestIdBody):

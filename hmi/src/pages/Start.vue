@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 开始页：运行 / 暂停 / 停止、使用方案（含调用方案弹窗）、运行条件、本次运行统计。
 import { computed, ref, watch } from "vue";
-import { patch, post } from "../api";
+import { API, patch, post, upload } from "../api";
 import { S, currentModel, deployedId, faultText, faults, jobDone, refreshModels, runChecks, runState } from "../store";
 import { confirm, run, toast, toastWarnings } from "../ui";
 
@@ -92,6 +92,43 @@ watch(deployJob, (j) => {
   }
   deployJobId.value = "";
 });
+// ---- 模型包：导出 / 导入（换到另一台盒子用）----
+const importInput = ref<HTMLInputElement | null>(null);
+const importing = ref(false);
+const canExport = computed(() => !!pickedModel.value?.trained_at && !deployJobId.value);
+function exportModel() {
+  const m = pickedModel.value;
+  if (!m || !canExport.value) return;
+  // 浏览器直接下载；文件名由后端给
+  const a = document.createElement("a");
+  a.href = `${API}/models/${m.id}/export`;
+  a.download = "";
+  a.click();
+  toast("正在导出，文件会保存到浏览器的下载目录");
+}
+async function importModel(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  const m = pickedModel.value;
+  if (!file || !m) return;
+  const inUse = m.id === deployedId.value;
+  if (m.created_at) {
+    const text = `${m.id} 号“${m.name}”已经有内容。\n导入后它的训练结果会被换掉，样本保留。` + (inUse ? "\n这个方案正在使用，导入后会立即改用新的。" : "");
+    if (!(await confirm("导入模型", text, { okText: "导入", danger: true }))) return;
+  }
+  importing.value = true;
+  const q = `?overwrite=${!!m.created_at}&deploy=${inUse}`;
+  const r = await run(() => upload(`/models/${m.id}/import${q}`, file));
+  importing.value = false;
+  if (!r) return;
+  toast(`已导入到 ${m.id} 号`);
+  toastWarnings(r.warnings);
+  await refreshModels();
+  if (r.deploy_job_id) deployJobId.value = r.deploy_job_id;
+}
+const originText = (m: any) => (m?.origin ? `导入自${m.origin.box ? ` ${m.origin.box} 号盒子` : m.origin.host ? ` ${m.origin.host}` : "其它盒子"}` : "");
+
 function modelStatus(m: any) {
   if (!m.created_at) return { cls: "idle", text: "空" };
   if (m.id === deployedId.value) return { cls: "ok", text: "使用中" };
@@ -194,15 +231,15 @@ const perClass = computed(() => {
               <tr><th style="width: 60px">编号</th><th>名称</th><th>类别（样本数）</th><th style="width: 120px">训练时间</th><th style="width: 80px">准确率</th><th style="width: 110px">状态</th></tr>
             </thead>
             <tbody>
-              <tr v-for="m in S.models" :key="m.id" :class="{ 'sel-row': picked === m.id }" :style="m.created_at ? 'cursor:pointer' : ''" @click="m.created_at && !deployJobId && (picked = m.id)">
+              <tr v-for="m in S.models" :key="m.id" :class="{ 'sel-row': picked === m.id }" style="cursor: pointer" @click="!deployJobId && !importing && (picked = m.id)">
                 <td>{{ m.id }}</td>
                 <template v-if="m.created_at">
-                  <td>{{ m.name }}</td>
+                  <td>{{ m.name }}<span v-if="m.origin" class="hint" style="font-size: 12px; margin-left: 6px">{{ originText(m) }}</span></td>
                   <td>{{ m.classes.filter((c: any) => c.sample_count > 0).map((c: any) => `${c.name} ${c.sample_count}`).join(" · ") || "无样本" }}</td>
                   <td>{{ fmtTime(m.trained_at) }}</td>
                   <td>{{ pct(m.metrics_summary?.val_accuracy) }}</td>
                 </template>
-                <td v-else colspan="4" style="color: #4a5260">空（到“图像”页新建）</td>
+                <td v-else colspan="4" style="color: #4a5260">空（到“图像”页新建，或选中后点“导入”）</td>
                 <td><span class="chip" :class="modelStatus(m).cls">{{ modelStatus(m).text }}</span></td>
               </tr>
             </tbody>
@@ -215,11 +252,16 @@ const perClass = computed(() => {
         <div class="dlg-f">
           <span class="hint" style="font-size: 13px">
             <template v-if="!pickedModel">点一行选择方案。</template>
+            <template v-else-if="importing">正在导入…</template>
             <template v-else-if="pickedModel.id === deployedId">这个方案正在使用。</template>
+            <template v-else-if="!pickedModel.created_at">空编号：可以把别的盒子导出的模型导入到这里。</template>
             <template v-else-if="!pickedModel.trained_at">这个方案还没训练，不能调用。请先到“图像”页训练。</template>
             <template v-else>已选：{{ pickedModel.name }}（准确率 {{ pct(pickedModel.metrics_summary?.val_accuracy) }}）</template>
           </span>
           <div style="display: flex; gap: 10px">
+            <input ref="importInput" type="file" accept=".zip,application/zip" style="display: none" @change="importModel" />
+            <button class="btn ghost" :disabled="!pickedModel || !!deployJobId || importing" title="把别的盒子导出的模型文件导入到选中的编号" @click="importInput?.click()">导入</button>
+            <button class="btn ghost" :disabled="!canExport" title="导出成一个文件，拿到另一台盒子导入" @click="exportModel">导出</button>
             <button class="btn ghost" :disabled="!!deployJobId" @click="showDeploy = false">关闭</button>
             <button class="btn" :disabled="!canDeploy" @click="deploy">部署并使用</button>
           </div>

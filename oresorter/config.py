@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +20,14 @@ from typing import Any, Literal
 
 import yaml
 from annotated_types import Ge, Gt, Le, Lt
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from oresorter.fsutil import atomic_write_json, read_json
 
@@ -341,6 +349,75 @@ class SystemConfig(StrictModel):
         return self
 
 
+FLEET_MAX_BOXES = 12
+"""一台设备最多带的分选盒子数（6 个上层 + 6 个下层）。"""
+BOX_LAYERS: tuple[str, ...] = ("upper", "lower", "none")
+_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?$")
+
+
+class BoxConfig(StrictModel):
+    """总控名单里的一个分选盒子。``host`` 为空 = 这个编号还没填地址。"""
+
+    id: int = Field(ge=1, le=64)
+    host: str = Field("", description="盒子在交换机上的地址（IP 或主机名），空 = 未填")
+    port: int = Field(8000, ge=1, le=65535)
+    layer: Literal["upper", "lower", "none"] = Field(
+        "none", description="所在层：upper 上层 / lower 下层 / none 未用"
+    )
+
+    @field_validator("host")
+    @classmethod
+    def _check_host(cls, v: str) -> str:
+        v = v.strip()
+        if v and not _HOST_RE.match(v):
+            raise ValueError(f"地址不合法: {v!r}（填 IP 或主机名，不带 http:// 和端口）")
+        return v
+
+
+class FleetConfig(StrictModel):
+    """多盒子（docs/01 §9）：``role`` 只在 yaml 里设；``boxes`` 由总控界面编辑并保存。"""
+
+    role: Literal["sorter", "master"] = Field(
+        "sorter", description="sorter = 分选盒子（接相机和阀板）；master = 总控（只管理其它盒子）"
+    )
+    max_boxes: int = Field(FLEET_MAX_BOXES, ge=1, le=64)
+    request_timeout_s: float = Field(3.0, ge=0.5, le=30, description="查询盒子状态的超时")
+    transfer_timeout_s: float = Field(300.0, ge=10, le=3600, description="传一个模型包的超时")
+    deploy_timeout_s: float = Field(
+        1500.0, ge=30, le=7200, description="等一个盒子部署完成（含生成加速引擎）的超时"
+    )
+    boxes: list[BoxConfig] = Field(default_factory=list)
+
+    def box(self, box_id: int) -> BoxConfig:
+        """名单里的盒子；编号在范围内但没填过的返回空白项。越界 → ``ConfigError(NOT_FOUND)``。"""
+        if not 1 <= box_id <= self.max_boxes:
+            raise ConfigError(
+                "NOT_FOUND", f"盒子 {box_id} 不存在（1~{self.max_boxes}）", {"box_id": box_id}
+            )
+        for b in self.boxes:
+            if b.id == box_id:
+                return b
+        return BoxConfig(id=box_id)
+
+    @model_validator(mode="after")
+    def _check(self) -> FleetConfig:
+        ids = [b.id for b in self.boxes]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"盒子编号重复: {ids}")
+        over = [i for i in ids if i > self.max_boxes]
+        if over:
+            raise ValueError(f"盒子编号超出 1~{self.max_boxes}: {over}")
+        seen: dict[tuple[str, int], int] = {}
+        for b in self.boxes:
+            if not b.host:
+                continue
+            key = (b.host.lower(), b.port)
+            if key in seen:
+                raise ValueError(f"盒子 {seen[key]} 和盒子 {b.id} 填了同一个地址 {b.host}:{b.port}")
+            seen[key] = b.id
+        return self
+
+
 class AppConfig(StrictModel):
     """全部配置。"""
 
@@ -354,6 +431,7 @@ class AppConfig(StrictModel):
     capture: CaptureSettings = Field(default_factory=CaptureSettings)
     ml: MlConfig = Field(default_factory=MlConfig)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
+    fleet: FleetConfig = Field(default_factory=FleetConfig)
     cameras: list[CameraConfig] = Field(default_factory=lambda: [CameraConfig(id=1)])
 
     @property
@@ -604,6 +682,10 @@ class ConfigService:
                 for k in CAMERA_EDITABLE:
                     if k in s:
                         cam[k] = s[k]
+        # 盒子名单只在界面上编辑；role 等其余 fleet 字段以 yaml 为准
+        saved_fleet = saved.get("fleet")
+        if isinstance(saved_fleet, dict) and isinstance(saved_fleet.get("boxes"), list):
+            data["fleet"]["boxes"] = saved_fleet["boxes"]
         try:
             merged = parse_config(data)
         except ConfigError:
@@ -670,6 +752,30 @@ class ConfigService:
             applied = new_cfg.camera(camera_id)
         self._notify(f"camera:{camera_id}", applied)
         return applied, []
+
+    def update_box(self, box_id: int, patch: dict[str, Any]) -> BoxConfig:
+        """更新总控名单里一个盒子的地址 / 端口 / 所在层。失败抛 ConfigError 且不改任何状态。"""
+        allowed = ("host", "port", "layer")
+        bad = [k for k in patch if k not in allowed]
+        if bad:
+            raise ConfigError(
+                "VALIDATION",
+                f"盒子字段不可修改或不存在: {bad}",
+                {"fields": bad, "editable": allowed},
+            )
+        with self._lock:
+            current = self._cfg.fleet.box(box_id)  # 越界则抛 NOT_FOUND
+            data = self._cfg.model_dump(mode="json")
+            item = {**current.model_dump(mode="json"), **patch, "id": box_id}
+            boxes = [b for b in data["fleet"]["boxes"] if b["id"] != box_id]
+            boxes.append(item)
+            data["fleet"]["boxes"] = boxes
+            new_cfg = parse_config(data)
+            new_cfg.system.data_dir = self._cfg.system.data_dir
+            self._commit(new_cfg)
+            applied = new_cfg.fleet.box(box_id)
+        self._notify("fleet", applied)
+        return applied
 
     def replace(self, new_cfg: AppConfig) -> None:
         """整体替换（测试/恢复用）。"""

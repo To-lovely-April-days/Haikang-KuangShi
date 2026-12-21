@@ -56,6 +56,7 @@ class JobType(str, Enum):
     deploy = "deploy"
     valve_test = "valve_test"
     backup = "backup"
+    fleet_deploy = "fleet_deploy"
 
 
 class JobStatus(str, Enum):

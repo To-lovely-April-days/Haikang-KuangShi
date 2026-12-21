@@ -45,7 +45,11 @@ export function errorText(e: unknown): string {
 
 export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, headers: {} };
-  if (body !== undefined) {
+  if (body instanceof Blob) {
+    // 文件本身就是请求体（导入模型包）
+    (init.headers as Record<string, string>)["Content-Type"] = "application/zip";
+    init.body = body;
+  } else if (body !== undefined) {
     (init.headers as Record<string, string>)["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
@@ -71,6 +75,8 @@ export const post = <T = any>(path: string, body?: unknown) => api<T>("POST", pa
 export const put = <T = any>(path: string, body?: unknown) => api<T>("PUT", path, body ?? {});
 export const patch = <T = any>(path: string, body?: unknown) => api<T>("PATCH", path, body ?? {});
 export const del = <T = any>(path: string) => api<T>("DELETE", path);
+/** 把一个文件作为请求体上传。 */
+export const upload = <T = any>(path: string, file: Blob) => api<T>("POST", path, file);
 
 /** WebSocket 地址（同源）。 */
 export function wsUrl(path: string): string {

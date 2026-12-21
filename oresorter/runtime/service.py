@@ -54,6 +54,7 @@ from oresorter.config import (
     parse_config,
     validation_error_to_config_error,
 )
+from oresorter.data import bundle
 from oresorter.data.samples import StoreError, parse_sample_id
 from oresorter.fsutil import atomic_write_bytes, disk_free_mb, ensure_dir, read_json
 from oresorter.log import get_logger
@@ -113,6 +114,14 @@ ALL_JOB_TYPES: tuple[JobType, ...] = (
     JobType.deploy,
     JobType.backup,
 )
+EXPORT_DIR = "exports"
+EXPORTS_KEPT = 3
+"""``{data_dir}/exports`` 里保留的模型包个数（每次导出后清掉更早的）。"""
+BUNDLE_CAMERA_FIELDS = ("exposure_us", "line_rate_hz", "awb_mode", "wb_ratio")
+"""写进模型包、导入时拿来和本机对比的相机成像参数。"""
+BUNDLE_EXPOSURE_TOL = 0.10
+BUNDLE_LINE_RATE_TOL = 0.05
+BUNDLE_WB_TOL = 0.05
 NOZZLE_FIELDS = ("start_px", "end_px", "offset_x", "nozzle_reverse")
 DEVICE_PARAM_FIELDS = (
     "awb_mode",
@@ -1027,7 +1036,9 @@ class RuntimeService:
         return f"/static/{sub_dir}/{name}"
 
     @staticmethod
-    def _prune_dir(directory: Path, keep: int, protect: str | None = None) -> None:
+    def _prune_dir(
+        directory: Path, keep: int, protect: str | None = None, pattern: str = "*.jpg"
+    ) -> None:
         """只保留文件名最新的 ``keep`` 张；``protect``（刚写入的那张）永不删除。
 
         文件名带时间戳。算力盒没有联网对时，时钟可能回到 1970 年，新文件的名字反而排在最前面，
@@ -1035,7 +1046,7 @@ class RuntimeService:
         """
         try:
             files = sorted(
-                (p for p in directory.glob("*.jpg") if p.is_file() and p.name != protect),
+                (p for p in directory.glob(pattern) if p.is_file() and p.name != protect),
                 key=lambda p: p.name,
             )
         except OSError:
@@ -1441,6 +1452,108 @@ class RuntimeService:
             JobType.deploy, deploy_task(self.ctx, model_id), model_id=model_id
         )
         return {"job_id": job.job_id}
+
+    # ---- 模型包：导出 / 导入（docs/03 §8.1）----
+    def _bundle_camera(self) -> dict[str, Any] | None:
+        """本机第一台相机当前保存的成像参数（写进模型包 / 导入时对比）。"""
+        cams = self.cfg.cameras
+        if not cams:
+            return None
+        doc = cams[0].model_dump(mode="json")
+        return {k: doc.get(k) for k in BUNDLE_CAMERA_FIELDS}
+
+    def export_model(self, model_id: int) -> tuple[Path, dict[str, Any]]:
+        """``GET /models/{id}/export``：打包到 ``{data_dir}/exports``，返回 (zip 路径, manifest)。
+
+        未训练 → CONFLICT；该模型正在训练 / 被备份或导入覆盖 → CONFLICT。
+        """
+        store = self.ctx.store
+        store.meta(model_id)
+        busy = self._job_touching_model(
+            model_id, (JobType.train, JobType.backup), backup_target_only=True
+        )
+        self._reject_if_model_busy(model_id, busy, "导出")
+        out_dir = ensure_dir(self.ctx.data_dir / EXPORT_DIR)
+        path = out_dir / f"oresorter-model-{model_id}-{_now_stamp()}.zip"
+        manifest = bundle.export_bundle(store, model_id, path, camera=self._bundle_camera())
+        self._prune_dir(out_dir, EXPORTS_KEPT, protect=path.name, pattern="*.zip")
+        return path, manifest
+
+    def _bundle_camera_warnings(self, theirs: Any) -> list[str]:
+        """模型包里的相机参数与本机差得多时给出提示（只提示，不拦）。"""
+        mine = self._bundle_camera()
+        if not isinstance(theirs, dict) or mine is None:
+            return []
+        out: list[str] = []
+
+        def far(a: Any, b: Any, tol: float) -> bool:
+            try:
+                a, b = float(a), float(b)
+            except (TypeError, ValueError):
+                return False
+            return abs(a - b) > tol * max(abs(a), abs(b), 1e-9)
+
+        if far(theirs.get("exposure_us"), mine["exposure_us"], BUNDLE_EXPOSURE_TOL):
+            out.append(
+                f"曝光时间不一样：训练的盒子 {theirs.get('exposure_us')}，本机 {mine['exposure_us']}"
+            )
+        if far(theirs.get("line_rate_hz"), mine["line_rate_hz"], BUNDLE_LINE_RATE_TOL):
+            out.append(
+                f"行频不一样：训练的盒子 {theirs.get('line_rate_hz')}，本机 {mine['line_rate_hz']}"
+            )
+        wa, wb = theirs.get("wb_ratio"), mine["wb_ratio"]
+        if isinstance(wa, list) and len(wa) == 3:
+            if not (isinstance(wb, list) and len(wb) == 3):
+                out.append("本机还没有保存白平衡，请对着白纸做一次白平衡")
+            elif any(far(x, y, BUNDLE_WB_TOL) for x, y in zip(wa, wb, strict=True)):
+                out.append(f"白平衡不一样：训练的盒子 红绿蓝 {wa}，本机 {wb}")
+        if out:
+            out.append("两台成像不一致时识别可能不准，请先把相机参数调成一样再用")
+        return out
+
+    def import_model(
+        self,
+        model_id: int,
+        path: str | Path,
+        *,
+        overwrite: bool = False,
+        deploy: bool = False,
+        origin: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """``POST /models/{id}/import``：把模型包导入为模型 ``model_id``，可接着提交部署。
+
+        - 目标已存在且 ``overwrite=False`` → CONFLICT；有任务在用目标模型 → CONFLICT；
+        - 目标是当前部署的模型：只有 ``deploy=True``（导入后马上重新部署）才允许覆盖，否则 CONFLICT；
+        - 目标已存在时保留它的样本，只换训练结果（见 :mod:`oresorter.data.bundle`）。
+
+        返回 ``{"model", "source", "warnings", "deploy_job_id"}``。
+        """
+        store = self.ctx.store
+        store.model_dir(model_id)  # 范围校验
+        if store.exists(model_id) and not overwrite:
+            raise StoreError(
+                "CONFLICT", f"目标模型 {model_id} 已存在，需确认覆盖", {"id": model_id}
+            )
+        if model_id == self.ctx.deployed_model_id and not deploy:
+            raise StoreError(
+                "CONFLICT",
+                f"模型 {model_id} 正在使用，只能在导入后立即部署时覆盖",
+                {"id": model_id},
+            )
+        self._reject_if_model_busy(model_id, self._job_touching_model(model_id), "导入")
+        _, manifest = bundle.import_bundle(
+            store, path, model_id, overwrite=overwrite, origin=origin
+        )
+        warnings = self._bundle_camera_warnings(manifest.get("camera"))
+        deploy_job_id: str | None = None
+        if deploy:
+            deploy_job_id = self.deploy_model(model_id)["job_id"]
+        return {
+            "model": store.describe(model_id, self.ctx.deployed_model_id),
+            "source": manifest.get("source"),
+            "warnings": warnings,
+            "deploy_job_id": deploy_job_id,
+        }
 
     def model_metrics(self, model_id: int) -> dict[str, Any]:
         """``GET /models/{id}/metrics``：``train/metrics.json`` 全文。"""

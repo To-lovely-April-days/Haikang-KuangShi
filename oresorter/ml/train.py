@@ -895,6 +895,7 @@ def _merge_meta(
             "sample_fingerprints": dict(fingerprints) if fingerprints is not None else None,
             "metrics_summary": summary,
             "version": version + 1,
+            "origin": None,  # 本机重新训练过，不再是导入的那个模型
         }
     )
     atomic_write_json(meta_path, meta)

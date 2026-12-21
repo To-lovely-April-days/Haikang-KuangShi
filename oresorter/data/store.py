@@ -72,6 +72,7 @@ PATCHABLE_META_FIELDS = frozenset(
         "sample_fingerprints",
         "metrics_summary",
         "version",
+        "origin",
     }
 )
 
@@ -118,6 +119,9 @@ class ModelMeta(BaseModel):
     """训练开始时各类别的样本指纹；``None`` = 旧版本训练的模型（没有记录，改用张数比较）。"""
     metrics_summary: dict[str, Any] | None = None
     version: int = 0
+    origin: dict[str, Any] | None = None
+    """从模型包导入时记录的来源（哪台盒子、哪个编号、何时导出 / 导入）；本机训练的模型为 ``None``。
+    本机重新训练后由训练流程清空。"""
 
     @classmethod
     def load(cls, path: str | Path) -> ModelMeta:
@@ -340,6 +344,7 @@ class ModelStore:
             ],
             "metrics_summary": None,
             "needs_retrain": False,
+            "origin": None,
         }
 
     def _changed_classes(self, model_id: int, meta: ModelMeta, counts: dict[str, int]) -> set[str]:
@@ -392,6 +397,7 @@ class ModelStore:
             ],
             "metrics_summary": meta.metrics_summary,
             "needs_retrain": bool(changed),
+            "origin": meta.origin,
         }
 
     def list(self, deployed_id: int | None = None) -> list[dict[str, Any]]:

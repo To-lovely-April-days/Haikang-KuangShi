@@ -53,11 +53,19 @@ def register(app: FastAPI, ctx: AppContext) -> None:
             CHECK_PAGE.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"}
         )
 
-    app.add_api_route("/", check_page, methods=["GET"], include_in_schema=False)
+    has_hmi = (HMI_DIR / "index.html").is_file()
+    if ctx.cfg.fleet.role == "master" and has_hmi:
+        # 总控不接相机，根路径放相机检测页会误导人：直接进界面（检测页仍在 /check）
+        def root_to_hmi() -> RedirectResponse:
+            return RedirectResponse("/hmi/")
+
+        app.add_api_route("/", root_to_hmi, methods=["GET"], include_in_schema=False)
+    else:
+        app.add_api_route("/", check_page, methods=["GET"], include_in_schema=False)
     app.add_api_route("/check", check_page, methods=["GET"], include_in_schema=False)
 
     # HMI 界面（hmi/ 下的 Vue 工程 `npm run build` 的产物，随后端一起发布；算力盒上不需要 Node）
-    if (HMI_DIR / "index.html").is_file():
+    if has_hmi:
 
         def hmi_index() -> HTMLResponse:
             return HTMLResponse(

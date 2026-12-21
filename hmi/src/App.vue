@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // 外框：顶栏（状态色块 + 设备图标 + 方案）、侧栏导航、底栏。整屏按 1280×800 设计，等比缩放铺满窗口。
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { post } from "./api";
-import { S, cameraOk, captureJob, currentModel, deployedId, faultText, faults, kioskSettingsUrl, mcuOk, runChecks, runState } from "./store";
+import { S, cameraOk, captureJob, currentModel, deployedId, faultText, faults, isMaster, kioskSettingsUrl, mcuOk, refreshFleetStatus, runChecks, runState } from "./store";
 import { confirm, run } from "./ui";
 import Overlays from "./components/Overlays.vue";
 
@@ -15,6 +16,7 @@ function fit() {
 }
 const now = ref(new Date());
 let clock: number | undefined;
+let fleetTimer: number | undefined;
 onMounted(() => {
   fit();
   window.addEventListener("resize", fit);
@@ -23,6 +25,36 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("resize", fit);
   clearInterval(clock);
+  clearInterval(fleetTimer);
+});
+
+// ---- 总控：只有"盒子管理"一页，每 3 秒刷新各盒子状态 ----
+const route = useRoute();
+const router = useRouter();
+watch(
+  [isMaster, () => route.path],
+  ([master, path]) => {
+    if (master && path !== "/fleet") router.replace("/fleet");
+    if (!master && path === "/fleet" && S.fleet) router.replace("/");
+  },
+  { immediate: true },
+);
+watch(
+  isMaster,
+  (master) => {
+    clearInterval(fleetTimer);
+    if (!master) return;
+    const tick = () => S.connected && refreshFleetStatus().catch(() => {});
+    tick();
+    fleetTimer = window.setInterval(tick, 3000);
+  },
+  { immediate: true },
+);
+const fleetCount = computed(() => {
+  const boxes: any[] = S.fleet?.boxes ?? [];
+  const used = boxes.filter((b) => b.host);
+  const online = S.fleetStatus.filter((s) => s.online).length;
+  return { used: used.length, online, upper: used.filter((b) => b.layer === "upper").length, lower: used.filter((b) => b.layer === "lower").length };
 });
 
 function dur(sec: number): string {
@@ -33,6 +65,11 @@ function dur(sec: number): string {
 }
 
 const stateBlock = computed(() => {
+  if (isMaster.value && runState.value !== "offline") {
+    const c = fleetCount.value;
+    if (!c.used) return { cls: "stop", title: "总控", sub: "还没有添加盒子" };
+    return { cls: c.online === c.used ? "run" : "sample", title: "总控", sub: `${c.online} / ${c.used} 个盒子在线` };
+  }
   switch (runState.value) {
     case "offline":
       return { cls: "fault", title: "未连接", sub: "连不上后端，正在重试…" };
@@ -89,6 +126,8 @@ const NAV = [
   { to: "/blow", label: "吹气调试", icon: "M3 8h10a3 3 0 10-3-3M3 12h15a3 3 0 11-3 3M3 16h6" },
   { to: "/advanced", label: "高级设置", icon: "M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" },
 ];
+const MASTER_NAV = [{ to: "/fleet", label: "盒子管理", icon: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z", fill: false }];
+const nav = computed(() => (isMaster.value ? MASTER_NAV : NAV));
 </script>
 
 <template>
@@ -107,7 +146,10 @@ const NAV = [
             <b>{{ stateBlock.title }}</b><span>{{ stateBlock.sub }}</span>
           </div>
         </div>
-        <div class="top-mid" style="gap: 22px">
+        <div v-if="isMaster" class="top-mid" style="gap: 22px">
+          <span class="plan">上层 {{ fleetCount.upper }} 个盒子　下层 {{ fleetCount.lower }} 个盒子</span>
+        </div>
+        <div v-else class="top-mid" style="gap: 22px">
           <span class="dev" :class="{ bad: !cameraOk }">
             <svg aria-hidden="true" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="7" width="13" height="10" rx="1" /><path d="M16 10l5-3v10l-5-3" /></svg>
             {{ camLabel }}<i aria-hidden="true"></i>
@@ -129,11 +171,11 @@ const NAV = [
       </header>
 
       <nav class="side" aria-label="页面">
-        <router-link v-for="n in NAV" :key="n.to" class="nav" :to="n.to" active-class="" exact-active-class="on">
+        <router-link v-for="n in nav" :key="n.to" class="nav" :to="n.to" active-class="" exact-active-class="on">
           <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" :fill="n.fill ? 'currentColor' : 'none'" :stroke="n.fill ? 'none' : 'currentColor'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="n.icon" /></svg>
           <span>{{ n.label }}</span>
         </router-link>
-        <span class="nav remote" aria-disabled="true" title="暂未开放">
+        <span v-if="!isMaster" class="nav remote" aria-disabled="true" title="暂未开放">
           <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V5M6 11l6-6 6 6" /></svg>
           <span>远程协助</span>
         </span>

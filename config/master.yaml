@@ -1,0 +1,22 @@
+# 总控盒子：和分选盒子同型号、跑同一份程序，但只管理其它盒子（盒子名单、按层部署模型），不做分选。
+# 界面（/hmi/）就开在这台上，操作人员只连它。
+# 总控不接相机和阀板：下面的相机和下位机都用程序内置的模拟设备占位，不会去找真设备，也不会报掉线。
+# 安装：sudo bash deploy/setup_box.sh --config config/master.yaml
+base: default.yaml
+system:
+  data_dir: /data/oresorter
+  api_host: 0.0.0.0
+  api_port: 8000
+  mcu_kind: mock
+  auto_run_on_boot: false
+  log_level: INFO
+  log_json: true
+  allow_power_actions: true
+fleet:
+  role: master             # sorter（缺省）= 分选盒子；master = 总控
+  max_boxes: 12            # 一台设备最多 12 个分选盒子（6 上层 + 6 下层）
+  # 盒子的地址和所在层在界面"盒子管理"页里填，保存在 data_dir/config.json，不写在这里
+cameras:
+  - id: 1
+    name: 占位
+    kind: mock

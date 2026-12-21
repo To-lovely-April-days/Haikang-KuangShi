@@ -404,6 +404,214 @@
         "title": "BlowRangeIn",
         "type": "object"
       },
+      "BoxOut": {
+        "additionalProperties": true,
+        "properties": {
+          "back_camera": {
+            "description": "背面相机编号（2N）",
+            "title": "Back Camera",
+            "type": "integer"
+          },
+          "back_camera_enabled": {
+            "default": false,
+            "description": "背面相机是否启用（暂未支持，恒为 false）",
+            "title": "Back Camera Enabled",
+            "type": "boolean"
+          },
+          "front_camera": {
+            "description": "正面相机编号（2N−1）",
+            "title": "Front Camera",
+            "type": "integer"
+          },
+          "host": {
+            "default": "",
+            "description": "盒子地址（IP 或主机名）；空 = 还没填",
+            "title": "Host",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "layer": {
+            "default": "none",
+            "enum": [
+              "upper",
+              "lower",
+              "none"
+            ],
+            "title": "Layer",
+            "type": "string"
+          },
+          "port": {
+            "default": 8000,
+            "title": "Port",
+            "type": "integer"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "这个盒子自己的界面地址",
+            "title": "Url"
+          }
+        },
+        "required": [
+          "id",
+          "front_camera",
+          "back_camera"
+        ],
+        "title": "BoxOut",
+        "type": "object"
+      },
+      "BoxPatchIn": {
+        "additionalProperties": false,
+        "properties": {
+          "host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "enum": [
+                  "upper",
+                  "lower",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layer"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "maximum": 65535.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "BoxPatchIn",
+        "type": "object"
+      },
+      "BoxStatusOut": {
+        "additionalProperties": true,
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "faults": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Faults",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "正在用的模型 {id, name, trained_at, origin}",
+            "title": "Model"
+          },
+          "online": {
+            "title": "Online",
+            "type": "boolean"
+          },
+          "run_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run State"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "id",
+          "configured",
+          "online"
+        ],
+        "title": "BoxStatusOut",
+        "type": "object"
+      },
       "CameraDiagOut": {
         "additionalProperties": true,
         "properties": {
@@ -981,6 +1189,146 @@
         "title": "FaultOut",
         "type": "object"
       },
+      "FleetDeployIn": {
+        "additionalProperties": false,
+        "properties": {
+          "box_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "只部署到这些盒子（给了就不看 layer）",
+            "title": "Box Ids"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "enum": [
+                  "upper",
+                  "lower"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "部署到哪一层",
+            "title": "Layer"
+          },
+          "model_id": {
+            "description": "来源盒子上的模型编号",
+            "minimum": 1.0,
+            "title": "Model Id",
+            "type": "integer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "source_box": {
+            "description": "模型在哪个盒子上",
+            "minimum": 1.0,
+            "title": "Source Box",
+            "type": "integer"
+          },
+          "target_model_id": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "放到目标盒子的哪个编号（缺省与来源同编号）",
+            "title": "Target Model Id"
+          }
+        },
+        "required": [
+          "source_box",
+          "model_id"
+        ],
+        "title": "FleetDeployIn",
+        "type": "object"
+      },
+      "FleetDeployStartedOut": {
+        "additionalProperties": true,
+        "properties": {
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Targets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "job_id",
+          "targets"
+        ],
+        "title": "FleetDeployStartedOut",
+        "type": "object"
+      },
+      "FleetOut": {
+        "additionalProperties": true,
+        "properties": {
+          "boxes": {
+            "description": "非总控时为空",
+            "items": {
+              "$ref": "#/components/schemas/BoxOut"
+            },
+            "title": "Boxes",
+            "type": "array"
+          },
+          "layers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Layers",
+            "type": "array"
+          },
+          "max_boxes": {
+            "title": "Max Boxes",
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "sorter",
+              "master"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "max_boxes",
+          "layers"
+        ],
+        "title": "FleetOut",
+        "type": "object"
+      },
       "HealthOut": {
         "properties": {
           "ok": {
@@ -1117,7 +1465,8 @@
               "train",
               "deploy",
               "valve_test",
-              "backup"
+              "backup",
+              "fleet_deploy"
             ],
             "title": "Type",
             "type": "string"
@@ -1208,6 +1557,52 @@
           "id"
         ],
         "title": "ModelDeletedOut",
+        "type": "object"
+      },
+      "ModelImportOut": {
+        "additionalProperties": true,
+        "properties": {
+          "deploy_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "deploy=true 时提交的部署任务",
+            "title": "Deploy Job Id"
+          },
+          "model": {
+            "$ref": "#/components/schemas/ModelOut"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "模型包 manifest 里的来源信息",
+            "title": "Source"
+          },
+          "warnings": {
+            "description": "模型包里的相机参数与本机差得多时的提示",
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "ModelImportOut",
         "type": "object"
       },
       "ModelOut": {
@@ -1301,6 +1696,19 @@
             "description": "已训练且训练后样本有改动，需要重新训练",
             "title": "Needs Retrain",
             "type": "boolean"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "从模型包导入的模型的来源信息；本机训练的为 null",
+            "title": "Origin"
           },
           "trained_at": {
             "anyOf": [
@@ -2937,6 +3345,203 @@
         ]
       }
     },
+    "/api/v1/fleet": {
+      "get": {
+        "operationId": "get_fleet_api_v1_fleet_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Fleet",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/boxes/{box_id}": {
+      "put": {
+        "operationId": "put_box_api_v1_fleet_boxes__box_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "box_id",
+            "required": true,
+            "schema": {
+              "title": "Box Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoxPatchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoxOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Put Box",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/boxes/{box_id}/models": {
+      "get": {
+        "operationId": "box_models_api_v1_fleet_boxes__box_id__models_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "box_id",
+            "required": true,
+            "schema": {
+              "title": "Box Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ModelOut"
+                  },
+                  "title": "Response Box Models Api V1 Fleet Boxes  Box Id  Models Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Box Models",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/deploy": {
+      "get": {
+        "operationId": "fleet_deploy_progress_api_v1_fleet_deploy_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Fleet Deploy Progress Api V1 Fleet Deploy Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fleet Deploy Progress",
+        "tags": [
+          "fleet"
+        ]
+      },
+      "post": {
+        "operationId": "fleet_deploy_api_v1_fleet_deploy_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetDeployIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetDeployStartedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fleet Deploy",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/status": {
+      "get": {
+        "operationId": "fleet_status_api_v1_fleet_status_get",
+        "parameters": [
+          {
+            "description": "不用 2 秒内的缓存，重新查一遍",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "不用 2 秒内的缓存，重新查一遍",
+              "title": "Force",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BoxStatusOut"
+                  },
+                  "title": "Response Fleet Status Api V1 Fleet Status Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fleet Status",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
     "/api/v1/health": {
       "get": {
         "operationId": "health_api_v1_health_get",
@@ -3615,6 +4220,106 @@
           }
         },
         "summary": "Deploy Model",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/api/v1/models/{model_id}/export": {
+      "get": {
+        "operationId": "export_model_api_v1_models__model_id__export_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Export Model",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/api/v1/models/{model_id}/import": {
+      "post": {
+        "operationId": "import_model_api_v1_models__model_id__import_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "目标编号已有模型时覆盖（保留它的样本）",
+            "in": "query",
+            "name": "overwrite",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "目标编号已有模型时覆盖（保留它的样本）",
+              "title": "Overwrite",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "导入后立即提交部署任务",
+            "in": "query",
+            "name": "deploy",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "导入后立即提交部署任务",
+              "title": "Deploy",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "总控转发时带上来源盒子编号，记入 origin",
+            "in": "query",
+            "name": "box",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "总控转发时带上来源盒子编号，记入 origin",
+              "title": "Box"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelImportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Import Model",
         "tags": [
           "models"
         ]

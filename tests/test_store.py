@@ -137,6 +137,7 @@ def test_list_returns_all_ids_with_placeholders(store: ModelStore):
         "classes",
         "metrics_summary",
         "needs_retrain",
+        "origin",
     }
 
 
