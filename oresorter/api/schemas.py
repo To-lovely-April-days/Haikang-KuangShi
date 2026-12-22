@@ -151,6 +151,43 @@ class RunOut(_Out):
     mcu_ack: bool | None
 
 
+class DensityBucketOut(_Out):
+    """某一段占用率下的统计；``*_ms`` 为 ``[平均, 最大]``。"""
+
+    from_pct: int
+    to_pct: int
+    seconds: float
+    chunks: int
+    stones: int
+    wait_ms: list[float]
+    segment_ms: list[float]
+    classify_ms: list[float]
+    over_budget_pct: float
+    dropped: int
+    eject_late: int
+
+
+class DensityOut(_Out):
+    """``GET /run/density``：石头密度自动记录的汇总。"""
+
+    camera_id: int
+    run_no: int
+    running: bool
+    started_at: str | None
+    elapsed_s: float
+    occupancy_pct: float
+    level: Literal["empty", "low", "mid", "high"]
+    occupancy_1min_pct: float
+    occupancy_max_pct: float
+    budget_ms: float
+    dropped: int
+    eject_late: int
+    recovered: int
+    images: int
+    failed: bool
+    buckets: list[DensityBucketOut]
+
+
 class StatsOut(_Out):
     """``state.stats`` / ``GET /run/stats``：速率为 int，延迟分位数为 float，累计值自本次 start 起。"""
 

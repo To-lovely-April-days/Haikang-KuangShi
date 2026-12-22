@@ -39,7 +39,7 @@ import numpy as np
 
 from oresorter.camera.base import Frame
 from oresorter.log import get_logger
-from oresorter.vision.segment import Particle
+from oresorter.vision.segment import DoneRegion, Particle
 
 log = get_logger(__name__)
 
@@ -154,6 +154,8 @@ class ChunkStitcher:
         self._pending: list[Particle] = []
         # 最近处理过的矿石外框（还在重叠区里的），判断拆出来的矿石是否处理过
         self._done: list[_Box] = []
+        # 与 _done 对应的掩码：(x0, 全局顶行, 全局尾行, alpha)，给分割用来扣掉处理过的矿石
+        self._done_masks: list[tuple[int, int, int, np.ndarray]] = []
         self._recovered = 0
         self._frames = 0
         self._dropped = 0
@@ -185,6 +187,24 @@ class ChunkStitcher:
         """``last_chunk`` 的别名（docs/02 §3.3 用词）。注意返回的是 ``ChunkInfo`` 而非 ``Frame``，
         没有 ``image`` 字段——拼接器刻意不保留整块图像。"""
         return self._last
+
+    @property
+    def recovered(self) -> int:
+        """累计补上处理的颗粒数（同 ``stats()["recovered"]``）。"""
+        return self._recovered
+
+    @property
+    def done_regions(self) -> list[DoneRegion]:
+        """最近一次 ``push`` 的处理图里已经处理过的矿石 ``(x, y, 掩码)``（处理图坐标，``y`` 可能为负）。
+
+        传给 ``segment(done=...)``：开了拆粘连时先把它们从连成一片的前景里扣掉，不必每块重拆。
+        """
+        end = self._y_offset + self._proc_h
+        return [
+            (x, top - self._y_offset, mask)
+            for x, top, tail, mask in self._done_masks
+            if tail >= self._y_offset and top < end
+        ]
 
     # ---- 拼接 ----
     def push(self, frame: Frame) -> tuple[np.ndarray, int]:
@@ -242,6 +262,7 @@ class ChunkStitcher:
             proc = img
             self._deferred_prev = None
             self._done = []
+            self._done_masks = []
             if prev is not None:
                 lost = len(self._deferred_cur) if self._deferred_cur is not None else 0
                 self._lost += lost
@@ -432,9 +453,16 @@ class ChunkStitcher:
         self._pending = pending
         out.sort(key=lambda q: q.trailing_line)
         self._done = [d for d in self._done if d[3] >= y_offset]
+        self._done_masks = [m for m in self._done_masks if m[2] >= y_offset]
         for q in out:
             x, y, w, h = q.bbox
-            self._done.append((x, y_offset + y, x + w - 1, y_offset + y + h - 1))
+            top, tail = y_offset + y, y_offset + y + h - 1
+            self._done.append((x, top, x + w - 1, tail))
+            ch, cw = q.crop_rgba.shape[:2]
+            if ch >= h and cw >= w:
+                my, mx = (ch - h) // 2, (cw - w) // 2
+                alpha = q.crop_rgba[my : my + h, mx : mx + w, 3]
+                self._done_masks.append((x, top, tail, alpha))
         self._selected += len(out)
         return out
 
@@ -479,6 +507,7 @@ class ChunkStitcher:
         """清空尾部缓存、块记录与全部计数；下一块按首块处理（不计 resets / lost）。"""
         self._pending = []
         self._done = []
+        self._done_masks = []
         self._recovered = 0
         self._tail = None
         self._buf_end = 0

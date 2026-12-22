@@ -36,6 +36,7 @@ from oresorter.log import get_logger
 from oresorter.mcu import McuLink, build_mcu_link
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import LinkEvent, McuError, McuNack
+from oresorter.runtime.density import DensityRecorder
 from oresorter.runtime.events import EventBus
 from oresorter.runtime.fleet import FleetService
 from oresorter.runtime.jobs import JobManager
@@ -179,6 +180,8 @@ class AppContext:
         for sub in ("models", "snapshots", "previews", "background", "logs", "captures"):
             ensure_dir(self.data_dir / sub)
         self.state_store = StateStore(self.data_dir / "state.json")
+        self.density: dict[int, DensityRecorder] = {}
+        """各相机最近一次分选的密度记录（停止后仍保留，供查询）。"""
         self.faults = FaultRegistry()
         self.events = EventBus()
         self.cameras: dict[int, Camera] = {c.id: build_camera(c) for c in cfg.cameras}

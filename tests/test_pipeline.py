@@ -456,7 +456,9 @@ def test_stop_within_two_seconds_and_threads_back_to_baseline(ctx: AppContext):
     pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
     assert pipe.healthy() is True, "未运行视为健康"
     pipe.start()
-    assert threading.active_count() == baseline + 4, "acquire + process + send + Mock 相机生产线程"
+    assert (
+        threading.active_count() == baseline + 5
+    ), "acquire + process + send + 密度记录 + Mock 相机"
     wait_until(lambda: pipe.stats()["chunks"] >= 2)
     assert pipe.healthy() is True
     assert ctx.cameras[1].streaming is True

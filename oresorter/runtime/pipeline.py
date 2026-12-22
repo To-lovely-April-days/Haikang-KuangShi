@@ -49,6 +49,7 @@ from oresorter.runtime.decision import (
     decide_batch,
     eject_items_counted,
 )
+from oresorter.runtime.density import ChunkSample, DensityRecorder
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor, to_tensor_batch
@@ -729,6 +730,8 @@ class Pipeline:
         self._busy_ms: deque[tuple[float, float, float]] = deque(maxlen=LEAD_WINDOW)
         self._eject_late = 0
         self._eject_past_close = 0
+        # 石头密度记录（只有 sort 模式；start 时建、stop 时收尾）
+        self._density: DensityRecorder | None = None
         # 粗找结果在相邻块之间复用（只由处理线程读写）
         self._coarse_cache = CoarseCache()
         self._last_received_t: float | None = None
@@ -846,6 +849,8 @@ class Pipeline:
         self._last_received_t = None
         self._last_processed_t = None
         self._consecutive_errors = 0
+        if self.mode == "sort":
+            self._start_density()
         prefix = f"pipe{self.camera.id}"
         self._threads = [
             threading.Thread(target=self._acquire_loop, name=f"{prefix}-acquire", daemon=True),
@@ -886,6 +891,9 @@ class Pipeline:
                 continue
             t.join(max(0.0, deadline - time.monotonic()))
         alive = [t.name for t in threads if t.is_alive() and t is not me]
+        density, self._density = self._density, None
+        if density is not None:
+            density.close()
         with self._q_cond:
             self._queue.clear()
         with self._send_cond:
@@ -895,6 +903,50 @@ class Pipeline:
         if was_running:
             log.info("流水线停止", extra={"camera": self.camera.id, "mode": self.mode})
         return not alive
+
+    # ---- 石头密度 ----
+    def _start_density(self) -> None:
+        """新开一次密度记录；失败只告警，不影响分选。"""
+        try:
+            self._density = DensityRecorder(
+                self.ctx.data_dir / "density",
+                self.camera.id,
+                chunk_lines=self.chunk_lines,
+                line_rate_hz=self.cam_cfg.line_rate_hz,
+                min_free_mb=self.ctx.cfg.system.min_free_disk_mb,
+            )
+            self.ctx.density[self.camera.id] = self._density
+        except Exception as exc:
+            self._density = None
+            log.warning("密度记录无法启动", extra={"camera": self.camera.id, "err": str(exc)})
+
+    def _record_density(
+        self,
+        rec: DensityRecorder,
+        frame: Frame,
+        particles: list[Particle],
+        blown: int,
+        ms: tuple[float, float, float],
+    ) -> None:
+        h, w = frame.image.shape[:2]
+        x0 = max(0, self.cam_cfg.start_px - self.cam_cfg.offset_x)
+        x1 = min(w, self.cam_cfg.end_px - self.cam_cfg.offset_x)
+        cov = self._coarse_cache.coverage(h, x0, x1)
+        if cov is None:  # 小图不走粗找：用这一块处理完的矿石面积估计
+            cov = min(1.0, sum(p.area for p in particles) / max(1, h * (x1 - x0)))
+        rec.add(
+            frame,
+            ChunkSample(
+                time.monotonic(),
+                cov,
+                len(particles),
+                blown,
+                *ms,
+                self._queue_dropped,
+                self._eject_late,
+                self.stitcher.recovered,
+            ),
+        )
 
     # ---- 预览 ----
     @property
@@ -967,14 +1019,17 @@ class Pipeline:
             # 背景自适应会原地改背景，粗找缓存就不能用了。
             used = self.stitcher.overlap_used
             proc.append(image)
+            if adapt:
+                self._coarse_cache.reset()
             parts = segment(
                 image,
                 bg,
                 settings,
                 skip_above=used - 1 if used > 0 else None,
-                coarse_cache=None if adapt else self._coarse_cache,
+                coarse_cache=self._coarse_cache,
                 origin_line=self.stitcher.y_offset,
                 lazy_bottom=True,  # 还没过完的矿石只定位、不细算：它们这一块反正要留给下一块
+                done=self.stitcher.done_regions,
             )
             if adapt:
                 self._adapt_background(image, bg, settings)
@@ -993,16 +1048,15 @@ class Pipeline:
         else:
             res = self.sink.handle(frame, particles)
         now = time.monotonic()
+        ms = (
+            (t_start - float(frame.ts)) * 1000.0,
+            (t_seg - t_start) * 1000.0,
+            (now - t_seg) * 1000.0,
+        )
         if particles or res.eject:
             # 只记有矿石的块：空块占绝大多数，混在一起看不出有矿石时到底花了多久
             with self._lead_lock:
-                self._busy_ms.append(
-                    (
-                        (t_start - float(frame.ts)) * 1000.0,
-                        (t_seg - t_start) * 1000.0,
-                        (now - t_seg) * 1000.0,
-                    )
-                )
+                self._busy_ms.append(ms)
         latency_ms = max(0.0, (now - float(frame.ts)) * 1000.0)
         if self.mode == "sort":
             self.ctx.stats.on_chunk(latency_ms, res.n_particles, res.blown, res.per_class or None)
@@ -1026,6 +1080,14 @@ class Pipeline:
                     "queue_len": len(self._queue),
                 },
             )
+        density = self._density
+        if density is not None:  # 放在喷阀指令发出之后
+            try:
+                self._record_density(density, frame, particles, res.blown, ms)
+            except Exception:
+                self._density = None
+                density.close(0.0)
+                log.warning("密度记录出错，本次运行不再记录", exc_info=True)
         return ChunkResult(
             seq=int(frame.seq),
             line_start=int(frame.line_start),

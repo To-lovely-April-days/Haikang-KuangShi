@@ -25,6 +25,7 @@ import os
 import subprocess
 import threading
 import time
+import zipfile
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +63,7 @@ from oresorter.mcu import protocol as P
 from oresorter.mcu.link import McuDisconnected, McuError, McuNack, McuTimeout
 from oresorter.ml.train import TrainError
 from oresorter.runtime import state as S
+from oresorter.runtime.density import empty_summary, latest_files, latest_summary
 from oresorter.runtime.jobs import JobConflict, JobType
 from oresorter.runtime.pipeline import (
     PIPELINE_ERROR_FAULT,
@@ -296,6 +298,41 @@ class RuntimeService:
         }
         snap["pipelines"] = {str(cid): p.stats() for cid, p in self.ctx.pipelines.items()}
         return snap
+
+    def _density_camera(self, camera_id: int | None) -> int:
+        ids = [c.id for c in self.cfg.cameras]
+        if camera_id is None and ids:
+            return ids[0]
+        if camera_id not in ids:
+            raise ApiError("NOT_FOUND", f"没有相机 {camera_id}", {"camera_id": camera_id})
+        return int(camera_id)
+
+    def density(self, camera_id: int | None = None) -> dict[str, Any]:
+        """``GET /run/density``：本次（或最近一次）分选的石头密度汇总；从没运行过时 ``run_no=0``。"""
+        cam = self._density_camera(camera_id)
+        rec = self.ctx.density.get(cam)
+        if rec is not None:
+            return rec.summary()
+        return latest_summary(self.ctx.data_dir / "density", cam) or empty_summary(cam)
+
+    def export_density(self, camera_id: int | None = None) -> Path:
+        """``GET /run/density/export``：最近一次分选的记录和画面打成 zip；分选中 409（读盘会抢资源）。"""
+        cam = self._density_camera(camera_id)
+        if self.ctx.run_state in ("running", "paused"):
+            raise ApiError("CONFLICT", "分选中不能导出，请先停止", {"reasons": ["ALREADY_RUNNING"]})
+        files = latest_files(self.ctx.data_dir / "density", cam)
+        if not files:
+            raise ApiError("NOT_FOUND", "还没有密度记录，请先运行一次分选", {"camera_id": cam})
+        out = ensure_dir(self.ctx.data_dir / "exports") / f"density_cam{cam}.zip"
+        tmp = out.with_name(f".{out.name}.{threading.get_ident()}.tmp")
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED, strict_timestamps=False) as z:
+                for p in files:
+                    z.write(p, p.name)
+            os.replace(tmp, out)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return out
 
     # ==================================================================================
     # 运行控制

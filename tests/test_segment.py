@@ -1174,6 +1174,7 @@ def test_dense_piles_chunked_matches_whole_image():
                 coarse_cache=cache,
                 origin_line=st.y_offset,
                 lazy_bottom=True,
+                done=st.done_regions,
             )
 
         for p in st.process(frame, seg):
@@ -1182,3 +1183,50 @@ def test_dense_piles_chunked_matches_whole_image():
     assert len(whole) > 20 and st.stats()["recovered"] > 0
     assert all(max(overlap(a, b) for b in out) > 0.12 for a in whole), "有矿石整颗没处理"
     assert not any(overlap(a, b) > 0.8 for i, a in enumerate(out) for b in out[:i]), "重复输出"
+
+
+def test_done_stone_is_erased_before_splitting():
+    """连成一片的两颗，上面那颗已处理过：只给出剩下那颗，不再拆一遍、也不再重复给出。"""
+    img = _canvas(1024, 1024)
+    cv2.circle(img, (400, 400), 150, RED, -1)
+    cv2.circle(img, (400, 680), 150, RED, -1)
+    cfg = _settings(split_touching=True)
+    both = sg.segment(img, None, cfg, coarse_scale=4)
+    assert len(both) == 2 and all("split_from" in p.extra for p in both)
+    first = both[0]
+    x, y, w, h = first.bbox
+    m = cfg.margin_px
+    done = [(x, y, first.crop_rgba[m : m + h, m : m + w, 3])]
+    rest = sg.segment(img, None, cfg, coarse_scale=4, done=done)
+    assert [(p.bbox, p.area) for p in rest] == [(both[1].bbox, both[1].area)]
+    # 没开拆粘连时不扣，结果与不给 done 一样
+    plain = _settings()
+    a = sg.segment(img, None, plain, coarse_scale=4)
+    b = sg.segment(img, None, plain, coarse_scale=4, done=done)
+    assert [(p.bbox, p.area) for p in a] == [(p.bbox, p.area) for p in b]
+
+
+def test_erase_done_clips_to_roi():
+    mask = np.full((10, 10), 255, np.uint8)
+    region = np.full((6, 6), 255, np.uint8)
+    sg._erase_done(mask, 100, 50, [(97, 47, region), (108, 58, region), (0, -200, region)])
+    want = np.full((10, 10), 255, np.uint8)
+    want[:3, :3] = 0
+    want[8:, 8:] = 0
+    assert np.array_equal(mask, want)
+
+
+def test_convex_stone_skips_splitting(monkeypatch):
+    """轮廓没有凹口的单颗不走拆分；两颗相切的照拆。"""
+    calls = []
+    real = sg.split_touching_mask
+    monkeypatch.setattr(
+        sg, "split_touching_mask", lambda m, **k: calls.append(m.shape) or real(m, **k)
+    )
+    img = _canvas(600, 1000)
+    cv2.ellipse(img, (200, 300), (150, 100), 20, 0, 360, RED, -1)
+    cfg = _settings(split_touching=True, split_concave=True)
+    assert len(sg.segment(img, None, cfg)) == 1 and calls == []
+    cv2.circle(img, (600, 300), 100, RED, -1)
+    cv2.circle(img, (790, 300), 100, RED, -1)
+    assert len(sg.segment(img, None, cfg)) == 3 and len(calls) == 1

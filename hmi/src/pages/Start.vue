@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 开始页：运行 / 暂停 / 停止、使用方案（含调用方案弹窗）、运行条件、本次运行统计。
-import { computed, ref, watch } from "vue";
-import { API, patch, post, upload } from "../api";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { API, get, patch, post, upload } from "../api";
 import { S, currentModel, deployedId, faultText, faults, jobDone, refreshModels, runChecks, runState } from "../store";
 import { confirm, run, toast, toastWarnings } from "../ui";
 
@@ -136,6 +136,37 @@ function modelStatus(m: any) {
   return { cls: "warn", text: "未训练" };
 }
 
+// ---- 石头密度（后端自动记录，这里只显示）----
+const density = ref<any>(null);
+const showDensity = ref(false);
+async function loadDensity() {
+  try {
+    density.value = await get("/run/density");
+  } catch {
+    /* 保留上次结果 */
+  }
+}
+loadDensity();
+const densityTimer = window.setInterval(loadDensity, 2000);
+onBeforeUnmount(() => clearInterval(densityTimer));
+const LEVEL: Record<string, { cls: string; text: string }> = {
+  empty: { cls: "idle", text: "空" },
+  low: { cls: "ok", text: "稀" },
+  mid: { cls: "info", text: "适中" },
+  high: { cls: "warn", text: "密" },
+};
+const level = computed(() => LEVEL[density.value?.level] ?? LEVEL.empty);
+const sorting = computed(() => runState.value === "running" || runState.value === "paused");
+const dur = (s?: number) => (s == null ? "—" : s < 60 ? `${Math.round(s)} 秒` : `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`);
+const ms2 = (v?: number[]) => (v ? `${v[0]} / ${v[1]}` : "—");
+function exportDensity() {
+  const a = document.createElement("a");
+  a.href = `${API}/run/density/export`;
+  a.download = "";
+  a.click();
+  toast("正在导出，文件会保存到浏览器的下载目录");
+}
+
 // ---- 统计 ----
 const stats = computed(() => S.state?.stats ?? {});
 const blowSet = computed(() => new Set<string>(S.params?.blow?.classes ?? []));
@@ -214,13 +245,59 @@ const perClass = computed(() => {
           <div v-if="!perClass.length" class="hint" style="font-size: 13px">还没有数据。</div>
         </div>
         <p class="hint" style="margin: 0; font-size: 13px">紫色 = 设为吹出的类别。</p>
-        <div style="margin-top: auto; display: flex; justify-content: space-between; font-size: 13px; color: #394150">
+        <div style="margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px">
+          <span style="display: inline-flex; align-items: center; gap: 6px">石头密度 <b>{{ sorting ? (density?.occupancy_1min_pct ?? 0) + "%" : "—" }}</b> <span v-if="sorting" class="chip" :class="level.cls">{{ level.text }}</span></span>
+          <button class="btn ghost sm" @click="showDensity = true">密度记录</button>
+        </div>
+        <div style="display: flex; justify-content: space-between; font-size: 13px; color: #394150">
           <span>累计颗粒 {{ stats.particles_total ?? 0 }}</span><span>累计吹出 {{ stats.blown_total ?? 0 }}</span><span>处理延时 {{ Math.round(stats.chunk_latency_ms_p50 ?? 0) }} ms</span>
         </div>
       </section>
     </div>
 
     <Teleport to="#screen">
+    <template v-if="showDensity">
+      <div class="mask" style="z-index: 20"></div>
+      <div class="dlg" role="dialog" aria-label="密度记录" style="z-index: 21; left: 170px; top: 90px; width: 940px; height: 620px">
+        <div class="dlg-h">密度记录 <span style="font-size: 13px; font-weight: 400">分选时自动记录，不影响分选速度</span></div>
+        <div class="dlg-b" style="overflow: auto">
+          <div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px">
+            <div><div class="hint">记录时长</div><div style="font-size: 20px; font-weight: 700">{{ dur(density?.elapsed_s) }}</div></div>
+            <div><div class="hint">最密时占皮带</div><div style="font-size: 20px; font-weight: 700">{{ density?.occupancy_max_pct ?? 0 }}%</div></div>
+            <div><div class="hint">来不及丢掉的画面</div><div style="font-size: 20px; font-weight: 700" :style="density?.dropped ? 'color:#8c1d14' : ''">{{ density?.dropped ?? 0 }} 段</div></div>
+            <div><div class="hint">迟到的吹气指令</div><div style="font-size: 20px; font-weight: 700" :style="density?.eject_late ? 'color:#8c1d14' : ''">{{ density?.eject_late ?? 0 }} 条</div></div>
+            <div><div class="hint">存下的密集画面</div><div style="font-size: 20px; font-weight: 700">{{ density?.images ?? 0 }} 张</div></div>
+          </div>
+          <table class="tbl">
+            <thead>
+              <tr><th>石头占皮带</th><th>时长</th><th>排队 ms</th><th>找石头 ms</th><th>分类 ms</th><th>超时的画面</th><th>丢画面</th><th>指令迟到</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="b in density?.buckets ?? []" :key="b.from_pct">
+                <td>{{ b.from_pct }}% ~ {{ b.to_pct }}%</td>
+                <td>{{ dur(b.seconds) }}</td>
+                <td>{{ ms2(b.wait_ms) }}</td>
+                <td>{{ ms2(b.segment_ms) }}</td>
+                <td>{{ ms2(b.classify_ms) }}</td>
+                <td :style="b.over_budget_pct >= 10 ? 'color:#8c1d14;font-weight:600' : ''">{{ b.over_budget_pct }}%</td>
+                <td :style="b.dropped ? 'color:#8c1d14;font-weight:600' : ''">{{ b.dropped }}</td>
+                <td :style="b.eject_late ? 'color:#8c1d14;font-weight:600' : ''">{{ b.eject_late }}</td>
+              </tr>
+              <tr v-if="!density?.buckets?.length"><td colspan="8" style="color: #4a5260">还没有记录，运行分选后自动开始。</td></tr>
+            </tbody>
+          </table>
+          <p v-if="density?.budget_ms" class="hint" style="margin: 12px 0 0; font-size: 13px">耗时写的是“平均 / 最大”。每段画面要在 {{ density.budget_ms }} ms 内算完，超过就会排队。越密的行超时越多，说明是石头太密处理不过来；“找石头”和“分类”哪一列大，就是哪一步慢。</p>
+          <p v-if="density?.failed" class="hint" style="margin: 8px 0 0; font-size: 13px; color: #8c1d14">这次记录中途出错停止了，分选不受影响。</p>
+        </div>
+        <div class="dlg-f">
+          <span class="hint" style="font-size: 13px">{{ sorting ? "停止分选后才能导出。" : "导出的文件里有每秒的记录和最密的画面。" }}</span>
+          <div style="display: flex; gap: 10px">
+            <button class="btn ghost" @click="showDensity = false">关闭</button>
+            <button class="btn" :disabled="sorting || !density?.run_no" @click="exportDensity">导出记录</button>
+          </div>
+        </div>
+      </div>
+    </template>
     <template v-if="showDeploy">
       <div class="mask" style="z-index: 20"></div>
       <div class="dlg" role="dialog" aria-label="调用方案" style="z-index: 21; left: 170px; top: 90px; width: 940px; height: 620px">

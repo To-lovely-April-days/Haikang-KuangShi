@@ -290,7 +290,7 @@ def test_deploy_then_run_pause_stop(ctx: AppContext, trained_model_dir: Path, ev
     assert svc.stop() == {"run_state": "stopped", "mcu_ack": True}
     assert time.monotonic() - t0 < 3.0
     assert model.state == P.McuState.STOPPED and ctx.pipeline is None and not pipe.running
-    assert threading.active_count() == base_threads - 4, "3 条流水线线程 + Mock 相机生产线程"
+    assert threading.active_count() == base_threads - 5, "3 条流水线线程 + 密度记录 + Mock 相机生产线程"
     states = [e["data"]["run_state"] for e in events if e["type"] == "state"]
     assert {"running", "paused", "stopped"} <= set(states)
     # 删除部署中的模型 → 409；删除其它模型可以

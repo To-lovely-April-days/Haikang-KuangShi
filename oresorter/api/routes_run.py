@@ -1,4 +1,4 @@
-"""运行控制：POST /run/start|pause|stop、GET /run/stats（docs/03 §4）。
+"""运行控制：POST /run/start|pause|stop、GET /run/stats、GET /run/density（docs/03 §4）。
 
 业务规则（409 原因、MCU 下发、流水线启停）全部在 ``RuntimeService`` 中，这里只做转发。
 """
@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import FileResponse
 
 from oresorter.api.routes_system import get_runtime
-from oresorter.api.schemas import RequestIdBody, RunOut, StatsOut
+from oresorter.api.schemas import DensityOut, RequestIdBody, RunOut, StatsOut
 
 router = APIRouter(tags=["run"])
 
@@ -37,3 +38,22 @@ def run_stop(request: Request, body: RequestIdBody | None = None) -> dict[str, A
 def run_stats(request: Request) -> dict[str, Any]:
     """与 ``state.stats`` 同结构，另含 ``since_start`` 累计与各流水线统计。"""
     return get_runtime(request).run_stats()
+
+
+@router.get("/run/density", response_model=DensityOut)
+def run_density(
+    request: Request,
+    camera_id: int | None = Query(None, description="相机编号；缺省取第一台"),
+) -> dict[str, Any]:
+    """本次（停止后为最近一次）分选的石头密度：占用率、按占用率分段的各环节耗时。"""
+    return get_runtime(request).density(camera_id)
+
+
+@router.get("/run/density/export", response_class=FileResponse)
+def run_density_export(
+    request: Request,
+    camera_id: int | None = Query(None, description="相机编号；缺省取第一台"),
+) -> FileResponse:
+    """最近一次分选的记录（zip：每秒一行的 csv、汇总 json、最密的画面）；分选中 → 409。"""
+    path = get_runtime(request).export_density(camera_id)
+    return FileResponse(path, media_type="application/zip", filename=path.name)

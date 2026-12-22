@@ -902,3 +902,20 @@ def test_split_piece_of_already_processed_blob_is_not_repeated():
     st.push(_blank(1))
     halves = [_box_particle(10, 20, 20, 30, 200, True), _box_particle(10, 50, 20, 30, 200, True)]
     assert st.select(halves, 200) == [] and st.stats()["recovered"] == 0
+
+
+def test_done_regions_follow_the_processed_image():
+    """处理过的矿石按处理图坐标给出；断块后清空。"""
+    st = ChunkStitcher(100)
+    st.push(_blank(0))
+    p = _box_particle(10, 30, 20, 40, 100)
+    p.crop_rgba = np.full((46, 26, 4), 255, np.uint8)  # 外扩 3 像素
+    assert st.select([p], 100) == [p]
+    st.push(_blank(1))
+    [(x, y, mask)] = st.done_regions
+    assert (x, y, mask.shape) == (10, 30, (40, 20))
+    st.select([], 200)
+    st.push(_blank(2))  # 处理图从第 100 行开始，这颗已经离开
+    assert st.done_regions == []
+    st.push(_blank(5))
+    assert st.done_regions == []

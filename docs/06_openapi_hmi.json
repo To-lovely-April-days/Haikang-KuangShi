@@ -1131,6 +1131,184 @@
         "title": "ClearedOut",
         "type": "object"
       },
+      "DensityBucketOut": {
+        "additionalProperties": true,
+        "properties": {
+          "chunks": {
+            "title": "Chunks",
+            "type": "integer"
+          },
+          "classify_ms": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Classify Ms",
+            "type": "array"
+          },
+          "dropped": {
+            "title": "Dropped",
+            "type": "integer"
+          },
+          "eject_late": {
+            "title": "Eject Late",
+            "type": "integer"
+          },
+          "from_pct": {
+            "title": "From Pct",
+            "type": "integer"
+          },
+          "over_budget_pct": {
+            "title": "Over Budget Pct",
+            "type": "number"
+          },
+          "seconds": {
+            "title": "Seconds",
+            "type": "number"
+          },
+          "segment_ms": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Segment Ms",
+            "type": "array"
+          },
+          "stones": {
+            "title": "Stones",
+            "type": "integer"
+          },
+          "to_pct": {
+            "title": "To Pct",
+            "type": "integer"
+          },
+          "wait_ms": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Wait Ms",
+            "type": "array"
+          }
+        },
+        "required": [
+          "from_pct",
+          "to_pct",
+          "seconds",
+          "chunks",
+          "stones",
+          "wait_ms",
+          "segment_ms",
+          "classify_ms",
+          "over_budget_pct",
+          "dropped",
+          "eject_late"
+        ],
+        "title": "DensityBucketOut",
+        "type": "object"
+      },
+      "DensityOut": {
+        "additionalProperties": true,
+        "properties": {
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/DensityBucketOut"
+            },
+            "title": "Buckets",
+            "type": "array"
+          },
+          "budget_ms": {
+            "title": "Budget Ms",
+            "type": "number"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "dropped": {
+            "title": "Dropped",
+            "type": "integer"
+          },
+          "eject_late": {
+            "title": "Eject Late",
+            "type": "integer"
+          },
+          "elapsed_s": {
+            "title": "Elapsed S",
+            "type": "number"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "boolean"
+          },
+          "images": {
+            "title": "Images",
+            "type": "integer"
+          },
+          "level": {
+            "enum": [
+              "empty",
+              "low",
+              "mid",
+              "high"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "occupancy_1min_pct": {
+            "title": "Occupancy 1Min Pct",
+            "type": "number"
+          },
+          "occupancy_max_pct": {
+            "title": "Occupancy Max Pct",
+            "type": "number"
+          },
+          "occupancy_pct": {
+            "title": "Occupancy Pct",
+            "type": "number"
+          },
+          "recovered": {
+            "title": "Recovered",
+            "type": "integer"
+          },
+          "run_no": {
+            "title": "Run No",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          }
+        },
+        "required": [
+          "camera_id",
+          "run_no",
+          "running",
+          "started_at",
+          "elapsed_s",
+          "occupancy_pct",
+          "level",
+          "occupancy_1min_pct",
+          "occupancy_max_pct",
+          "budget_ms",
+          "dropped",
+          "eject_late",
+          "recovered",
+          "images",
+          "failed",
+          "buckets"
+        ],
+        "title": "DensityOut",
+        "type": "object"
+      },
       "DiagStepOut": {
         "properties": {
           "code": {
@@ -4745,6 +4923,81 @@
         "summary": "Put Params",
         "tags": [
           "params"
+        ]
+      }
+    },
+    "/api/v1/run/density": {
+      "get": {
+        "operationId": "run_density_api_v1_run_density_get",
+        "parameters": [
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DensityOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Run Density",
+        "tags": [
+          "run"
+        ]
+      }
+    },
+    "/api/v1/run/density/export": {
+      "get": {
+        "operationId": "run_density_export_api_v1_run_density_export_get",
+        "parameters": [
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Run Density Export",
+        "tags": [
+          "run"
         ]
       }
     },

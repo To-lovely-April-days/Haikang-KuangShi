@@ -46,6 +46,9 @@ log = get_logger(__name__)
 
 Background = ColumnBackground | ColorBackground
 
+DoneRegion = tuple[int, int, np.ndarray]
+"""已经处理过的一颗矿石 ``(x, y, 掩码)``：掩码左上角在图像里的位置，非 0 处是这颗矿石。"""
+
 SPLIT_MIN_PEAK_PX = 3.0
 """拆粘连：距离变换峰值小于此值（颗粒半径太小）不尝试拆分。"""
 
@@ -130,6 +133,10 @@ SPLIT_HALF_MIN_AREA = 20_000
 """拆粘连：连通域面积不小于它（约 160 像素见方）时在缩小一半的掩码上找峰和鞍点，计算量约为 1/4；
 归属再放大回原分辨率，交界处与原尺寸计算最多差一两个像素。"""
 
+SPLIT_SKIP_SOLIDITY = 0.95
+"""拆分前先看轮廓：面积 / 凸包面积不小于它的连通域没有凹进去的地方，是单颗，不必再拆。
+两颗相切的圆是 0.88；轻微重叠的也有明显凹口。"""
+
 COARSE_OVERSIZE_FACTOR = 2.0
 """粗找时一个区域的前景估计面积超过 ``max_area_px`` 的这个倍数就直接丢弃（背景没取对时整幅画面
 都是"前景"，不值得再到原图上细算；留 2 倍余量是因为抽样估计的面积有误差）。开了拆粘连时不丢弃。"""
@@ -195,6 +202,9 @@ class CoarseCache:
     """上一幅处理图的粗掩码（未膨胀），``(h // scale, ceil(w / scale)) uint8``。"""
     end_line: int = 0
     """上一幅处理图末行的全局行号 + 1。"""
+    scale: int = 0
+    latest: np.ndarray | None = None
+    """最近一幅处理图的粗掩码（不管能不能给下一幅复用）；算占用率用。"""
     hits: int = 0
     misses: int = 0
 
@@ -202,7 +212,21 @@ class CoarseCache:
         """清空（断块、背景或参数变化后调用；不清计数）。"""
         self.key = None
         self.raw = None
+        self.latest = None
         self.end_line = 0
+
+    def coverage(self, lines: int, x0: int, x1: int) -> float | None:
+        """最近一幅处理图最后 ``lines`` 行、列 ``[x0, x1)`` 内的前景比例；没走粗找时返回 None。
+
+        掩码是分割时现成的，这里只数一遍（4096 宽、256 行时约 6 万个点，微秒级）。
+        """
+        m = self.latest
+        if m is None or self.scale < 1:
+            return None
+        s = self.scale
+        rows = max(1, min(m.shape[0], int(lines) // s))
+        part = m[m.shape[0] - rows :, max(0, x0 // s) : max(1, x1 // s)]
+        return cv2.countNonZero(part) / part.size if part.size else None
 
 
 @dataclass(slots=True)
@@ -778,6 +802,27 @@ def _component_from_mask(
 # --------------------------------------------------------------------------------------
 
 
+def _is_convex(roi_mask: np.ndarray) -> bool:
+    """轮廓几乎没有凹口（见 ``SPLIT_SKIP_SOLIDITY``）；``roi_mask`` 是单个连通域。"""
+    contours, _ = cv2.findContours(
+        roi_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    outline = max(contours, key=len)
+    hull = cv2.contourArea(cv2.convexHull(outline))
+    return hull > 0 and cv2.contourArea(outline) >= SPLIT_SKIP_SOLIDITY * hull
+
+
+def _erase_done(mask: np.ndarray, x0: int, y0: int, done: Sequence[DoneRegion]) -> None:
+    """把处理过的矿石从 ROI 掩码里原地扣掉；``(x0, y0)`` 是 ROI 左上角在图像里的位置。"""
+    h, w = mask.shape
+    for dx, dy, dm in done:
+        ax, ay = dx - x0, dy - y0
+        xa, ya = max(0, ax), max(0, ay)
+        xb, yb = min(w, ax + dm.shape[1]), min(h, ay + dm.shape[0])
+        if xa < xb and ya < yb:
+            mask[ya:yb, xa:xb][dm[ya - ay : yb - ay, xa - ax : xb - ax] > 0] = 0
+
+
 def _find_components(
     mask: np.ndarray, settings: CaptureSettings, image: np.ndarray | None = None
 ) -> list[_Component]:
@@ -801,7 +846,7 @@ def _find_components(
         if area < min_area:
             continue
         roi_mask = labels[y : y + h, x : x + w] == lbl
-        if settings.split_touching or settings.split_concave:
+        if (settings.split_touching or settings.split_concave) and not _is_convex(roi_mask):
             parts = None
             try:
                 if settings.split_touching:
@@ -888,6 +933,7 @@ def _coarse_raw(
         cache.key, cache.raw, cache.end_line = key, raw, int(origin_line) + h
     else:
         cache.reset()
+    cache.latest, cache.scale = raw, s
     return raw
 
 
@@ -1019,6 +1065,7 @@ def _find_components_coarse(
     cache: CoarseCache | None = None,
     origin_line: int | None = None,
     lazy_bottom: bool = False,
+    done: Sequence[DoneRegion] = (),
 ) -> list[_Component]:
     """先粗后细的连通域：缩小图上找候选区域 → 只在候选区域的原图上算掩码与连通域。
 
@@ -1033,7 +1080,7 @@ def _find_components_coarse(
     与整幅处理的差别：只有粗找时一个抽样点都没踩中的细碎前景（宽度不足 ``scale`` 像素的细丝、噪点）
     会被忽略；它们本来也过不了腐蚀或 ``min_area_px``。
 
-    ``skip_above`` / ``cache`` / ``origin_line`` / ``lazy_bottom`` 见 :func:`segment`。
+    ``skip_above`` / ``cache`` / ``origin_line`` / ``lazy_bottom`` / ``done`` 见 :func:`segment`。
     """
     h, w = image.shape[:2]
     s = int(scale)
@@ -1081,6 +1128,8 @@ def _find_components_coarse(
         allow = np.zeros(mask.shape, np.uint8)
         allow[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = own[: ay1 - ay0, : ax1 - ax0]
         mask[allow == 0] = 0
+        if splitting:
+            _erase_done(mask, x0, y0, done)
         comps = _find_components(mask, settings, roi)
         for c in comps:
             bx, by, bw, bh = c.bbox
@@ -1146,6 +1195,7 @@ def segment(
     coarse_cache: CoarseCache | None = None,
     origin_line: int | None = None,
     lazy_bottom: bool = False,
+    done: Sequence[DoneRegion] = (),
 ) -> list[Particle]:
     """把一幅 RGB 图分割成矿石列表（流程见模块 docstring）。
 
@@ -1167,6 +1217,10 @@ def segment(
             候选区域的列范围（左右各大几个像素、不会更小）、真实顶沿、图像底边，``crop_rgba`` 是空数组。运行时流水线用：
             这些矿石本块反正要留给下一块，每块都细算、切图是白费（矿石多时处理会跟不上）。
             需要它的图时用 :func:`segment_bottom_region` 细算。只在走先粗后细、且没开拆粘连时起作用。
+
+        done: 已经处理过的矿石（拼接器的 ``done_regions``）。连成一片的矿石是一颗一颗过完的，开了拆粘连时
+            先把处理过的从前景里扣掉，剩下的才拆：不必每块把整片重拆一遍，拆开的位置也不会前后不一。
+            只在走先粗后细、且开了拆粘连时起作用。
 
     Returns:
         按 ``trailing_y`` 升序（同值按 x 升序）的 ``Particle`` 列表；``extra["label"]`` 为连通域编号，
@@ -1193,6 +1247,7 @@ def segment(
             cache=coarse_cache,
             origin_line=origin_line,
             lazy_bottom=lazy_bottom,
+            done=done,
         )
     else:
         comps = _find_components(mask_from_distance(bg.distance(image), settings), settings, image)
