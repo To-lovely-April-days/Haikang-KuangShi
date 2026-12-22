@@ -603,27 +603,30 @@ def _edge_path(
     cost = 1.0 / (1.0 + edge / base)
     cost[~inside] = 50.0
     rows = 2 * half + 1
-    # 每一步从相邻 2·slope+1 个偏移转移过来；padded 两端补 inf，第 j 行对应偏移变化 d = j − slope
+    # 每一步从相邻 2·slope+1 个偏移转移过来：totals[k] 是走到第 k 步各偏移的最小总代价（两端补 inf）。
+    # 前推时只求最小值、不记来路，回溯时只对路径上的点重算一次来路，结果一样而快得多
     slope = CONCAVE_PATH_SLOPE
-    padded = np.full(rows + 2 * slope, np.inf, np.float32)
-    padded[slope + half] = 0.0
-    moves = np.stack([padded[2 * slope - j : 2 * slope - j + rows] for j in range(2 * slope + 1)])
+    width = 2 * slope + 1
+    totals = np.full((n + 1, rows + 2 * slope), np.inf, np.float32)
+    totals[0, slope + half] = 0.0
+    # windows[k, d] = 上一步偏移变化 d − slope 对应的那一段（共享内存的视图）
+    windows = np.lib.stride_tricks.sliding_window_view(totals, rows, axis=1)
     penalty = (0.02 * np.abs(np.arange(-slope, slope + 1)))[:, None].astype(np.float32)
-    back = np.zeros((n + 1, rows), np.int8)
-    cost_t = cost.T
-    cols = np.arange(rows)
+    moves = np.empty((width, rows), np.float32)
+    cost_t = np.ascontiguousarray(cost.T)
     for k in range(1, n + 1):
-        for j in range(2 * slope + 1):
-            moves[j] = padded[2 * slope - j : 2 * slope - j + rows]
-        moves += penalty
-        arg = moves.argmin(axis=0)
-        padded[slope : slope + rows] = moves[arg, cols] + cost_t[k]
-        back[k] = arg - slope
+        np.add(windows[k - 1], penalty, out=moves)
+        row = totals[k, slope : slope + rows]
+        np.minimum.reduce(moves, axis=0, out=row)
+        row += cost_t[k]
     idx = half
     offs = np.empty(n + 1, np.int64)
-    for k in range(n, -1, -1):
-        offs[k] = idx
-        idx -= int(back[k, idx])
+    offs[n] = idx
+    pen = penalty[::-1, 0]
+    for k in range(n, 0, -1):
+        # 并列时取偏移较大的来路
+        idx += slope - int((totals[k - 1, idx : idx + width][::-1] + pen).argmin())
+        offs[k - 1] = idx
     steps = np.arange(n + 1)
     # 只统计离外轮廓有一点距离的路径点：两端贴着外轮廓，那里的梯度本来就大，会虚高
     away = (
@@ -639,14 +642,27 @@ def _edge_path(
     return np.stack([p0[0] + u[0] * steps + v[0] * off, p0[1] + u[1] * steps + v[1] * off], axis=1)
 
 
+_Piece = tuple[np.ndarray, int, int]
+"""一块掩码 ``(uint8 0/255, x, y)``：只截到自己的外框再补一圈 0，``(x, y)`` 是左上角在整块画布里的位置。"""
+
+
+def _tight_piece(mask: np.ndarray, ox: int, oy: int) -> _Piece:
+    """把画布 ``(ox, oy)`` 处的 bool / uint8 掩码截到自己的外框（四周补一圈 0）。"""
+    m = mask.view(np.uint8) if mask.dtype == bool else mask
+    x, y, w, h = cv2.boundingRect(m)
+    crop = cv2.compare(m[y : y + h, x : x + w], 0, cv2.CMP_NE)
+    return cv2.copyMakeBorder(crop, 1, 1, 1, 1, cv2.BORDER_CONSTANT), ox + x - 1, oy + y - 1
+
+
 def _concave_cut(
-    m: np.ndarray, min_piece: int, gray: np.ndarray | None = None
-) -> tuple[np.ndarray, np.ndarray] | None:
+    piece: _Piece, min_piece: int, gray: np.ndarray | None = None
+) -> tuple[_Piece, _Piece] | None:
     """在一个连通域上找一条"凹口对凹口"的切线并切开；找不到合格的切线返回 ``None``。
 
-    ``m`` 是 uint8 (0/255) 掩码，``gray`` 是同尺寸灰度图（给出时切线沿看得见的交界线走，见
-    ``_edge_path``；没有或交界线不明显时用直线）。判据见 ``split_concave_mask``。
+    只在这一块自己的外框里算（一大堆要切好几刀，每刀都算整堆的话，切得越多越慢）。``gray`` 是整块画布的
+    灰度图（给出时切线沿看得见的交界线走，见 ``_edge_path``；没有时用直线）。判据见 ``split_concave_mask``。
     """
+    m, ox, oy = piece
     contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         return None
@@ -696,26 +712,31 @@ def _concave_cut(
         cv2.line(cut, a_pt, b_pt, 0, 3)
     else:
         # 有图像时必须看得见交界线才切：花生形 / 哑铃形的单块石头也有一对相对的凹口，但中间没有交界线
-        path = _edge_path(gray, m, pi, pj)
+        # 梯度要用到这一块外面的像素，所以在整块画布上算
+        canvas = np.zeros(gray.shape, np.uint8)
+        canvas[oy : oy + m.shape[0], ox : ox + m.shape[1]] = m
+        shift = np.array([ox, oy], np.float64)
+        path = _edge_path(gray, canvas, pi + shift, pj + shift)
         if path is None:
             return None
-        cv2.polylines(cut, [np.rint(path).astype(np.int32)], False, 0, 3)
+        cv2.polylines(cut, [np.rint(path - shift).astype(np.int32)], False, 0, 3)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cut, connectivity=4, ltype=cv2.CV_32S)
     piece_floor = max(float(min_piece), CONCAVE_MIN_PIECE_RATIO * area)
     big = [k for k in range(1, int(n)) if int(stats[k, cv2.CC_STAT_AREA]) >= min_piece]
     if len(big) != 2 or any(int(stats[k, cv2.CC_STAT_AREA]) < piece_floor for k in big):
         return None
     # 被切线抹掉的像素和切出来的小碎屑按最近的一块归属，保证两块的并集等于原掩码
-    seeds = np.where(np.isin(labels, big), 0, 255).astype(np.uint8)
+    lut = np.full(int(n), 255, np.uint8)
+    lut[big] = 0
+    seeds = lut[labels]
     _, nearest = cv2.distanceTransformWithLabels(
         seeds, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
     )
-    owner = np.zeros(int(nearest.max()) + 1, np.int32)
-    zero = seeds == 0
-    owner[nearest[zero]] = labels[zero]
-    full = owner[nearest]
+    second = np.zeros(int(nearest.max()) + 1, bool)
+    second[nearest[labels == big[1]]] = True
+    is_second = second[nearest]
     fg = m > 0
-    return (full == big[0]) & fg, (full == big[1]) & fg
+    return _tight_piece(~is_second & fg, ox, oy), _tight_piece(is_second & fg, ox, oy)
 
 
 def split_concave_mask(
@@ -752,8 +773,9 @@ def split_concave_mask(
     m = np.asarray(roi_mask)
     if m.ndim != 2:
         raise ValueError(f"roi_mask 必须是二维掩码，得到 shape={m.shape}")
-    # 补一圈 0：贴着 bbox 边的轮廓也能正常求凸包缺陷
-    work = cv2.copyMakeBorder((m > 0).astype(np.uint8) * 255, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    if not m.any():
+        return None
+    h, w = m.shape
     gray = None
     if image is not None:
         if image.shape[:2] != m.shape:
@@ -761,18 +783,24 @@ def split_concave_mask(
         g = image if image.ndim == 2 else cv2.cvtColor(image[:, :, :3], cv2.COLOR_RGB2GRAY)
         gray = cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_REPLICATE)
     floor = max(int(min_piece), CONCAVE_MIN_PIECE_PX)
-    done: list[np.ndarray] = []
-    todo = [work]
+    done: list[_Piece] = []
+    # 画布比输入四周各大 1 像素；每块自带一圈 0，贴着 bbox 边的轮廓也能正常求凸包缺陷
+    todo = [_tight_piece(m > 0, 1, 1)]
     while todo:
         cur = todo.pop()
         pair = None if len(done) + len(todo) + 2 > max_parts else _concave_cut(cur, floor, gray)
         if pair is None:
-            done.append(cur > 0)
+            done.append(cur)
         else:
-            todo.extend(p.astype(np.uint8) * 255 for p in pair)
+            todo.extend(pair)
     if len(done) < 2:
         return None
-    return [np.ascontiguousarray(p[1:-1, 1:-1]) for p in done]
+    out = []
+    for pm, ox, oy in done:
+        full = np.zeros((h + 2, w + 2), bool)
+        full[oy : oy + pm.shape[0], ox : ox + pm.shape[1]] = pm > 0
+        out.append(np.ascontiguousarray(full[1:-1, 1:-1]))
+    return out
 
 
 def _component_from_mask(

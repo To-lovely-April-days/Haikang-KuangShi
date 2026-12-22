@@ -1230,3 +1230,42 @@ def test_convex_stone_skips_splitting(monkeypatch):
     cv2.circle(img, (600, 300), 100, RED, -1)
     cv2.circle(img, (790, 300), 100, RED, -1)
     assert len(sg.segment(img, None, cfg)) == 3 and len(calls) == 1
+
+
+def _overlapping_row(n: int = 5) -> tuple[np.ndarray, np.ndarray]:
+    """一排互相压着的圆石头：掩码连成一片，灰度图上看得见弯的交界线。"""
+    h, w = 220, 130 * n + 80
+    mask, gray = np.zeros((h, w), np.uint8), np.full((h, w), 20, np.uint8)
+    for k in range(n):
+        c = (100 + 130 * k, 110 + (-1) ** k * 8)
+        cv2.circle(mask, c, 74, 255, -1)
+        cv2.circle(gray, c, 74, 90 + 60 * (k % 2), -1)
+    return mask, gray
+
+
+def test_split_concave_many_pieces_partition_and_position_independent():
+    """一长串要切好几刀：各块不重叠、并集等于原样；画布四周多出空白不影响切法。"""
+    mask, gray = _overlapping_row()
+    parts = sg.split_concave_mask(mask, image=gray, min_piece=400)
+    assert parts is not None and len(parts) == 5
+    assert np.array_equal(np.sum(parts, axis=0), (mask > 0).astype(int))
+    pad = ((37, 11), (53, 29))
+    big = sg.split_concave_mask(
+        np.pad(mask, pad), image=np.pad(gray, pad, constant_values=20), min_piece=400
+    )
+    assert big is not None and len(big) == len(parts)
+    want = {np.pad(p, pad).tobytes() for p in parts}
+    assert {p.tobytes() for p in big} == want
+
+
+def test_edge_path_follows_visible_curved_boundary():
+    """切线沿看得见的弯交界线走，而不是两个凹口间的直线。"""
+    mask, gray = np.zeros((240, 300), np.uint8), np.full((240, 300), 20, np.uint8)
+    for x, v in ((180, 90), (110, 170)):  # 后画的在上面，交界线是它的轮廓
+        cv2.circle(mask, (x, 120), 70, 255, -1)
+        cv2.circle(gray, (x, 120), 70, v, -1)
+    dy = np.sqrt(70.0**2 - 35.0**2)
+    path = sg._edge_path(gray, mask, np.array([145.0, 120 - dy]), np.array([145.0, 120 + dy]))
+    assert path is not None
+    dist = np.hypot(path[:, 0] - 110, path[:, 1] - 120)
+    assert np.abs(dist - 70).mean() < 3.0 and path[:, 0].max() > 172
