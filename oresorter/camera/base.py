@@ -70,6 +70,7 @@ class CameraParams:
     height: int = 4096
     line_rate_hz: int = 9000
     trigger: str = "internal"
+    preamp_gain: float | None = None  # 前置放大器增益（倍数）；None = 不改 / 相机不支持
 
     @classmethod
     def from_config(cls, cfg: CameraConfig) -> CameraParams:
@@ -81,6 +82,7 @@ class CameraParams:
             height=cfg.height,
             line_rate_hz=cfg.line_rate_hz,
             trigger=cfg.trigger,
+            preamp_gain=cfg.preamp_gain,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -176,6 +178,10 @@ class Camera(ABC):
     def wb_ratio(self) -> list[int] | None:
         """相机里当前的白平衡红 / 绿 / 蓝系数；读不到 / 不支持返回 ``None``。"""
         return None
+
+    def preamp_gain_options(self) -> list[float]:
+        """相机支持的前置放大器增益档位（倍数，升序）；不支持返回空列表。"""
+        return []
 
     @abstractmethod
     def set_params(self, p: CameraParams) -> CameraParams:

@@ -574,7 +574,11 @@ def test_fleet_copy_settings(fleet: Fleet):
     doc = r.json()
     assert (doc["ok"], doc["failed"]) == (1, 0) and [b["id"] for b in doc["boxes"]] == [2]
     assert doc["settings"]["blow"]["classes"] == ["A"]
-    assert set(doc["settings"]["camera"]) == {"exposure_us", "line_rate_hz"}  # 不含白平衡
+    assert set(doc["settings"]["camera"]) == {
+        "exposure_us",
+        "line_rate_hz",
+        "preamp_gain",
+    }  # 不含白平衡
     blow = b2.get("/api/v1/params").json()["blow"]
     assert blow["classes"] == ["A"] and blow["min_confidence"] == 99
     cam2 = b2.get("/api/v1/cameras/1/params").json()

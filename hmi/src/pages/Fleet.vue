@@ -215,7 +215,7 @@ const copyHint = computed(() => {
 async function copySettings() {
   if (!canCopy.value) return;
   const items = [copyBlow.value && "blow", copyCamera.value && "camera"].filter(Boolean) as string[];
-  const names = [copyBlow.value && "吹气设置", copyCamera.value && "相机曝光和行频"].filter(Boolean).join("、");
+  const names = [copyBlow.value && "吹气设置", copyCamera.value && "相机曝光、行频和增益"].filter(Boolean).join("、");
   const text = `把 ${copySource.value} 号盒子的${names}复制到${LAYER_TEXT[copyLayer.value]}的另外 ${copyTargets.value} 个盒子吗？\n这些盒子上原来的这几项设置会被覆盖。`;
   if (!(await confirm("复制设置", text, { okText: "复制" }))) return;
   copyBusy.value = true;
@@ -351,7 +351,7 @@ async function copySettings() {
         <div class="fleet-f">
           复制哪些设置
           <label class="fleet-ck"><input v-model="copyBlow" type="checkbox" class="check" :disabled="copyBusy" /> 吹气设置（吹哪几类、置信度、粒度）</label>
-          <label class="fleet-ck"><input v-model="copyCamera" type="checkbox" class="check" :disabled="copyBusy" /> 相机曝光和行频</label>
+          <label class="fleet-ck"><input v-model="copyCamera" type="checkbox" class="check" :disabled="copyBusy" /> 相机曝光、行频和增益</label>
         </div>
         <div class="fleet-f">
           复制到

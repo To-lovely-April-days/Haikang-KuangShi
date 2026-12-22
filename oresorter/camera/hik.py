@@ -31,6 +31,7 @@ import ctypes
 import importlib
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -68,6 +69,8 @@ NODE_AWB = "BalanceWhiteAuto"  # Off / Once / Continuous
 NODE_WB_SELECTOR = "BalanceRatioSelector"  # Red / Green / Blue
 NODE_WB_RATIO = "BalanceRatio"  # 所选通道的白平衡系数（整数）
 WB_CHANNELS: tuple[str, ...] = ("Red", "Green", "Blue")
+# 前置放大器增益（枚举）。档位和符号名随型号不同，运行时从相机读，不写死
+NODE_PREAMP_GAIN: tuple[str, ...] = ("PreampGain", "PreAmpGain")
 NODE_LINE_RATE_ENABLE = "AcquisitionLineRateEnable"
 NODE_LINE_RATE = "AcquisitionLineRate"  # Hz
 NODE_RESULTING_LINE_RATE = "ResultingLineRate"  # Hz，只读：相机实际能达到的行频
@@ -284,6 +287,25 @@ def _describe_device(info: Any) -> dict[str, str]:
     }
 
 
+def _parse_gain(symbolic: str | None, value: int) -> float | None:
+    """增益枚举项 → 倍数：``2.0x`` / ``Gain_2X`` / ``Gain_2000x`` / ``1_4x`` 都认；认不出返回 None。
+
+    没有符号名时只认千分比形式的数值（1400 → 1.4），小数值可能只是序号，不猜。
+    """
+    if symbolic:
+        m = re.search(r"\d+(?:[._]\d+)?", symbolic)
+        if m is None:
+            return None
+        v = float(m.group().replace("_", "."))
+    elif value >= 100:
+        v = float(value)
+    else:
+        return None
+    if v >= 100:
+        v /= 1000.0
+    return round(v, 3) if v > 0 else None
+
+
 def _align(value: int, lo: int, hi: int, inc: int) -> int:
     """把整数夹到 ``[lo, hi]`` 并向下对齐到 ``lo + k·inc``。"""
     v = min(max(int(value), lo), hi)
@@ -490,6 +512,7 @@ class HikCamera(Camera):
                 height=self._params.height if self._grabbing else self._get_int(NODE_HEIGHT),
                 line_rate_hz=self._get_int(NODE_LINE_RATE),
                 trigger=self._read_trigger(),
+                preamp_gain=self._read_preamp_gain(),
             )
             self._params = CameraParams(**p.to_dict())
             return p
@@ -507,6 +530,13 @@ class HikCamera(Camera):
             except CameraError as exc:
                 log.info("读取白平衡系数失败", extra={"camera": self.id, "err": str(exc)})
                 return None
+
+    def preamp_gain_options(self) -> list[float]:
+        with self._lock:
+            if not self.connected:
+                return []
+            found = self._preamp_node()
+            return sorted(found[2]) if found else []
 
     def resulting_line_rate(self) -> float | None:
         with self._lock:
@@ -1064,6 +1094,8 @@ class HikCamera(Camera):
     # ------------------------------------------------------------------ 参数下发
     def _needs_restart(self, p: CameraParams) -> bool:
         cur = self._params
+        if p.preamp_gain is not None and p.preamp_gain != cur.preamp_gain:
+            return True  # 取流中该节点可能被锁，停流再改
         return p.width != cur.width or p.offset_x != cur.offset_x or p.trigger != cur.trigger
 
     def _apply_params(self, p: CameraParams, *, height: int | None = None) -> CameraParams:
@@ -1086,6 +1118,8 @@ class HikCamera(Camera):
         # 曝光
         self._set_enum_optional(NODE_EXPOSURE_AUTO, "Off")
         out.exposure_us = self._set_float(NODE_EXPOSURE, p.exposure_us)
+        # 前置放大器增益（先于白平衡：白平衡按最终亮度算）
+        out.preamp_gain = self._apply_preamp_gain(p.preamp_gain)
         # 先缓存（白平衡 Once 的临时抓帧结束后要把 Height 恢复成新的采样帧高）
         self._params = CameraParams(**out.to_dict())
         # 白平衡（once → 执行一次并锁定为 off）
@@ -1126,6 +1160,61 @@ class HikCamera(Camera):
         except CameraError as exc:
             log.info("编码器触发下行频节点不可写，忽略", extra={"camera": self.id, "err": str(exc)})
             return int(line_rate_hz)
+
+    def _preamp_node(self) -> tuple[str, int, dict[float, int]] | None:
+        """找前置放大器增益节点：``(节点名, 当前枚举值, {倍数: 枚举值})``；相机没有则 None（调用方持锁）。"""
+        cam = self._cam_or_raise()
+        for key in NODE_PREAMP_GAIN:
+            st = self._sdk.MVCC_ENUMVALUE()
+            try:
+                self._check(cam.MV_CC_GetEnumValue(key, st), f"读取 {key}")
+            except CameraDisconnected:
+                raise
+            except CameraError:
+                continue
+            values = [int(st.nSupportValue[i]) for i in range(int(st.nSupportedNum))]
+            options: dict[float, int] = {}
+            for v in values:
+                gain = _parse_gain(self._enum_symbolic(key, v), v)
+                if gain is not None:
+                    options[gain] = v
+            if options:
+                return key, int(st.nCurValue), options
+            log.warning(
+                "认不出相机的前置放大器增益档位",
+                extra={"camera": self.id, "node": key, "values": values},
+            )
+        return None
+
+    def _read_preamp_gain(self) -> float | None:
+        found = self._preamp_node()
+        if found is None:
+            return None
+        _, cur, options = found
+        return next((g for g, v in options.items() if v == cur), None)
+
+    def _apply_preamp_gain(self, gain: float | None) -> float | None:
+        """设置前置放大器增益（取最接近的档位），返回实际值；失败不影响其它参数、不影响连接。"""
+        if gain is None:
+            return None
+        found = self._preamp_node()
+        if found is None:
+            log.warning("相机没有前置放大器增益，忽略", extra={"camera": self.id, "gain": gain})
+            return None
+        key, _, options = found
+        want = min(options, key=lambda g: abs(g - gain))
+        try:
+            self._check(
+                self._cam_or_raise().MV_CC_SetEnumValue(key, options[want]), f"设置 {key}={want}"
+            )
+        except CameraDisconnected:
+            raise
+        except CameraError as exc:
+            log.warning(
+                "设置前置放大器增益失败，相机保持当前值",
+                extra={"camera": self.id, "gain": want, "err": str(exc)},
+            )
+        return self._read_preamp_gain()
 
     def _apply_awb(self, mode: str) -> str:
         if mode == "once":
@@ -1281,7 +1370,11 @@ class HikCamera(Camera):
         sdk = self._sdk
         st = sdk.MVCC_ENUMVALUE()
         self._check(cam.MV_CC_GetEnumValue(key, st), f"读取 {key}")
-        n = int(st.nCurValue)
+        return self._enum_symbolic(key, int(st.nCurValue))
+
+    def _enum_symbolic(self, key: str, n: int) -> str | None:
+        cam = self._cam_or_raise()
+        sdk = self._sdk
         getter = getattr(cam, "MV_CC_GetEnumEntrySymbolic", None)
         entry_cls = getattr(sdk, "MVCC_ENUMENTRY", None)
         if getter is not None and entry_cls is not None:

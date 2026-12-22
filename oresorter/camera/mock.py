@@ -34,6 +34,9 @@ CLASS_PALETTE: dict[str, tuple[int, int, int]] = {
 }
 
 
+PREAMP_GAINS = (1.0, 1.4, 2.0)  # 模拟相机的前置放大器增益档位（只记值，不影响画面）
+
+
 def draw_particle(
     canvas: np.ndarray,
     rng: np.random.Generator,
@@ -208,7 +211,13 @@ class MockCamera(Camera):
     def get_params(self) -> CameraParams:
         self._require_connected()
         with self._lock:
-            return CameraParams(**self._params.to_dict())
+            p = CameraParams(**self._params.to_dict())
+            if p.preamp_gain is None:
+                p.preamp_gain = PREAMP_GAINS[0]
+            return p
+
+    def preamp_gain_options(self) -> list[float]:
+        return list(PREAMP_GAINS)
 
     def set_params(self, p: CameraParams) -> CameraParams:
         self._require_connected()
@@ -219,6 +228,8 @@ class MockCamera(Camera):
                 if self.m.source_dir:
                     self._images = load_images(self.m.source_dir, p.width)
             self._params = CameraParams(**p.to_dict())
+            if p.preamp_gain is not None:
+                self._params.preamp_gain = min(PREAMP_GAINS, key=lambda g: abs(g - p.preamp_gain))
             return CameraParams(**self._params.to_dict())
 
     def awb_once(self) -> None:

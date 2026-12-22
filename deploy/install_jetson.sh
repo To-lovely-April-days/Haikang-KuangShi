@@ -63,6 +63,11 @@ log "数据目录 $DATA_DIR"
 mkdir -p "$DATA_DIR"/{models,snapshots,previews,background,logs,captures}
 chown -R "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR" "$INSTALL_DIR"
 
+if getent group dialout >/dev/null && ! id -nG "$SERVICE_USER" | tr ' ' '\n' | grep -qx dialout; then
+  usermod -aG dialout "$SERVICE_USER"
+  log "已把 $SERVICE_USER 加入 dialout 组（串口权限）"
+fi
+
 log "系统调优文件"
 install -m 644 "$INSTALL_DIR/deploy/sysctl-oresorter.conf" /etc/sysctl.d/90-oresorter.conf
 sysctl -q -p /etc/sysctl.d/90-oresorter.conf || warn "sysctl 应用失败"

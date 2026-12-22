@@ -74,6 +74,12 @@ if [ -n "$CAMERA_IF" ]; then
   nmcli connection up camera >/dev/null 2>&1 || warn "相机网口暂时没有启用（没插网线时正常，插上后会自动生效）"
 fi
 
+# ---- 串口权限：下位机走 USB 转串口（/dev/ttyUSB0，属 dialout 组），运行用户不在组里会报 Permission denied ----
+if getent group dialout >/dev/null && ! id -nG "$SERVICE_USER" | tr ' ' '\n' | grep -qx dialout; then
+  usermod -aG dialout "$SERVICE_USER"
+  log "已把 $SERVICE_USER 加入 dialout 组（串口权限）"
+fi
+
 # ---- 系统调优与 systemd ----
 install -m 644 "$APP_DIR/deploy/sysctl-oresorter.conf" /etc/sysctl.d/90-oresorter.conf
 sysctl -q -p /etc/sysctl.d/90-oresorter.conf || warn "sysctl 应用失败"

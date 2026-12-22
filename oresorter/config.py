@@ -262,6 +262,13 @@ class CameraConfig(StrictModel):
     # --- HMI 可编辑（CAMERA_EDITABLE）---
     awb_mode: Literal["off", "once", "continuous"] = "once"
     exposure_us: float = Field(50.0, ge=3, le=10000)
+    preamp_gain: float | None = Field(
+        None,
+        ge=0.1,
+        le=64,
+        description="前置放大器增益（倍数，如 1.0 / 2.0），只能取相机支持的档位；"
+        "None = 没设过，不改相机里的值",
+    )
     width: int = Field(MAX_SENSOR_PX, ge=64, le=MAX_SENSOR_PX)
     offset_x: int = Field(0, ge=0, le=MAX_SENSOR_PX - 64)
     height: int = Field(MAX_SENSOR_PX, ge=64, le=MAX_SENSOR_PX, description="采样帧高")
@@ -626,6 +633,7 @@ MCU_SECTIONS: tuple[str, ...] = ("valve", "clean", "feed", "outputs")
 CAMERA_EDITABLE: tuple[str, ...] = (
     "awb_mode",
     "exposure_us",
+    "preamp_gain",
     "width",
     "offset_x",
     "height",

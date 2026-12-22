@@ -843,6 +843,24 @@
             "title": "Offset X",
             "type": "integer"
           },
+          "preamp_gain": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preamp Gain"
+          },
+          "preamp_gain_options": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Preamp Gain Options",
+            "type": "array"
+          },
           "runtime_chunk_lines": {
             "title": "Runtime Chunk Lines",
             "type": "integer"

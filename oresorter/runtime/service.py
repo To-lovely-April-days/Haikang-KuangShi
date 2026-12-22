@@ -117,7 +117,7 @@ ALL_JOB_TYPES: tuple[JobType, ...] = (
 EXPORT_DIR = "exports"
 EXPORTS_KEPT = 3
 """``{data_dir}/exports`` 里保留的模型包个数（每次导出后清掉更早的）。"""
-BUNDLE_CAMERA_FIELDS = ("exposure_us", "line_rate_hz", "awb_mode", "wb_ratio")
+BUNDLE_CAMERA_FIELDS = ("exposure_us", "line_rate_hz", "preamp_gain", "awb_mode", "wb_ratio")
 """写进模型包、导入时拿来和本机对比的相机成像参数。"""
 BUNDLE_EXPOSURE_TOL = 0.10
 BUNDLE_LINE_RATE_TOL = 0.05
@@ -126,6 +126,7 @@ NOZZLE_FIELDS = ("start_px", "end_px", "offset_x", "nozzle_reverse")
 DEVICE_PARAM_FIELDS = (
     "awb_mode",
     "exposure_us",
+    "preamp_gain",
     "width",
     "offset_x",
     "height",
@@ -824,9 +825,18 @@ class RuntimeService:
                 "nozzles": cam_cfg.nozzles,
                 "limits": camera_limits(),
                 "actual_line_rate_hz": self._actual_line_rate(cam),
+                "preamp_gain_options": self._preamp_gain_options(cam),
             }
         )
         return d
+
+    @staticmethod
+    def _preamp_gain_options(cam: Camera) -> list[float]:
+        """相机支持的前置放大器增益档位（不支持 / 读取失败为空）。"""
+        try:
+            return cam.preamp_gain_options()
+        except CameraError:
+            return []
 
     @staticmethod
     def _read_wb_ratio(cam: Camera) -> list[int] | None:
@@ -913,6 +923,19 @@ class RuntimeService:
                     diffs = {
                         k: v for k, v in actual.to_dict().items() if v != getattr(applied_cfg, k)
                     }
+                    if applied_cfg.preamp_gain is None:
+                        diffs.pop("preamp_gain", None)  # 没设过：相机是多少就是多少
+                    if "preamp_gain" in diffs:
+                        got = diffs["preamp_gain"]
+                        warnings.append(
+                            "相机不支持设置前置放大器增益"
+                            if got is None
+                            else f"前置放大器增益没有按设定生效，相机当前是 {got:g} 倍"
+                        )
+                        with contextlib.suppress(ConfigError):
+                            applied_cfg, _ = self.ctx.config.update_camera(
+                                camera_id, {"preamp_gain": diffs.pop("preamp_gain")}
+                            )
                     if diffs:
                         warnings.append(
                             "相机按步进对齐了部分参数: "
@@ -938,6 +961,8 @@ class RuntimeService:
                     offset_x=applied_cfg.offset_x,
                 )
         out = CameraParams.from_config(applied_cfg).to_dict()
+        if out["preamp_gain"] is None and "preamp_gain" not in patch:
+            del out["preamp_gain"]  # 没设过：相机保持自己的值，不报成"空"
         out.update(
             {
                 "start_px": applied_cfg.start_px,
@@ -1501,6 +1526,12 @@ class RuntimeService:
             out.append(
                 f"行频不一样：训练的盒子 {theirs.get('line_rate_hz')}，本机 {mine['line_rate_hz']}"
             )
+        if "preamp_gain" in theirs and theirs["preamp_gain"] != mine["preamp_gain"]:
+            ga, gb = (
+                "没设过" if g is None else f"{g} 倍"
+                for g in (theirs["preamp_gain"], mine["preamp_gain"])
+            )
+            out.append(f"前置放大器增益不一样：训练的盒子 {ga}，本机 {gb}")
         wa, wb = theirs.get("wb_ratio"), mine["wb_ratio"]
         if isinstance(wa, list) and len(wa) == 3:
             if not (isinstance(wb, list) and len(wb) == 3):

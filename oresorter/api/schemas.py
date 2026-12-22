@@ -222,6 +222,8 @@ class CameraOut(_Out):
 class CameraParamsOut(_Out):
     awb_mode: Literal["off", "once", "continuous"]
     exposure_us: float
+    preamp_gain: float | None = None
+    preamp_gain_options: list[float] = Field(default_factory=list)
     width: int
     offset_x: int
     height: int

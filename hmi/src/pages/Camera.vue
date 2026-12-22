@@ -14,7 +14,7 @@ const online = computed(() => !!camState.value?.connected);
 
 const P = ref<any>(null); // 相机当前值（查询 / 下发后的实际值）
 const draft = reactive<any>({});
-const EDITABLE = ["awb_mode", "exposure_us", "line_rate_hz", "trigger", "width", "height"];
+const EDITABLE = ["awb_mode", "exposure_us", "preamp_gain", "line_rate_hz", "trigger", "width", "height"];
 
 function fill(p: any) {
   P.value = p;
@@ -59,7 +59,10 @@ const actualRate = computed<number | null>(() => P.value?.actual_line_rate_hz ??
 const rateLow = computed(() => actualRate.value != null && !!P.value && actualRate.value < P.value.line_rate_hz * 0.98);
 async function send() {
   if (!changed.value.length) return;
-  if (!(await confirm("下发相机参数", "确定把修改下发到相机吗？", { okText: "下发" }))) return;
+  const gain = changed.value.includes("preamp_gain")
+    ? "\n\n改增益会让画面整体变亮或变暗：改完请重新学习背景，并用新画面检查识别准不准，不准就重新采样训练。"
+    : "";
+  if (!(await confirm("下发相机参数", "确定把修改下发到相机吗？" + gain, { okText: "下发" }))) return;
   const patch: Record<string, any> = {};
   for (const k of changed.value) patch[k] = draft[k];
   await apply(patch);
@@ -176,6 +179,12 @@ const edgePx = computed(() => Math.min(500, Math.floor((P.value?.width ?? 4096) 
         </select>
       </label>
       <div class="field" style="font-size: 15px"><span>曝光时间 <small>µs</small></span><NumField title="曝光时间（微秒）" decimal :value="draft.exposure_us" :min="lim('exposure_us', [3, 10000])[0]" :max="lim('exposure_us', [3, 10000])[1]" @commit="(v) => (draft.exposure_us = v)" /></div>
+      <label v-if="P.preamp_gain_options?.length" class="field" style="font-size: 15px">
+        <span>前置增益</span>
+        <select v-model.number="draft.preamp_gain" class="sel" style="width: 120px">
+          <option v-for="g in P.preamp_gain_options" :key="g" :value="g">{{ g.toFixed(1) }} 倍</option>
+        </select>
+      </label>
       <div class="field" style="font-size: 15px"><span>行频 <small>Hz</small><small v-if="actualRate != null" :style="rateLow ? 'color:#8c1d14;font-weight:700' : 'color:#4a5260'">　实际 {{ Math.round(actualRate) }}</small></span><NumField title="行频（Hz）" :value="draft.line_rate_hz" :min="lim('line_rate_hz', [100, 9000])[0]" :max="lim('line_rate_hz', [100, 9000])[1]" @commit="(v) => (draft.line_rate_hz = v)" /></div>
       <label class="field" style="font-size: 15px">
         <span>触发</span>

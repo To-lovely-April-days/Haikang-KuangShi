@@ -468,6 +468,19 @@ class FakeMvCamera:
         if ret:
             return ret
         st.nCurValue = n.cur
+        st.nSupportedNum = len(n.entries)
+        for i, v in enumerate(n.entries.values()):
+            st.nSupportValue[i] = v
+        return MV_OK
+
+    def MV_CC_SetEnumValue(self, key, value):
+        ret, n = self._node(key, _EnumNode)
+        self.world.calls.append(("SetEnumValue", key, value))
+        if ret:
+            return ret
+        if value not in n.entries.values():
+            return MV_E_GC_ARGUMENT
+        n.cur = value
         return MV_OK
 
     def MV_CC_SetEnumValueByString(self, key, sym):
@@ -945,6 +958,49 @@ def test_params_roundtrip_and_step_alignment(world, cam):
     assert world.nodes["Width"].cur == 4064 and world.nodes["OffsetX"].cur == 16
     assert world.nodes["Height"].cur == 1024
     assert cam.get_params() == applied
+
+
+@pytest.mark.parametrize(
+    ("symbolic", "value", "want"),
+    [
+        ("2.0x", 1, 2.0),
+        ("Gain_1400x", 3, 1.4),
+        ("1_4x", 3, 1.4),
+        ("2X", 7, 2.0),
+        (None, 2000, 2.0),
+        (None, 2, None),
+        ("High", 2, None),
+    ],
+)
+def test_parse_gain(symbolic, value, want):
+    assert hik._parse_gain(symbolic, value) == want
+
+
+def test_preamp_gain(world, cam):
+    world.nodes["PreampGain"] = _EnumNode({"1.0x": 0, "1.4x": 1, "2.0x": 2}, "1.0x")
+    cam.open()
+    assert not [c for c in world.calls if c[0] == "SetEnumValue"], "没设过时不改相机"
+    p = cam.get_params()
+    assert p.preamp_gain == 1.0 and cam.preamp_gain_options() == [1.0, 1.4, 2.0]
+    p.preamp_gain = 1.9  # 取最接近的档位
+    assert cam.set_params(p).preamp_gain == 2.0
+    assert world.nodes["PreampGain"].symbolic() == "2.0x"
+    # 取流中修改：停流改完自动恢复
+    cam.start_stream(512)
+    world.calls.clear()
+    p = cam.get_params()
+    p.preamp_gain = 1.4
+    assert cam.set_params(p).preamp_gain == 1.4
+    assert world.set_calls("StopGrabbing") and world.grabbing
+
+
+def test_preamp_gain_unsupported_does_not_block(world, cam):
+    cam.open()
+    assert cam.preamp_gain_options() == []
+    p = cam.get_params()
+    p.preamp_gain, p.exposure_us = 2.0, 77.0
+    out = cam.set_params(p)
+    assert out.preamp_gain is None and out.exposure_us == 77.0
 
 
 def test_float_param_clamped_to_camera_range(world, cam):

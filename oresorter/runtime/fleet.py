@@ -52,6 +52,7 @@ STATS_KEYS = ("particles_per_min", "blown_per_min", "particles_total", "blown_to
 RUN_ACTIONS = ("start", "pause", "stop")
 COPY_ITEMS = ("blow", "camera")
 CAMERA_COPY_FIELDS = ("exposure_us", "line_rate_hz")
+CAMERA_COPY_OPTIONAL = ("preamp_gain",)  # 来源相机读得到才复制
 """按层统一的相机成像参数。白平衡系数不复制：每台相机和光源都有个体差异，要各自对着白纸做。"""
 RUN_TIMEOUT_S = 15.0
 """一键启停时等一个盒子答复的上限（开始运行要下发下位机、建流水线，比查状态慢）。"""
@@ -446,7 +447,7 @@ class FleetService:
     ) -> dict[str, Any]:
         """``POST /fleet/copy``：把来源盒子的设置复制到一层（或指定）的其它盒子。
 
-        ``items``：``blow`` = 吹哪几类、最低置信度、粒度范围；``camera`` = 相机曝光与行频（不含白平衡）。
+        ``items``：``blow`` = 吹哪几类、最低置信度、粒度范围；``camera`` = 相机曝光、行频、增益（不含白平衡）。
         喷阀标定、吹气延时等跟着盒子走的参数不在其中。来源盒子自己不动。
         """
         self._require_master()
@@ -468,7 +469,9 @@ class FleetService:
             if "camera" in wanted:
                 cams = src.get_json("/cameras", timeout=timeout)
                 doc = src.get_json(f"/cameras/{cams[0]['id']}/params", timeout=timeout)
-                settings["camera"] = {k: doc[k] for k in CAMERA_COPY_FIELDS}
+                settings["camera"] = {k: doc[k] for k in CAMERA_COPY_FIELDS} | {
+                    k: doc[k] for k in CAMERA_COPY_OPTIONAL if doc.get(k) is not None
+                }
         except BoxError as e:
             raise ApiError(
                 "DEVICE_OFFLINE" if e.code in ("OFFLINE", "DEVICE_OFFLINE") else "CONFLICT",
