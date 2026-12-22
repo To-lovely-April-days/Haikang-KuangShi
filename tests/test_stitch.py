@@ -223,6 +223,7 @@ def test_synthetic_belt_each_particle_processed_once(caplog: pytest.LogCaptureFi
         "truncated": 0,
         "selected": len(truth),
         "lost": 0,
+        "recovered": 0,
     }
 
 
@@ -769,6 +770,7 @@ def test_zero_overlap_never_stitches_but_stays_continuous():
         "truncated": 0,
         "selected": 0,
         "lost": 0,
+        "recovered": 0,
     }
 
 
@@ -853,3 +855,50 @@ def test_rolling_copies_only_new_rows():
     s.reset()
     proc, y = s.push(Frame(seq=0, line_start=0, image=imgs[0], ts=0.0, camera_id=1))
     assert proc is imgs[0] and y == 0
+
+
+def _box_particle(x: int, y: int, w: int, h: int, img_h: int, split: bool = False) -> Particle:
+    return Particle(
+        bbox=(x, y, w, h),
+        centroid_x=x + w / 2,
+        centroid_y=y + h / 2,
+        area=w * h,
+        trailing_y=y + h - 1,
+        crop_rgba=np.zeros((0, 0, 4), np.uint8),
+        touches_top=y == 0,
+        touches_bottom=y + h == img_h,
+        extra={"split_from": 1} if split else {},
+    )
+
+
+def _blank(seq: int) -> Frame:
+    img = np.zeros((100, 64, 3), np.uint8)
+    return Frame(camera_id=1, seq=seq, line_start=seq * 100, ts=0.0, image=img)
+
+
+def test_split_piece_released_late_is_processed_once():
+    """上一块两颗连成一片整体延后，这一块才拆开：先过完的那颗要补上处理，而且只处理一次。"""
+    st = ChunkStitcher(200)
+    st.push(_blank(0))
+    assert st.select([_box_particle(10, 30, 20, 70, 100)], 100) == []  # 连成一片，触底延后
+    st.push(_blank(1))
+    a = _box_particle(10, 30, 20, 40, 200, split=True)  # 尾沿 69，在上一块末行之前
+    b = _box_particle(10, 70, 20, 60, 200, split=True)
+    assert st.select([a, b], 200) == [a, b] and a.trailing_line == 69
+    assert st.stats()["recovered"] == 1
+    st.push(_blank(2))
+    again = [_box_particle(10, 30, 20, 40, 300, True), _box_particle(10, 70, 20, 60, 300, True)]
+    assert st.select(again, 300) == []
+    assert st.stats()["selected"] == 2 and st.stats()["skipped_seen"] == 2
+
+
+def test_split_piece_of_already_processed_blob_is_not_repeated():
+    """上一块已经整体处理过的，这一块又被拆成两半：不再重复处理。"""
+    st = ChunkStitcher(200)
+    st.push(_blank(0))
+    whole = _box_particle(10, 20, 20, 60, 100)
+    late = _box_particle(8, 60, 24, 40, 100)  # 旁边另有一颗延后的，列范围重叠
+    assert st.select([whole, late], 100) == [whole]
+    st.push(_blank(1))
+    halves = [_box_particle(10, 20, 20, 30, 200, True), _box_particle(10, 50, 20, 30, 200, True)]
+    assert st.select(halves, 200) == [] and st.stats()["recovered"] == 0

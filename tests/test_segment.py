@@ -1132,3 +1132,53 @@ def test_lazy_bottom_off_when_splitting_enabled():
     cv2.rectangle(img, (300, 700), (420, 1023), (220, 40, 30), -1)
     parts = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True)
     assert len(parts) == 1 and not parts[0].extra.get("stub") and parts[0].crop_rgba.size > 0
+
+
+def test_dense_piles_chunked_matches_whole_image():
+    """成堆的矿石开拆粘连：逐块处理与整幅处理相比不漏整颗，也没有重复输出。"""
+    from oresorter.camera.base import Frame
+    from oresorter.vision.stitch import ChunkStitcher
+
+    rng = np.random.default_rng(1)
+    img = np.empty((256 * 24, 4096, 3), np.uint8)
+    img[:] = (1, 5, 143)
+    for _ in range(18):
+        cx, cy = int(rng.integers(300, 3800)), int(rng.integers(300, 256 * 24 - 1200))
+        for _ in range(int(rng.integers(2, 5))):
+            draw_particle(img, rng, cx, cy, int(rng.integers(260, 480)), (150, 140, 120))
+            ang, d = rng.uniform(0, 6.28), rng.uniform(240, 360)
+            cx = int(np.clip(cx + d * np.cos(ang), 300, 3800))
+            cy = int(np.clip(cy + d * np.sin(ang), 300, 256 * 24 - 800))
+    cfg = CaptureSettings(
+        bg_mode="color", bg_color=[1, 5, 143], split_touching=True, split_concave=True
+    )
+
+    def overlap(a, b) -> float:
+        w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+        h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+        inter = max(0, w) * max(0, h)
+        return inter / (a[2] * a[3] + b[2] * b[3] - inter)
+
+    whole = [p.bbox for p in sg.segment(img, None, cfg)]
+    st, cache, out = ChunkStitcher(768), sg.CoarseCache(), []
+    for i in range(24):
+        frame = Frame(i, i * 256, img[i * 256 : (i + 1) * 256], 0.0, 1)
+
+        def seg(x: np.ndarray):
+            used = st.overlap_used
+            return sg.segment(
+                x,
+                None,
+                cfg,
+                skip_above=used - 1 if used else None,
+                coarse_cache=cache,
+                origin_line=st.y_offset,
+                lazy_bottom=True,
+            )
+
+        for p in st.process(frame, seg):
+            x, _, w, h = p.bbox
+            out.append((x, p.trailing_line - h + 1, w, h))
+    assert len(whole) > 20 and st.stats()["recovered"] > 0
+    assert all(max(overlap(a, b) for b in out) > 0.12 for a in whole), "有矿石整颗没处理"
+    assert not any(overlap(a, b) > 0.8 for i, a in enumerate(out) for b in out[:i]), "重复输出"

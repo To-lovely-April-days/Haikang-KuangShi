@@ -126,6 +126,10 @@ def _fine_pool() -> ThreadPoolExecutor:
 STUB_TOP_ROWS = 32
 """``lazy_bottom`` 给没过完的矿石定顶沿时，在候选区域顶部细看多少行。"""
 
+SPLIT_HALF_MIN_AREA = 20_000
+"""拆粘连：连通域面积不小于它（约 160 像素见方）时在缩小一半的掩码上找峰和鞍点，计算量约为 1/4；
+归属再放大回原分辨率，交界处与原尺寸计算最多差一两个像素。"""
+
 COARSE_OVERSIZE_FACTOR = 2.0
 """粗找时一个区域的前景估计面积超过 ``max_area_px`` 的这个倍数就直接丢弃（背景没取对时整幅画面
 都是"前景"，不值得再到原图上细算；留 2 倍余量是因为抽样估计的面积有误差）。开了拆粘连时不丢弃。"""
@@ -285,10 +289,12 @@ def _maxpool(a: np.ndarray, s: int) -> np.ndarray:
     return a.reshape(hp // s, s, wp // s, s).max(axis=(1, 3))
 
 
-def _seed_mask(dist: np.ndarray, fg: np.ndarray, r: int) -> np.ndarray:
+def _seed_mask(
+    dist: np.ndarray, fg: np.ndarray, r: int, min_peak: float = SPLIT_MIN_PEAK_PX
+) -> np.ndarray:
     """局部极大种子掩码 ``uint8 (h, w)``。
 
-    窗口半径 ``r`` 内的最大值且 ≥ ``SPLIT_MIN_PEAK_PX`` 的像素，再按半径 ``r // 2`` 膨胀合并相邻极大
+    窗口半径 ``r`` 内的最大值且 ≥ ``min_peak`` 的像素，再按半径 ``r // 2`` 膨胀合并相邻极大
     （椭圆中心的平台 / 离散误差不会产生多个种子），最后与前景 ``fg`` 相交。
 
     ``r > SPLIT_LOCAL_MAX_RADIUS_PX`` 时先按整数倍 ``s`` max-pool 下采样再搜索（块内任一像素达到
@@ -300,7 +306,7 @@ def _seed_mask(dist: np.ndarray, fg: np.ndarray, r: int) -> np.ndarray:
     small = dist if s == 1 else _maxpool(dist, s)
     local_max = cv2.dilate(small, _ellipse_kernel(max(1, -(-r // s))))
     peaks = cv2.compare(small, local_max, cv2.CMP_GE)
-    peaks = cv2.bitwise_and(peaks, cv2.compare(small, SPLIT_MIN_PEAK_PX, cv2.CMP_GE))
+    peaks = cv2.bitwise_and(peaks, cv2.compare(small, float(min_peak), cv2.CMP_GE))
     peaks = cv2.dilate(peaks, _ellipse_kernel(max(1, (r // 2) // s)))
     if s > 1:
         peaks = np.ascontiguousarray(np.repeat(np.repeat(peaks, s, axis=0), s, axis=1)[:h, :w])
@@ -390,16 +396,42 @@ def split_touching_mask(
     h, w = m.shape
     if h < 3 or w < 3:
         return None
+    s = 2 if cv2.countNonZero(m) >= SPLIT_HALF_MIN_AREA else 1
+    if s == 1:
+        got = _touching_owner(m, SPLIT_MIN_PEAK_PX, max_area)
+    else:
+        small = cv2.resize(m, (-(-w // s), -(-h // s)), interpolation=cv2.INTER_NEAREST)
+        got = _touching_owner(
+            small, SPLIT_MIN_PEAK_PX / s, None if max_area is None else max_area / (s * s)
+        )
+    if got is None:
+        return None
+    owner, n_parts = got
+    if s > 1:
+        owner = np.repeat(np.repeat(owner, s, axis=0), s, axis=1)[:h, :w]
+    inside = m > 0
+    parts = [p for p in (inside & (owner == k) for k in range(n_parts)) if p.any()]
+    return parts if len(parts) >= 2 else None
+
+
+def _touching_owner(
+    m: np.ndarray, min_peak: float, max_area: float | None
+) -> tuple[np.ndarray, int] | None:
+    """``split_touching_mask`` 的第 1~5 步：返回 ``(每个像素归哪一颗, 颗数)``，不可拆返回 ``None``。
+
+    ``m`` 是 uint8 (0/255) 掩码；归属图覆盖整幅（背景像素也有归属，调用方自己与掩码相交）。
+    """
+    h, w = m.shape
     padded = cv2.copyMakeBorder(m, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     dist = np.ascontiguousarray(cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1])
     dmax = float(dist.max())
-    if dmax < SPLIT_MIN_PEAK_PX or dmax > max(h, w):  # 后者补圈后不可能出现，纯防御
+    if dmax < min_peak or dmax > max(h, w):  # 后者补圈后不可能出现，纯防御
         return None
     if max_area is not None and math.pi * dmax * dmax > max_area:
         return None
     r = max(1, round(dmax / 2))
     n_seeds, seeds, sstats, _ = cv2.connectedComponentsWithStats(
-        _seed_mask(dist, m, r), connectivity=8, ltype=cv2.CV_32S
+        _seed_mask(dist, m, r, min_peak), connectivity=8, ltype=cv2.CV_32S
     )
     if n_seeds <= 2:  # 含背景 0
         return None
@@ -422,8 +454,11 @@ def split_touching_mask(
     for rank, i in enumerate(order):
         if rank == 0:
             continue
-        level = levels.lowest_isolating(i, order[:rank], math.floor(peak_val[i]))
-        if level is not None and level <= SPLIT_SADDLE_RATIO * peak_val[i]:
+        # 分离性随水位单调：在判据允许的最高水位上还分不开就不必再找（多数假峰一次就排除）
+        level = levels.lowest_isolating(
+            i, order[:rank], math.floor(SPLIT_SADDLE_RATIO * peak_val[i])
+        )
+        if level is not None:
             kept.append((level, i))
     if not kept:
         return None
@@ -441,22 +476,18 @@ def split_touching_mask(
         taken |= seed
         seed_masks.append(seed)
 
-    # 其余像素按最近种子归属
+    # 其余像素按最近种子归属。按像素编号而不是按连通域编号：两个种子紧挨着时后者会把它们当成一个，
+    # 结果是整团原样返回两份
     _, vlabels = cv2.distanceTransformWithLabels(
         cv2.bitwise_not(taken.astype(np.uint8) * 255),
         cv2.DIST_L2,
         5,
-        labelType=cv2.DIST_LABEL_CCOMP,
+        labelType=cv2.DIST_LABEL_PIXEL,
     )
-    inside = m > 0
-    parts: list[np.ndarray] = []
-    for seed in seed_masks:
-        part = inside & np.isin(vlabels, np.unique(vlabels[seed]))
-        if part.any():
-            parts.append(part)
-    if len(parts) < 2:
-        return None
-    return parts
+    lut = np.zeros(int(vlabels.max()) + 1, np.uint8)
+    for k, seed in enumerate(seed_masks):
+        lut[vlabels[seed]] = k
+    return lut[vlabels], len(seed_masks)
 
 
 def _find_notches(
@@ -548,26 +579,22 @@ def _edge_path(
     cost = 1.0 / (1.0 + edge / base)
     cost[~inside] = 50.0
     rows = 2 * half + 1
-    acc = np.full(rows, np.inf, np.float32)
-    acc[half] = 0.0
+    # 每一步从相邻 2·slope+1 个偏移转移过来；padded 两端补 inf，第 j 行对应偏移变化 d = j − slope
+    slope = CONCAVE_PATH_SLOPE
+    padded = np.full(rows + 2 * slope, np.inf, np.float32)
+    padded[slope + half] = 0.0
+    moves = np.stack([padded[2 * slope - j : 2 * slope - j + rows] for j in range(2 * slope + 1)])
+    penalty = (0.02 * np.abs(np.arange(-slope, slope + 1)))[:, None].astype(np.float32)
     back = np.zeros((n + 1, rows), np.int8)
+    cost_t = cost.T
+    cols = np.arange(rows)
     for k in range(1, n + 1):
-        best = np.full(rows, np.inf, np.float32)
-        arg = np.zeros(rows, np.int8)
-        for d in range(-CONCAVE_PATH_SLOPE, CONCAVE_PATH_SLOPE + 1):
-            shifted = np.full(rows, np.inf, np.float32)
-            if d > 0:
-                shifted[d:] = acc[: rows - d]
-            elif d < 0:
-                shifted[:d] = acc[-d:]
-            else:
-                shifted[:] = acc
-            shifted += 0.02 * abs(d)
-            better = shifted < best
-            best[better] = shifted[better]
-            arg[better] = d
-        acc = best + cost[:, k]
-        back[k] = arg
+        for j in range(2 * slope + 1):
+            moves[j] = padded[2 * slope - j : 2 * slope - j + rows]
+        moves += penalty
+        arg = moves.argmin(axis=0)
+        padded[slope : slope + rows] = moves[arg, cols] + cost_t[k]
+        back[k] = arg - slope
     idx = half
     offs = np.empty(n + 1, np.int64)
     for k in range(n, -1, -1):
@@ -728,16 +755,20 @@ def _component_from_mask(
     mask: np.ndarray, x_off: int, y_off: int, label: int, split_from: int | None
 ) -> _Component:
     """由 ROI 内的 bool 掩码构造 ``_Component``（bbox 收紧到掩码范围）。"""
-    ys, xs = np.nonzero(mask)
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    rows = np.flatnonzero(mask.any(axis=1))
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    cols = np.flatnonzero(mask[y0:y1].any(axis=0))
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    tight = np.ascontiguousarray(mask[y0:y1, x0:x1])
+    mom = cv2.moments(tight.view(np.uint8), binaryImage=True)
+    area = int(mom["m00"])
     return _Component(
         label=label,
         bbox=(x_off + x0, y_off + y0, x1 - x0, y1 - y0),
-        area=len(xs),
-        cx=float(xs.mean()) + x_off,
-        cy=float(ys.mean()) + y_off,
-        mask=np.ascontiguousarray(mask[y0:y1, x0:x1]),
+        area=area,
+        cx=mom["m10"] / area + x0 + x_off,
+        cy=mom["m01"] / area + y0 + y_off,
+        mask=tight,
         split_from=split_from,
     )
 
@@ -1166,7 +1197,10 @@ def segment(
     else:
         comps = _find_components(mask_from_distance(bg.distance(image), settings), settings, image)
         if skip_above is not None:
-            comps = [c for c in comps if c.bbox[1] + c.bbox[3] > skip_above]
+            # 拆出来的留着：它上一块可能还和别的矿石连着，由拼接器判断处理过没有
+            comps = [
+                c for c in comps if c.split_from is not None or c.bbox[1] + c.bbox[3] > skip_above
+            ]
     margin = int(settings.margin_px)
 
     particles: list[Particle] = []

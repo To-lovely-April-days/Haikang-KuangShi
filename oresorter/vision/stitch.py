@@ -5,6 +5,8 @@
 本块应处理的颗粒，保证每颗矿石**恰好处理一次**（以尾沿行号为准）：
 
 - ``max_y < overlap_used - 1``：尾沿落在上一块末行之前，上一块已完整处理过 → 丢弃（``skipped_seen``）；
+  例外：开了拆粘连时，一颗已经过完的矿石上一块可能还和后面的连成一片、整片被延后，这一块才拆得开。
+  它上一块并没有处理过，所以补上处理（``recovered``，见 :meth:`ChunkStitcher._recoverable`）；
 - 触及处理图底边：留给下一块，那时它会完整出现在重叠区 → 延后（``deferred``）；
 - 其余保留。保留的颗粒若顶到处理图顶边且 ``overlap_used > 0``，说明它在上一块就触底、长度 ≥ overlap_used；
   再用上一块延后颗粒的位置判断它是否真的越过了处理图顶边 → ``truncated=True`` 并告警，按截断处理
@@ -46,6 +48,22 @@ SegmentFn = Callable[[np.ndarray], list[Particle]]
 
 _DeferredSpan = tuple[int, int, int]
 """延后颗粒的 ``(x0, x1, 全局顶行)``，用于下一块判断顶到顶边的颗粒是否真被截断。"""
+
+
+_Box = tuple[int, int, int, int]
+"""``(x0, 全局顶行, x1, 全局尾行)``，两端都含。"""
+
+RECOVER_COVER = 0.6
+"""拆出来的矿石外框有这么大比例落在某个已处理的外框里，就认为它已经处理过。"""
+
+
+def _covered(box: _Box, by: _Box) -> float:
+    """``box`` 被 ``by`` 盖住的面积比例。"""
+    w = min(box[2], by[2]) - max(box[0], by[0]) + 1
+    h = min(box[3], by[3]) - max(box[1], by[1]) + 1
+    if w <= 0 or h <= 0:
+        return 0.0
+    return w * h / ((box[2] - box[0] + 1) * (box[3] - box[1] + 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +152,9 @@ class ChunkStitcher:
         self._deferred_cur: list[_DeferredSpan] | None = None
         # 本块 select 延后的颗粒本身（还在经过相机、触到处理图底边的那些），供"抢先吹"使用
         self._pending: list[Particle] = []
+        # 最近处理过的矿石外框（还在重叠区里的），判断拆出来的矿石是否处理过
+        self._done: list[_Box] = []
+        self._recovered = 0
         self._frames = 0
         self._dropped = 0
         self._resets = 0
@@ -220,6 +241,7 @@ class ChunkStitcher:
             used = 0
             proc = img
             self._deferred_prev = None
+            self._done = []
             if prev is not None:
                 lost = len(self._deferred_cur) if self._deferred_cur is not None else 0
                 self._lost += lost
@@ -309,6 +331,19 @@ class ChunkStitcher:
             return True, "unmatched"
         return any(top < y_offset for top in tops), "tracked"
 
+    def _recoverable(self, p: Particle, y_offset: int) -> bool:
+        """尾沿在上一块末行之前的矿石是否漏处理了：由拆粘连得到、上一块属于被延后的那一片、且没处理过。"""
+        if not self._deferred_prev or "split_from" not in p.extra or p.bbox[1] <= 0:
+            return False
+        x, y, w, h = p.bbox
+        box = (x, y_offset + y, x + w - 1, y_offset + y + h - 1)
+        if not any(
+            _covered(box, (a, top, b, y_offset + self._overlap_used - 1)) >= RECOVER_COVER
+            for a, b, top in self._deferred_prev
+        ):
+            return False
+        return all(_covered(box, d) < RECOVER_COVER for d in self._done)
+
     def select(self, particles: list[Particle], image_h: int) -> list[Particle]:
         """按 §5.2 规则筛出本块应处理的颗粒，填写全局行号，按 ``trailing_line`` 升序返回。
 
@@ -346,9 +381,11 @@ class ChunkStitcher:
             x, y, w, h = p.bbox
             max_y = y + h - 1
             if max_y < used - 1:
-                # 尾沿在上一块末行之前且整颗可见 → 上一块已处理
-                self._skipped_seen += 1
-                continue
+                # 尾沿在上一块末行之前且整颗可见 → 上一块已处理（除非它当时还连在被延后的那一片里）
+                if not self._recoverable(p, y_offset):
+                    self._skipped_seen += 1
+                    continue
+                self._recovered += 1
             if y + h >= image_h:
                 # 触底：下一块的重叠区会完整包含它
                 p.touches_bottom = True
@@ -394,6 +431,10 @@ class ChunkStitcher:
         self._deferred_cur = deferred_now
         self._pending = pending
         out.sort(key=lambda q: q.trailing_line)
+        self._done = [d for d in self._done if d[3] >= y_offset]
+        for q in out:
+            x, y, w, h = q.bbox
+            self._done.append((x, y_offset + y, x + w - 1, y_offset + y + h - 1))
         self._selected += len(out)
         return out
 
@@ -418,6 +459,7 @@ class ChunkStitcher:
 
         - ``frames`` / ``dropped`` / ``resets``：收到的块数、丢块数、断块次数；
         - ``deferred`` / ``skipped_seen`` / ``truncated`` / ``selected``：select 的四种结果计数；
+        - ``recovered``：拆粘连晚一块才拆开、补上处理的颗粒数（已计入 ``selected``）；
         - ``lost``：断块时上一块已延后、因此再也无法被完整处理的颗粒数（上界：其中特别长的可能在
           断块后的首块以未标记截断的形式出现）。
         """
@@ -430,11 +472,14 @@ class ChunkStitcher:
             "truncated": self._truncated,
             "selected": self._selected,
             "lost": self._lost,
+            "recovered": self._recovered,
         }
 
     def reset(self) -> None:
         """清空尾部缓存、块记录与全部计数；下一块按首块处理（不计 resets / lost）。"""
         self._pending = []
+        self._done = []
+        self._recovered = 0
         self._tail = None
         self._buf_end = 0
         self._last = None
