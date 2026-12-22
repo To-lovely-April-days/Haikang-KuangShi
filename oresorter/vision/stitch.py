@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import operator
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -108,8 +109,9 @@ class ChunkStitcher:
             并对高度超过它的颗粒打 ``extra["oversize"]`` 标记与告警。``None`` 表示不检查。
         rolling: True 时处理图放在一块滚动缓冲区里：每块只拷贝新来的那几行，不再把"尾部 + 新块"整幅
             重新拼一遍、再拷一份尾部（4096 宽、重叠 768 行时每块少拷约 19 MB，算力盒上是好几毫秒）。
-            代价：``push`` 返回的处理图是缓冲区的视图，**只保证到下一次 push 之前有效**，不能留着以后用
-            （要留就自己 ``copy()``）。运行时流水线用 True；默认 False 保持"每次返回独立数组"。
+            ``push`` 返回的处理图是缓冲区的视图，**只要还有人拿着它就不会被改写**：缓冲区写满时，若里面
+            还有处理图没放手就换一块（运行时流水线里分类线程可能还在用前几块的处理图）。但要拿着 ``push``
+            返回的那个数组本身，只留它的切片不算。运行时流水线用 True；默认 False 每次返回独立数组。
     """
 
     def __init__(
@@ -141,6 +143,9 @@ class ChunkStitcher:
         # 滚动缓冲区（rolling=True）：有效数据到第 _buf_end 行为止，尾部就是它前面的 keep 行
         self._buf: np.ndarray | None = None
         self._buf_end = 0
+        # 发出去的处理图的弱引用（按缓冲区的 id），与暂时闲置的缓冲区
+        self._views: dict[int, list[weakref.ref[np.ndarray]]] = {}
+        self._spare: list[np.ndarray] = []
         self._tail: np.ndarray | None = None
         self._last: ChunkInfo | None = None
         self._overlap_used = 0
@@ -304,9 +309,7 @@ class ChunkStitcher:
         """把断块后的第一段尾部放进滚动缓冲区开头，返回它在缓冲区里的视图。"""
         keep, w = int(tail.shape[0]), int(tail.shape[1])
         rows = ROLL_FACTOR * (self.overlap + max(keep, 1))
-        buf = self._buf
-        if buf is None or buf.shape[1] != w or buf.shape[0] < rows:
-            buf = self._buf = np.empty((rows, w, 3), np.uint8)
+        buf = self._writable(rows, w)
         buf[:keep] = tail
         self._buf_end = keep
         return buf[:keep]
@@ -314,24 +317,39 @@ class ChunkStitcher:
     def _roll_append(self, tail: np.ndarray, img: np.ndarray) -> np.ndarray:
         """把新块接到滚动缓冲区里尾部的后面，返回"尾部 + 新块"的视图（只拷贝新块）。
 
-        缓冲区写满时把尾部挪回开头再接（约每 ``ROLL_FACTOR`` 幅处理图的行数挪一次）；挪动会改写以前
-        返回的处理图，所以处理图只保证到下一次 push 之前有效。
+        缓冲区写满时把尾部挪到开头再接（约每 ``ROLL_FACTOR`` 幅处理图的行数挪一次）；缓冲区里还有处理图
+        在别人手上时挪到另一块去，不改写它们。
         """
         used, h = int(tail.shape[0]), int(img.shape[0])
         buf, end = self._buf, self._buf_end
         assert buf is not None
         if end + h > buf.shape[0]:
-            need = ROLL_FACTOR * (used + h)
-            if buf.shape[0] < need:
-                new = np.empty((need, buf.shape[1], 3), np.uint8)
-                new[:used] = tail
-                buf = self._buf = new
-            else:
-                buf[:used] = tail
+            buf = self._writable(ROLL_FACTOR * (used + h), buf.shape[1])
+            buf[:used] = tail
             end = used
         buf[end : end + h] = img
         self._buf_end = end + h
-        return buf[end - used : end + h]
+        proc = buf[end - used : end + h]
+        views = [r for r in self._views.get(id(buf), []) if r() is not None]
+        views.append(weakref.ref(proc))
+        self._views[id(buf)] = views
+        return proc
+
+    def _writable(self, rows: int, w: int) -> np.ndarray:
+        """给出一块可以从头写的缓冲区（至少 ``rows`` 行）并设为当前：没有处理图还在别人手上的才能重用。"""
+        pool = self._spare if self._buf is None else [self._buf, *self._spare]
+        fit = [b for b in pool if b.shape[1] == w and b.shape[0] >= rows]
+        chosen = next(
+            (b for b in fit if all(r() is None for r in self._views.get(id(b), []))), None
+        )
+        if chosen is None:
+            chosen = np.empty((rows, w, 3), np.uint8)
+        self._spare = [b for b in fit if b is not chosen]
+        keep = {id(b) for b in (chosen, *self._spare)}
+        self._views = {k: v for k, v in self._views.items() if k in keep}
+        self._views[id(chosen)] = []
+        self._buf = chosen
+        return chosen
 
     # ---- 去重 ----
     def _crossed_top(self, p: Particle, y_offset: int) -> tuple[bool, str]:

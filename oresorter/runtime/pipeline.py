@@ -1,10 +1,12 @@
-"""运行时流水线（docs/01 §4.2、§7.3）：采集线程 → 环形队列 → 处理线程 → 发送线程。
+"""运行时流水线（docs/01 §4.2、§7.3）：采集线程 → 环形队列 → 处理线程（分割）→ 分类线程 → 发送线程。
 
 - **acquire**：``camera.get_frame`` → 环形队列 ``deque(maxlen=queue_size)``（满则丢最旧并计 ``stats.on_dropped``）；
   连续 ``frame_timeout_s`` 无帧 → 置故障 ``CAMERA_{id}_TIMEOUT``（有帧后清除）；``CameraDisconnected`` →
   置故障 ``CAMERA_{id}_DISCONNECTED``，等待相机恢复后重新 ``start_stream`` 并让拼接器复位。
-- **process**：``ChunkStitcher.process(frame, segment)`` → 颗粒 → ``sink.handle(frame, particles)``；
-  sort 模式每块 ``stats.on_chunk``（capture 模式 **不写** ``ctx.stats``，采样不污染"自本次 start 以来"的
+- **process**：``ChunkStitcher.process(frame, segment)`` → 颗粒，交给分类线程（capture 模式直接做完后半步）；
+- **classify**（sort 模式）：``sink.handle(frame, particles)``。与下一块的分割同时进行，每块可用的时间由
+  "分割 + 分类"放宽到两者中较慢的一个；按先后顺序处理、不丢已分割的块；
+- 两种模式共通：sort 模式每块 ``stats.on_chunk``（capture 模式 **不写** ``ctx.stats``，采样不污染"自本次 start 以来"的
   分选累计）；处理异常只计数、记日志、继续下一块，连续 ≥ :data:`ERROR_FAULT_THRESHOLD` 次置故障
   ``PIPELINE_ERROR``（恢复后清除）；分类器连续 ≥ :data:`PREDICT_ERROR_FAULT_THRESHOLD` 块推理失败置故障
   ``CLASSIFIER_ERROR``（重新部署 / 替换分类器后清除），而不是静默不吹。
@@ -636,8 +638,29 @@ class CaptureSink:
 # --------------------------------------------------------------------------------------
 
 
+CLASSIFY_QUEUE_MAX = 2
+"""分割完、等分类的块最多攒几块。攒多了没有用：分类跟不上时石头照样来不及吹。"""
+
+
+@dataclass(slots=True)
+class _Segmented:
+    """前半步（分割）交给后半步（分类）的一块。"""
+
+    frame: Frame
+    particles: list[Particle]
+    pending: list[Particle]
+    image: np.ndarray
+    """处理图（拼接器缓冲区的视图；拿着它缓冲区就不会被改写）。"""
+    settings: CaptureSettings
+    bg: Any
+    t_start: float
+    t_done: float
+    coverage: float
+    recovered: int
+
+
 class Pipeline:
-    """单台相机的三线程流水线。
+    """单台相机的流水线（线程分工见模块说明）。
 
     Args:
         ctx: 应用上下文（配置、故障表、统计、下位机、背景、分类器）。
@@ -672,7 +695,7 @@ class Pipeline:
         self.latency_warn_ms = float(pcfg.latency_warn_ms)
         self.queue_size = int(pcfg.queue_size)
         self.chunk_lines = int(self.cam_cfg.runtime_chunk_lines)
-        # rolling：处理图只在本块处理期间使用（切图都是拷贝），不必每块整幅重拼
+        # rolling：处理图放在滚动缓冲区里，不必每块整幅重拼；分类线程还拿着的不会被改写
         self.stitcher = ChunkStitcher(pcfg.overlap_lines, rolling=True)
 
         self._seg_lock = threading.RLock()
@@ -707,6 +730,10 @@ class Pipeline:
         self._queue: deque[Frame] = deque(maxlen=self.queue_size)
         self._send_cond = threading.Condition()
         self._send_queue: deque[list[EjectItem]] = deque(maxlen=SEND_QUEUE_MAX)
+        # 已分割、等分类的块（sort 模式）；先进先出、不丢
+        self._cls_cond = threading.Condition()
+        self._cls_queue: deque[_Segmented] = deque()
+        self._err_lock = threading.Lock()
         self._latest_cond = threading.Condition()
         self._latest: Frame | None = None
         self._reset_pending = False
@@ -846,6 +873,8 @@ class Pipeline:
             self._queue.clear()
         with self._send_cond:
             self._send_queue.clear()
+        with self._cls_cond:
+            self._cls_queue.clear()
         self._last_received_t = None
         self._last_processed_t = None
         self._consecutive_errors = 0
@@ -857,6 +886,9 @@ class Pipeline:
             threading.Thread(target=self._process_loop, name=f"{prefix}-process", daemon=True),
         ]
         if self.mode == "sort":
+            self._threads.append(
+                threading.Thread(target=self._classify_loop, name=f"{prefix}-classify", daemon=True)
+            )
             self._threads.append(
                 threading.Thread(target=self._send_loop, name=f"{prefix}-send", daemon=True)
             )
@@ -877,6 +909,8 @@ class Pipeline:
             self._q_cond.notify_all()
         with self._send_cond:
             self._send_cond.notify_all()
+        with self._cls_cond:
+            self._cls_cond.notify_all()
         with self._latest_cond:
             self._latest_cond.notify_all()
         try:
@@ -898,6 +932,8 @@ class Pipeline:
             self._queue.clear()
         with self._send_cond:
             self._send_queue.clear()
+        with self._cls_cond:
+            self._cls_queue.clear()
         if alive:
             log.error("流水线线程未能在时限内退出", extra={"threads": alive})
         if was_running:
@@ -920,33 +956,15 @@ class Pipeline:
             self._density = None
             log.warning("密度记录无法启动", extra={"camera": self.camera.id, "err": str(exc)})
 
-    def _record_density(
-        self,
-        rec: DensityRecorder,
-        frame: Frame,
-        particles: list[Particle],
-        blown: int,
-        ms: tuple[float, float, float],
-    ) -> None:
+    def _coverage(self, frame: Frame, particles: list[Particle]) -> float:
+        """这一块里石头占皮带的比例（起止像素之间）。"""
         h, w = frame.image.shape[:2]
         x0 = max(0, self.cam_cfg.start_px - self.cam_cfg.offset_x)
         x1 = min(w, self.cam_cfg.end_px - self.cam_cfg.offset_x)
         cov = self._coarse_cache.coverage(h, x0, x1)
         if cov is None:  # 小图不走粗找：用这一块处理完的矿石面积估计
             cov = min(1.0, sum(p.area for p in particles) / max(1, h * (x1 - x0)))
-        rec.add(
-            frame,
-            ChunkSample(
-                time.monotonic(),
-                cov,
-                len(particles),
-                blown,
-                *ms,
-                self._queue_dropped,
-                self._eject_late,
-                self.stitcher.recovered,
-            ),
-        )
+        return cov
 
     # ---- 预览 ----
     @property
@@ -1009,6 +1027,10 @@ class Pipeline:
             BackgroundUnavailable: 背景不可用。
             其它异常原样抛出（线程路径会捕获并计数）。
         """
+        return self._finish_chunk(self._segment_chunk(frame))
+
+    def _segment_chunk(self, frame: Frame) -> _Segmented:
+        """前半步：拼接 + 分割 + 去重。后半步要用、而下一块会改掉的东西都在这里取好。"""
         settings, bg = self._require_background()
         adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
 
@@ -1037,21 +1059,39 @@ class Pipeline:
 
         t_start = time.monotonic()
         particles = self.stitcher.process(frame, seg)
-        t_seg = time.monotonic()
+        t_done = time.monotonic()
+        return _Segmented(
+            frame=frame,
+            particles=particles,
+            pending=self.stitcher.pending,
+            image=proc[0],
+            settings=settings,
+            bg=bg,
+            t_start=t_start,
+            t_done=t_done,
+            coverage=self._coverage(frame, particles) if self._density is not None else 0.0,
+            recovered=self.stitcher.recovered,
+        )
+
+    def _finish_chunk(self, sg: _Segmented) -> ChunkResult:
+        """后半步：分类 + 决策 + 下发 + 统计。必须按块的先后顺序调用（抢先吹靠它对号）。"""
+        frame, particles = sg.frame, sg.particles
+        t_begin = time.monotonic()
         if isinstance(self.sink, ClassifySink):
 
             def refine(p: Particle) -> list[Particle]:
                 x, y, w, _ = p.bbox
-                return segment_bottom_region(proc[0], bg, settings, x, x + w - 1, y)
+                return segment_bottom_region(sg.image, sg.bg, sg.settings, x, x + w - 1, y)
 
-            res = self.sink.handle(frame, particles, self.stitcher.pending, refine)
+            res = self.sink.handle(frame, particles, sg.pending, refine)
         else:
             res = self.sink.handle(frame, particles)
         now = time.monotonic()
+        # 排队 = 收到图到开始分割 + 分割完到开始分类
         ms = (
-            (t_start - float(frame.ts)) * 1000.0,
-            (t_seg - t_start) * 1000.0,
-            (now - t_seg) * 1000.0,
+            (sg.t_start - float(frame.ts) + t_begin - sg.t_done) * 1000.0,
+            (sg.t_done - sg.t_start) * 1000.0,
+            (now - t_begin) * 1000.0,
         )
         if particles or res.eject:
             # 只记有矿石的块：空块占绝大多数，混在一起看不出有矿石时到底花了多久
@@ -1083,7 +1123,19 @@ class Pipeline:
         density = self._density
         if density is not None:  # 放在喷阀指令发出之后
             try:
-                self._record_density(density, frame, particles, res.blown, ms)
+                density.add(
+                    frame,
+                    ChunkSample(
+                        time.monotonic(),
+                        sg.coverage,
+                        len(particles),
+                        res.blown,
+                        *ms,
+                        self._queue_dropped,
+                        self._eject_late,
+                        sg.recovered,
+                    ),
+                )
             except Exception:
                 self._density = None
                 density.close(0.0)
@@ -1231,6 +1283,8 @@ class Pipeline:
             self._stop.wait(0.1)
 
     def _process_loop(self) -> None:
+        """处理线程。sort 模式只做前半步（拼接 + 分割），结果交给分类线程；capture 模式两步都做。"""
+        split = self.mode == "sort"
         while not self._stop.is_set():
             with self._q_cond:
                 while not self._queue and not self._stop.is_set():
@@ -1242,26 +1296,72 @@ class Pipeline:
                 self._reset_pending = False
                 self.stitcher.reset()
             try:
-                self.process_frame(frame)
+                if not split:
+                    self.process_frame(frame)
+                else:
+                    seg = self._segment_chunk(frame)
             except Exception as exc:
-                self._errors += 1
-                self._consecutive_errors += 1
-                if self._warn.allow("process"):
-                    log.exception(
-                        "块处理异常，跳过该块",
-                        extra={"camera": self.camera.id, "seq": frame.seq, "err": str(exc)},
-                    )
-                if self._consecutive_errors >= ERROR_FAULT_THRESHOLD and not self._error_fault:
-                    self._error_fault = True
-                    self.ctx.faults.set(
-                        PIPELINE_ERROR_FAULT,
-                        f"相机 {self.camera.id} 流水线连续 {self._consecutive_errors} 块处理失败: {exc}",
-                    )
+                self._chunk_failed(frame, exc)
                 continue
+            if not split:
+                self._chunk_ok()
+                continue
+            with self._cls_cond:
+                # 分类跟不上时在这里等：积压留在采集队列里，由它按"丢最旧"处理，已分割的块不丢
+                while len(self._cls_queue) >= CLASSIFY_QUEUE_MAX and not self._stop.is_set():
+                    self._cls_cond.wait(0.2)
+                if self._stop.is_set():
+                    return
+                self._cls_queue.append(seg)
+                self._cls_cond.notify_all()
+            del seg  # 不拿着处理图不放，拼接器才能重用缓冲区
+
+    def _classify_loop(self) -> None:
+        """分类线程（sort 模式）：按先后顺序做后半步，与下一块的分割同时进行。"""
+        while not self._stop.is_set():
+            with self._cls_cond:
+                while not self._cls_queue and not self._stop.is_set():
+                    self._cls_cond.wait(0.2)
+                if self._stop.is_set():
+                    return
+                seg = self._cls_queue.popleft()
+                self._cls_cond.notify_all()
+            try:
+                self._finish_chunk(seg)
+            except Exception as exc:
+                self._chunk_failed(seg.frame, exc)
+            else:
+                self._chunk_ok()
+            del seg
+
+    def _chunk_failed(self, frame: Frame, exc: Exception) -> None:
+        """一块处理失败：计数、限频记日志，连续太多次置故障。处理线程与分类线程都会调。"""
+        with self._err_lock:
+            self._errors += 1
+            self._consecutive_errors += 1
+            n = self._consecutive_errors
+            raise_fault = n >= ERROR_FAULT_THRESHOLD and not self._error_fault
+            if raise_fault:
+                self._error_fault = True
+        if self._warn.allow("process"):
+            log.error(
+                "块处理异常，跳过该块",
+                extra={"camera": self.camera.id, "seq": frame.seq, "err": str(exc)},
+                exc_info=exc,
+            )
+        if raise_fault:
+            self.ctx.faults.set(
+                PIPELINE_ERROR_FAULT,
+                f"相机 {self.camera.id} 流水线连续 {n} 块处理失败: {exc}",
+            )
+
+    def _chunk_ok(self) -> None:
+        """一块完整处理成功：清连续失败计数与故障。"""
+        with self._err_lock:
             self._consecutive_errors = 0
-            if self._error_fault:
-                self._error_fault = False
-                self.ctx.faults.clear(PIPELINE_ERROR_FAULT)
+            clear, self._error_fault = self._error_fault, False
+        if clear:
+            self.ctx.faults.clear(PIPELINE_ERROR_FAULT)
 
     def _send_loop(self) -> None:
         while not self._stop.is_set():

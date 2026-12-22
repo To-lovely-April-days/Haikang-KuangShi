@@ -286,7 +286,7 @@ const perClass = computed(() => {
               <tr v-if="!density?.buckets?.length"><td colspan="8" style="color: #4a5260">还没有记录，运行分选后自动开始。</td></tr>
             </tbody>
           </table>
-          <p v-if="density?.budget_ms" class="hint" style="margin: 12px 0 0; font-size: 13px">耗时写的是“平均 / 最大”。每段画面要在 {{ density.budget_ms }} ms 内算完，超过就会排队。越密的行超时越多，说明是石头太密处理不过来；“找石头”和“分类”哪一列大，就是哪一步慢。</p>
+          <p v-if="density?.budget_ms" class="hint" style="margin: 12px 0 0; font-size: 13px">耗时写的是“平均 / 最大”。“找石头”和“分类”同时进行，每一步都要在 {{ density.budget_ms }} ms 内算完，超过就会排队。越密的行超时越多，说明是石头太密处理不过来；“找石头”和“分类”哪一列大，就是哪一步慢。</p>
           <p v-if="density?.failed" class="hint" style="margin: 8px 0 0; font-size: 13px; color: #8c1d14">这次记录中途出错停止了，分选不受影响。</p>
         </div>
         <div class="dlg-f">

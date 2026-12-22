@@ -168,7 +168,7 @@ class _Bucket:
         self.stones += s.stones
         self.dropped += dropped
         self.late += late
-        if s.segment_ms + s.classify_ms > period_s * 1000.0:
+        if max(s.segment_ms, s.classify_ms) > period_s * 1000.0:  # 两步同时进行，看慢的那步
             self.over += 1
         for k, v in enumerate((s.wait_ms, s.segment_ms, s.classify_ms)):
             self.sums[k] += v

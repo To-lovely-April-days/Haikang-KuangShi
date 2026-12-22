@@ -838,23 +838,36 @@ def test_rolling_gives_identical_processing_images():
     assert a.stats() == b.stats()
 
 
-def test_rolling_copies_only_new_rows():
+def test_rolling_reuses_buffer_when_nobody_holds_the_views():
     s = ChunkStitcher(64, rolling=True)
-    imgs = [np.full((16, 8, 3), k, np.uint8) for k in range(40)]
-    views = []
+    imgs = [np.full((16, 8, 3), k, np.uint8) for k in range(60)]
+    bufs = set()
     for k, img in enumerate(imgs):
         proc, _ = s.push(Frame(seq=k, line_start=k * 16, image=img, ts=0.0, camera_id=1))
-        views.append(proc)
-    # 连续块的处理图都是同一块缓冲区的视图
-    assert all(np.shares_memory(v, s._buf) for v in views[1:])
-    assert (
-        views[-1].shape[0] == 80
-        and int(views[-1][-1, 0, 0]) == 39
-        and int(views[-1][0, 0, 0]) == 35
-    )
+        if k:
+            assert np.shares_memory(proc, s._buf)
+        if k >= 10:  # 开头几块重叠区还在变长，缓冲区会换大
+            bufs.add(id(s._buf))
+    assert proc.shape[0] == 80 and int(proc[-1, 0, 0]) == 59 and int(proc[0, 0, 0]) == 55
+    assert len(bufs) <= 2
     s.reset()
     proc, y = s.push(Frame(seq=0, line_start=0, image=imgs[0], ts=0.0, camera_id=1))
     assert proc is imgs[0] and y == 0
+
+
+def test_rolling_never_overwrites_views_still_held():
+    """还拿在手上的处理图不会被后来的块（包括断块重来）改写；放手之后缓冲区不会越攒越多。"""
+    s = ChunkStitcher(64, rolling=True)
+    held: list[tuple[np.ndarray, np.ndarray]] = []
+    seq = 0
+    for k in range(200):
+        seq += 5 if k % 23 == 22 else 1  # 隔一阵断一次块
+        img = np.full((16, 8, 3), k % 251, np.uint8)
+        proc, _ = s.push(Frame(seq=seq, line_start=seq * 16, image=img, ts=0.0, camera_id=1))
+        held.append((proc, proc.copy()))
+        held = held[-4:]
+        assert all(np.array_equal(a, b) for a, b in held)
+        assert len(s._spare) <= 4
 
 
 def _box_particle(x: int, y: int, w: int, h: int, img_h: int, split: bool = False) -> Particle:

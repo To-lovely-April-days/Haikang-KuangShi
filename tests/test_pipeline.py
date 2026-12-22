@@ -457,8 +457,8 @@ def test_stop_within_two_seconds_and_threads_back_to_baseline(ctx: AppContext):
     assert pipe.healthy() is True, "未运行视为健康"
     pipe.start()
     assert (
-        threading.active_count() == baseline + 5
-    ), "acquire + process + send + 密度记录 + Mock 相机"
+        threading.active_count() == baseline + 6
+    ), "acquire + process + classify + send + 密度记录 + Mock 相机"
     wait_until(lambda: pipe.stats()["chunks"] >= 2)
     assert pipe.healthy() is True
     assert ctx.cameras[1].streaming is True
@@ -675,3 +675,115 @@ def test_pipeline_error_subclasses(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         wait_until(lambda: not c.faults.has(camera_fault_code(1, "DISCONNECTED")), timeout=4)
     finally:
         c.stop()
+
+
+# --------------------------------------------------------------------------------------
+# 分割与分类同时进行
+# --------------------------------------------------------------------------------------
+
+
+class SlowClassifier(FakeClassifier):
+    """每次推理耗时忽长忽短；按平均颜色给类别，结果只取决于小图。"""
+
+    def __init__(self, delay_s: float):
+        super().__init__()
+        self.delay_s = delay_s
+
+    def predict(self, batch: np.ndarray):
+        self.calls += 1
+        time.sleep(self.delay_s * (self.calls % 3))
+        probs = np.full((batch.shape[0], len(CLASSES)), 0.05, np.float32)
+        top = (batch.mean(axis=(1, 2, 3)) * 1000).astype(int) % 2
+        probs[np.arange(len(top)), np.where(top == 0, 2, 0)] = 0.9
+        return probs, list(CLASSES)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_threaded_path_gives_same_result_as_sync(tmp_path: Path, monkeypatch, split: bool):
+    """两步同时进行与逐块同步处理：喷阀指令逐条相同、顺序相同（含抢先吹要用到的旧处理图）。"""
+    from oresorter.camera.base import Frame
+    from oresorter.camera.mock import draw_particle
+
+    cfg = pipe_cfg(
+        tmp_path,
+        **{
+            "blow.classes": ["A", "C"],
+            "valve.early_ms": 8.0,
+            "capture.split_touching": split,
+            "capture.split_concave": split,
+        },
+    )
+    cfg.pipeline.overlap_lines = 512  # 处理图够大，走先粗后细（才有"只定位不细算"的矿石）
+    ctx = make_ctx(cfg)
+    rng = np.random.default_rng(5)
+    n = 60
+    belt = np.empty((CHUNK * n, CAM_WIDTH, 3), np.uint8)
+    belt[:] = (0, 0, 255)
+    for _ in range(110):
+        x, y = int(rng.integers(80, CAM_WIDTH - 80)), int(rng.integers(100, CHUNK * n - 300))
+        color = [(220, 40, 30), (40, 200, 60)][int(rng.integers(2))]
+        draw_particle(belt, rng, x, y, int(rng.integers(60, 260)), color)
+    rate = float(ctx.cfg.camera(1).line_rate_hz)
+    frames = [
+        Frame(k, k * CHUNK, belt[k * CHUNK : (k + 1) * CHUNK], 100.0 + (k + 1) * CHUNK / rate, 1)
+        for k in range(n)
+    ]
+
+    def run(threaded: bool):
+        ctx.classifier = SlowClassifier(0.004 if threaded else 0.0)  # type: ignore[assignment]
+        pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+        sent: list[tuple] = []
+        monkeypatch.setattr(
+            pipe,
+            "_dispatch_eject",
+            lambda items: sent.extend(
+                (round(i.t_open, 6), round(i.duration, 6), i.nozzle_first, i.nozzle_last)
+                for i in items
+            ),
+        )
+        if not threaded:
+            for f in frames:
+                pipe.process_frame(f)
+        else:
+            pipe._queue = type(pipe._queue)(frames)  # 不限长，一块都不丢
+            threads = [
+                threading.Thread(target=t, daemon=True)
+                for t in (pipe._process_loop, pipe._classify_loop)
+            ]
+            for t in threads:
+                t.start()
+            wait_until(lambda: pipe._chunks + pipe._errors >= n, timeout=30)
+            pipe._stop.set()
+            for t in threads:
+                t.join(5)
+                assert not t.is_alive()
+        assert pipe._errors == 0 and pipe._chunks == n
+        return sent, pipe.stats()
+
+    want, st1 = run(False)
+    got, st2 = run(True)
+    assert len(want) > 40 and st1["early_sent"] > 10
+    assert got == want
+    for key in ("selected", "deferred", "recovered", "blown", "early_sent", "early_extended"):
+        assert st1[key] == st2[key]
+
+
+def test_slow_classifier_does_not_block_stop_and_drops_only_in_acquire_queue(ctx: AppContext):
+    """分类跟不上：已分割的块最多攒 CLASSIFY_QUEUE_MAX，积压在采集队列丢最旧；停止不被卡住。"""
+    from oresorter.runtime.pipeline import CLASSIFY_QUEUE_MAX
+
+    ctx.classifier = SlowClassifier(0.15)  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    pipe.start()
+    seen = 0
+    try:
+        deadline = time.monotonic() + 15
+        while pipe.stats()["queue_dropped"] < 3 and time.monotonic() < deadline:
+            seen = max(seen, len(pipe._cls_queue))
+            time.sleep(0.005)
+        assert pipe.stats()["queue_dropped"] >= 3 and pipe.stats()["errors"] == 0
+        assert 1 <= seen <= CLASSIFY_QUEUE_MAX
+    finally:
+        t0 = time.monotonic()
+        assert pipe.stop() is True
+    assert time.monotonic() - t0 < 2.0 and not pipe._cls_queue
