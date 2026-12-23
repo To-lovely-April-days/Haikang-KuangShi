@@ -344,3 +344,77 @@ def test_line_clock_ignores_late_frames(rate):
         if k >= 100:
             line = k * 256 + 100
             assert clock.time_of(line) == pytest.approx(50.0 + (line + 1) / rate, abs=0.0007)
+
+
+def test_blow_window_fixed_duration_ignores_stone_length():
+    v = VALVE.model_copy(update={"fixed_blow": 15.0, "min_blow": 30.0, "lag": 9.0})
+    for tail in (1.001, 1.012, 1.080):  # 短、中、长的石头都吹一样久
+        t_open, dur = blow_window(1.000, tail, v)
+        assert t_open == pytest.approx(1.000 + 0.100 - 0.003) and dur == pytest.approx(0.015)
+    with pytest.raises(ValueError, match="fixed_blow"):
+        ValveParams(fixed_blow=100, max_blow=50, test_blow=20)
+
+
+def _mask_particle(mask: np.ndarray, x: int, trailing_line: int, margin: int = 8) -> Particle:
+    h, w = mask.shape
+    crop = np.zeros((h + 2 * margin, w + 2 * margin, 4), np.uint8)
+    crop[margin : margin + h, margin : margin + w, 3] = mask.astype(np.uint8) * 255
+    return Particle(
+        bbox=(x, 0, w, h),
+        centroid_x=x + w / 2,
+        centroid_y=h / 2,
+        area=int(mask.sum()),
+        trailing_y=h - 1,
+        crop_rgba=crop,
+        trailing_line=trailing_line,
+    )
+
+
+def _shape(p, nm, valve, **kw):
+    head = p.trailing_line - p.bbox[3] + 1
+    return D.shape_windows(
+        p, nm, offset_x=0, head_line=head, line_time=lambda n: n / 1000.0, valve=valve, **kw
+    )
+
+
+def test_shape_windows_follow_the_stone_per_nozzle():
+    """斜着的长条：每个喷头只在长条经过它的那一段开，而不是都从头吹到尾。"""
+    nm = NozzleMap(0, 640, 10)  # 每个喷头 64 像素
+    mask = np.zeros((300, 192), bool)
+    for k in range(3):  # 三段台阶：喷头 2、3、4 各占 100 行
+        mask[k * 100 : (k + 1) * 100, k * 64 : (k + 1) * 64] = True
+    p = _mask_particle(mask, x=64, trailing_line=1299)
+    v = ValveParams(delay=100, lead=3, lag=2, min_blow=5, max_blow=400, test_blow=20)
+    wins = _shape(p, nm, v)
+    assert [w[0] for w in wins] == [2, 3, 4]
+    for k, (_, t_open, t_close) in enumerate(wins):
+        assert t_open == pytest.approx((1000 + k * 100) / 1000 + 0.100 - 0.003)
+        assert t_close == pytest.approx((1000 + k * 100 + 99) / 1000 + 0.100 + 0.002)
+    # 各喷头时刻不同 → 三条指令；整颗一起吹只有一条、每个喷头都吹满 300 行
+    assert len(D.windows_to_items(wins)) == 3
+    box = _eject([p], _blown(1), nm, offset_x=0, valve=v)
+    assert len(box) == 1 and box[0].duration == pytest.approx(0.299 + 0.005)
+    shaped = _eject([p], _blown(1), nm, offset_x=0, valve=v.model_copy(update={"by_shape": True}))
+    assert [(i.nozzle_first, i.nozzle_last) for i in shaped] == [(2, 2), (3, 3), (4, 4)]
+    assert all(i.duration == pytest.approx(0.099 + 0.005) for i in shaped)
+
+
+def test_shape_windows_skip_grazed_nozzle_merge_and_expand():
+    nm = NozzleMap(0, 640, 10, camera_index=1)
+    mask = np.ones((50, 140), bool)  # x 54~193：喷头 1 只沾 10 列，喷头 2、3 占满，喷头 4 只沾 2 列
+    p = _mask_particle(mask, x=54, trailing_line=549)
+    v = ValveParams(delay=100, lead=3, lag=2, min_blow=5, max_blow=200, test_blow=20)
+    wins = _shape(p, nm, v)
+    assert [w[0] for w in wins] == [12, 13], "沾边的两个不开；编号是全局的"
+    items = D.windows_to_items(wins)
+    assert len(items) == 1 and (items[0].nozzle_first, items[0].nozzle_last) == (12, 13)
+    assert [w[0] for w in _shape(p, nm, v, expand=1)] == [11, 12, 13, 14]
+    # 整颗都只沾边（很窄的石头骑在两个喷头中间）：留占得多的那个，不能一个都不开
+    thin = _mask_particle(np.ones((50, 20), bool), x=58, trailing_line=549)
+    assert [w[0] for w in _shape(thin, nm, v)] == [12]
+    # 时刻差超过 1 ms 的相邻喷头不合并；不相邻的也不合并
+    assert len(D.windows_to_items([(1, 1.0, 1.02), (2, 1.0005, 1.0205), (3, 1.003, 1.02)])) == 2
+    assert len(D.windows_to_items([(1, 1.0, 1.02), (3, 1.0, 1.02)])) == 2
+    # 完全在有效区之外
+    out = _mask_particle(np.ones((50, 20), bool), x=700, trailing_line=549)
+    assert _shape(out, nm, v) == []

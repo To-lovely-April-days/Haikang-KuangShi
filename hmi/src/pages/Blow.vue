@@ -100,9 +100,16 @@ const TIMING = [
   { key: "lead", label: "提前量", hint: "提前开阀", decimal: true },
   { key: "lag", label: "滞后量", hint: "尾部过后多吹", decimal: true },
   { key: "min_blow", label: "最短吹气", hint: "小石头至少吹这么久", decimal: true },
-  { key: "early_ms", label: "抢先吹", hint: "石头露出这么久就先判断，0=关", decimal: true },
+  { key: "fixed_blow", label: "维持吹气时长", hint: "0=按石头长度", decimal: true },
+  { key: "early_ms", label: "抢先吹", hint: "露出这么久先判断，0=关", decimal: true },
   { key: "max_blow", label: "时长上限", hint: "单次最长，下发下位机", decimal: true },
 ];
+// 每颗吹固定时长时，按石头长度算关阀时刻的两项用不上
+const unused = (key: string) => V.value?.fixed_blow > 0 && (key === "lag" || key === "min_blow");
+async function setShape(on: boolean) {
+  if (!V.value || !!V.value.by_shape === on) return;
+  if (await run(() => saveParams("valve", { by_shape: on }))) toast(on ? "已改为按形状吹" : "已改回整颗一起吹");
+}
 async function saveValve(key: string, value: number) {
   const r = await run(() => saveParams("valve", { [key]: value }));
   if (r) toastWarnings(r.warnings);
@@ -179,12 +186,20 @@ const fmtTime = (t: number) => {
       </section>
 
       <section v-if="V" class="panel" style="flex: 1; min-height: 0">
-        <h2 class="ptitle">吹气时序 <span class="hint">单位毫秒，改完即保存，运行中立即生效</span></h2>
-        <div v-for="t in TIMING" :key="t.key" class="field" style="font-size: 15px; min-height: 46px">
-          <span>{{ t.label }} <small>{{ t.hint }}，{{ L.valve?.[t.key]?.[0] }}~{{ L.valve?.[t.key]?.[1] }}</small></span>
+        <h2 class="ptitle">
+          吹气时序 <span class="hint">毫秒，改完即生效</span>
+          <span style="display: flex; align-items: center; gap: 6px; margin-left: auto; font-size: 14px; font-weight: 400">
+            按形状吹
+            <button class="btn sm shape" :class="{ ghost: !V.by_shape }" :aria-pressed="!!V.by_shape" @click="setShape(true)">开</button>
+            <button class="btn sm shape" :class="{ ghost: !!V.by_shape }" :aria-pressed="!V.by_shape" @click="setShape(false)">关</button>
+          </span>
+        </h2>
+        <div v-for="t in TIMING" :key="t.key" class="field timing" :style="{ opacity: unused(t.key) ? 0.5 : 1 }">
+          <span>{{ t.label }} <small>{{ unused(t.key) ? "固定时长时不起作用" : t.hint }}，{{ L.valve?.[t.key]?.[0] }}~{{ L.valve?.[t.key]?.[1] }}</small></span>
           <NumField :title="t.label + '（毫秒）'" :decimal="t.decimal" :width="84" :value="V[t.key]" :min="L.valve?.[t.key]?.[0] ?? 0" :max="L.valve?.[t.key]?.[1] ?? 800" @commit="(v) => saveValve(t.key, v)" />
         </div>
-        <p class="hint" style="margin: 6px 0 0; font-size: 13px">开阀时刻 = 石头头部过相机 + 延时 − 提前量；关阀时刻 = 尾部过相机 + 延时 + 滞后量。</p>
+        <p v-if="V.by_shape" class="hint" style="margin: 6px 0 0; font-size: 13px">每个喷嘴只在石头经过它时打开，沾一点边的不开。最短吹气建议 5~8。</p>
+        <p v-else class="hint" style="margin: 6px 0 0; font-size: 13px">开阀时刻 = 石头头部过相机 + 延时 − 提前量；{{ V.fixed_blow > 0 ? "关阀时刻 = 开阀时刻 + 维持吹气时长" : "关阀时刻 = 尾部过相机 + 延时 + 滞后量" }}。</p>
       </section>
     </div>
 
@@ -220,3 +235,22 @@ const fmtTime = (t: number) => {
     </section>
   </main>
 </template>
+
+<style scoped>
+/* 七行参数要在 800 高的屏幕上放得下 */
+.timing {
+  font-size: 15px;
+  min-height: 35px;
+  padding: 0;
+}
+.shape {
+  height: 26px;
+  min-width: 44px;
+  padding: 0 10px;
+}
+.timing :deep(input),
+.timing :deep(button) {
+  height: 33px;
+  min-height: 0;
+}
+</style>

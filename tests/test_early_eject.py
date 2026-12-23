@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import cv2
 import numpy as np
 import pytest
@@ -338,3 +340,62 @@ def test_neighbour_early_blow_is_not_taken_by_a_good_stone(lazy, phase):
     _, _, blown, decisions = _run(belt, v, clf=_ClfByColour(), lazy=lazy)
     assert len(decisions) == 2 and blown == 1
     assert sorted(d.cls for d in decisions) == ["A", "C"]
+
+
+def test_fixed_blow_sends_one_item_and_never_extends(lazy):
+    """固定时长：抢先吹的那一条就是全部，石头再长也不补发；不开抢先吹时开关时刻完全一样。"""
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, fixed_blow=15, early_ms=10)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
+    assert sink.early_sent == 1 and sink.early_extended == 0 and blown == 1 and len(items) == 1
+    assert items[0][1].t_open == pytest.approx(_t(200) + 0.057, abs=1e-4)
+    assert items[0][1].duration == pytest.approx(0.015, abs=1e-6)
+    _, off, _, _ = _run(belt, v.model_copy(update={"early_ms": 0.0}), lazy=lazy)
+    assert len(off) == 1 and off[0][1].duration == pytest.approx(0.015, abs=1e-6)
+    assert off[0][1].t_open == pytest.approx(items[0][1].t_open, abs=1e-4)
+
+
+@pytest.mark.parametrize("early_ms", [0.0, 10.0])
+def test_by_shape_each_nozzle_opens_only_while_the_stone_passes(lazy, early_ms):
+    """斜着的长条 + 按形状吹：每个喷头的吹气只盖住长条经过它的那一段；开不开抢先吹，合起来都一样。"""
+    belt = _belt([], CHUNK * 12)
+    cv2.fillPoly(belt, [np.array([(300, 200), (379, 200), (579, 799), (500, 799)])], RED)
+    nm = NozzleMap(0, W, 64)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=early_ms, by_shape=True)
+    sink, items, blown, decisions = _run(belt, v, lazy=lazy)
+    assert blown == 1 and len(decisions) == 1
+    assert (sink.early_sent == 1) == (early_ms > 0)
+    spans: dict[int, list[tuple[float, float]]] = {}
+    for _, it in items:
+        for z in range(it.nozzle_first, it.nozzle_last + 1):
+            spans.setdefault(z, []).append((it.t_open, it.t_open + it.duration))
+    red = (belt[:, :, 0] > 128) & (belt[:, :, 2] < 128)
+    checked = 0
+    for z in range(1, 65):
+        a, b = nm.range_of(z)
+        rows = np.flatnonzero(red[:, a : b + 1].any(axis=1))
+        cover = red[:, a : b + 1].any(axis=0).mean() if rows.size else 0.0
+        if cover < 0.1:
+            assert z not in spans or cover > 0, "没碰到的喷头不能开"
+            continue
+        if cover < 0.5:
+            continue  # 沾边的喷头开不开都可以
+        checked += 1
+        got = sorted(spans[z])
+        want_open, want_close = _t(rows[0]) + 0.057, _t(rows[-1]) + 0.062
+        assert got[0][0] == pytest.approx(want_open, abs=5e-4)
+        # 抢先吹补尾巴时，不到 2 ms 的尾巴不补（再加 1 ms 间隙），所以最多少吹 3 ms
+        short = 0.003 if early_ms > 0 else 0.0
+        assert want_close - short - 5e-4 <= got[-1][1] <= want_close + 5e-4
+        for (_, c0), (o1, _) in itertools.pairwise(got):
+            assert 0 < o1 - c0 <= 0.0011, "同一个喷头的两段不重叠，中间最多断 1 ms"
+        # 长条经过一个喷头约 13 ms（加提前滞后 18 ms），整颗一起吹是 33 ms
+        assert got[-1][1] - got[0][0] < 0.020
+    assert checked >= 10
+    # 对照：整颗一起吹时每个喷头都吹满头到尾
+    _, box, _, _ = _run(belt, v.model_copy(update={"by_shape": False}), lazy=lazy)
+    # 整颗一起吹 + 抢先吹时，喷头按抢先看到的那部分定（19~31），后半段才经过的 32~37 不会开；按形状吹没有这个问题
+    assert {(it.nozzle_first, it.nozzle_last) for _, it in box} == {(19, 31 if early_ms else 37)}
+    assert max(spans) == 37
+    t0, t1 = min(it.t_open for _, it in box), max(it.t_open + it.duration for _, it in box)
+    assert t1 - t0 == pytest.approx(599 / RATE + 0.005, abs=1e-3)

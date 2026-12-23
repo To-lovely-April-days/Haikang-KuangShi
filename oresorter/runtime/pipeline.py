@@ -47,9 +47,12 @@ from oresorter.runtime.decision import (
     REASON_EARLY,
     Decision,
     LineClock,
+    ShapeWindow,
     blow_window,
     decide_batch,
     eject_items_counted,
+    shape_windows,
+    windows_to_items,
 )
 from oresorter.runtime.density import ChunkSample, DensityRecorder
 from oresorter.vision.background import ColumnBackground, background_path, make_background
@@ -204,6 +207,8 @@ class _EarlyRec:
     last: int
     cls: str = ""
     conf: float = 0.0
+    sent: dict[int, float] | None = None
+    """按形状吹时：已下发的每个喷头（全局号）到什么时刻关阀。"""
 
 
 PREP_WORKERS = 4
@@ -371,8 +376,10 @@ class ClassifySink:
         """分类 + 决策 + 喷阀映射；分类器不可用（正在切换/已关闭）时按 ``no_classifier`` 处理本块。
 
         ``pending`` 是还没过完相机的矿石（``ChunkStitcher.pending``）。``valve.early_ms > 0`` 时，其中
+        （``valve.by_shape`` 时下面说的"一条"换成逐喷头的几条，补发也是每个喷头各补各的。）
         已露出 ``early_ms`` 以上的会按已看到的部分先判断一次（"抢先吹"）：判为吹就立刻下发
-        "从头部吹到目前看到的位置（不短于 ``min_blow``）"，等整颗过完再按真实尾部补发一段。
+        "从头部吹到目前看到的位置（不短于 ``min_blow``）"，等整颗过完再按真实尾部补发一段
+        （``fixed_blow > 0`` 时每颗吹固定时长，一条指令就吹完，不补发）。
         这样指令不必等矿石整颗过完相机，相机离喷嘴很近时才赶得上。抢先判为吹的不会被整颗的判断撤回，
         整颗过完时也不再分类一次（省一次推理，类别统计记抢先判断的那个类别）；
         抢先判为不吹的，整颗过完后仍按原来的流程再判一次。
@@ -481,6 +488,32 @@ class ClassifySink:
                 decisions.append(next(rest_iter))
                 continue
             decisions.append(Decision(True, rec.cls, rec.conf, REASON_EARLY))
+            if valve.by_shape and rec.sent is not None:
+                # 按形状：整颗的每个喷头各补各的——没发过的整段发，发过的只补比已发那段更晚的尾巴
+                more: list[ShapeWindow] = []
+                tail = int(p.trailing_line)
+                for z, t_o, t_c in shape_windows(
+                    p,
+                    nozzle_map,
+                    offset_x=offset_x,
+                    head_line=tail - p.height + 1,
+                    line_time=line_time,
+                    valve=valve,
+                    expand=expand,
+                ):
+                    done_until = rec.sent.get(z)
+                    if done_until is None:
+                        more.append((z, t_o, t_c))
+                    elif valve.fixed_blow <= 0:
+                        start = done_until + EARLY_EXTEND_GAP_S
+                        if t_c - start >= EARLY_EXTEND_MIN_S:
+                            more.append((z, start, t_c))
+                if more:
+                    items += windows_to_items(more)
+                    self.early_extended += 1
+                continue
+            if valve.fixed_blow > 0:
+                continue  # 固定时长：抢先那一条已经是全部
             t_close = line_time(int(p.trailing_line)) + valve.delay / 1000.0 + valve.lag / 1000.0
             start = rec.t_close + EARLY_EXTEND_GAP_S
             if t_close - start >= EARLY_EXTEND_MIN_S:
@@ -500,6 +533,37 @@ class ClassifySink:
             span = nozzle_map.global_span(x0 + offset_x, x1 + offset_x, expand) if d.blow else None
             if span is None:
                 self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
+                continue
+            wins = (
+                shape_windows(
+                    p,
+                    nozzle_map,
+                    offset_x=offset_x,
+                    head_line=head,
+                    line_time=line_time,
+                    valve=valve,
+                    expand=expand,
+                )
+                if valve.by_shape
+                else []
+            )
+            if wins:
+                items += windows_to_items(wins)
+                self._early.append(
+                    _EarlyRec(
+                        x0,
+                        x1,
+                        head,
+                        True,
+                        max(w[2] for w in wins),
+                        int(span[0]),
+                        int(span[1]),
+                        d.cls,
+                        d.conf,
+                        {w[0]: w[2] for w in wins},
+                    )
+                )
+                early_sent += 1
                 continue
             t_open, duration = blow_window(line_time(head), line_time(head + p.height - 1), valve)
             items.append(EjectItem(t_open, duration, int(span[0]), int(span[1])))

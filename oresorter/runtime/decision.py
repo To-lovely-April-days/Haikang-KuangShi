@@ -29,6 +29,7 @@ import numpy as np
 
 from oresorter.log import get_logger
 from oresorter.mcu.link import EjectItem
+from oresorter.vision.segment import ensure_crop
 
 if TYPE_CHECKING:
     from oresorter.camera.base import Frame
@@ -265,12 +266,103 @@ def blow_window(t_head: float, t_tail: float, valve: ValveParams) -> tuple[float
 
     ``t_open = T_head + delay − lead``，``t_close = T_tail + delay + lag``，
     时长不短于 ``min_blow``、不长于 ``max_blow``。
+    ``fixed_blow > 0`` 时不看尾部：``t_close = t_open + fixed_blow``，每颗吹一样久。
     """
     delay = valve.delay / 1000.0
     t_open = t_head + delay - valve.lead / 1000.0
+    if valve.fixed_blow > 0:
+        return t_open, min(valve.fixed_blow, valve.max_blow) / 1000.0
     t_close = t_tail + delay + valve.lag / 1000.0
     duration = min(max(t_close - t_open, valve.min_blow / 1000.0), valve.max_blow / 1000.0)
     return t_open, duration
+
+
+SHAPE_MIN_COVER = 0.25
+"""按形状吹：矿石在一个喷头的像素范围里占的列数不到这个比例，这个喷头就不开（只沾到一点边）。"""
+SHAPE_MERGE_S = 0.001
+"""按形状吹：相邻喷头的开、关时刻都差不到这么多就合成一条指令。"""
+
+ShapeWindow = tuple[int, float, float]
+"""``(全局喷头号, 开阀时刻, 关阀时刻)``，主机时钟，秒。"""
+
+
+def shape_windows(
+    p: Particle,
+    nozzle_map: NozzleMap,
+    *,
+    offset_x: int,
+    head_line: int,
+    line_time: Callable[[int], float],
+    valve: ValveParams,
+    expand: int = 0,
+) -> list[ShapeWindow]:
+    """按形状吹：矿石占到的每个喷头各自的开、关时刻，按喷头号升序。
+
+    把矿石的掩码按喷头的像素范围竖着切成条，每一条里矿石的第一行、最后一行就是它经过这个喷头的
+    头和尾，再由 :func:`blow_window` 换成时刻。这样斜着的、不规则的矿石不会让边上的喷头从头吹到尾。
+    占的列数不到喷头宽度 ``SHAPE_MIN_COVER`` 的喷头不开（至少留占得最多的那一个）；
+    ``expand`` 向两侧多开的喷头沿用最外侧那个喷头的时刻。``head_line`` 是 bbox 顶行的全局行号。
+    完全落在起始/结束像素之外时返回空列表。
+    """
+    ensure_crop(p)
+    off = int(offset_x)
+    x, _, w, h = p.bbox
+    span = nozzle_map.span(x + off, x + w - 1 + off, 0)
+    if span is None:
+        return []
+    alpha = p.crop_rgba[:, :, 3]
+    m = (alpha.shape[0] - h) // 2
+    mask = alpha[m : m + h, m : m + w] > 0
+    found: list[tuple[int, float, int, int]] = []  # (局部喷头号, 占的比例, 第一行, 最后一行)
+    for z in range(span[0], span[1] + 1):
+        pa, pb = nozzle_map.range_of(z)
+        a, b = max(pa - off - x, 0), min(pb - off - x, w - 1)
+        if b < a:
+            continue
+        strip = mask[:, a : b + 1]
+        rows = np.flatnonzero(strip.any(axis=1))
+        if rows.size == 0:
+            continue
+        cover = float(strip.any(axis=0).sum()) / (pb - pa + 1)
+        found.append((z, cover, int(rows[0]), int(rows[-1])))
+    if not found:
+        return []
+    kept = [f for f in found if f[1] >= SHAPE_MIN_COVER] or [max(found, key=lambda f: f[1])]
+    out: dict[int, tuple[float, float]] = {}
+    for z, _, r0, r1 in kept:
+        t_open, dur = blow_window(line_time(head_line + r0), line_time(head_line + r1), valve)
+        out[z] = (t_open, t_open + dur)
+    lo, hi = min(out), max(out)
+    for e in range(1, int(expand) + 1):
+        if lo - e >= 1:
+            out[lo - e] = out[lo]
+        if hi + e <= nozzle_map.n:
+            out[hi + e] = out[hi]
+    return [(nozzle_map.to_global(z), *out[z]) for z in sorted(out)]
+
+
+def windows_to_items(wins: Sequence[ShapeWindow], tol: float = SHAPE_MERGE_S) -> list[EjectItem]:
+    """逐喷头的时间窗 → 喷阀条目：相邻喷头的开、关时刻与这一组第一个都差不到 ``tol`` 的合成一条（取并集）。"""
+    items: list[EjectItem] = []
+    group: list[ShapeWindow] = []
+
+    def flush() -> None:
+        if group:
+            t_open = min(g[1] for g in group)
+            t_close = max(g[2] for g in group)
+            items.append(EjectItem(t_open, t_close - t_open, group[0][0], group[-1][0]))
+            group.clear()
+
+    for win in sorted(wins):
+        if group and (
+            win[0] != group[-1][0] + 1
+            or abs(win[1] - group[0][1]) > tol
+            or abs(win[2] - group[0][2]) > tol
+        ):
+            flush()
+        group.append(win)
+    flush()
+    return items
 
 
 def eject_items_counted(
@@ -288,6 +380,7 @@ def eject_items_counted(
     颗粒 ``x_range`` 是 **图像列号**，加上相机 ``offset_x`` 才是传感器坐标（喷头映射的坐标系）。
     头部行号 = ``trailing_line − 高度 + 1``；``line_time`` 把行号换成主机时刻（``LineClock.time_of``），
     再由 :func:`blow_window` 得到开阀时刻与时长——从头部到达喷嘴吹到尾部离开。
+    ``valve.by_shape`` 时改为逐喷头计算（:func:`shape_windows`），一颗矿石可能对应几条。
     跳过：``nozzle_map.global_span`` 为 ``None``（颗粒完全落在起始/结束像素之外）、
     ``trailing_line < 0``（拼接器未填写全局行号，无法定时）。
 
@@ -317,6 +410,19 @@ def eject_items_counted(
             continue
         tail = int(p.trailing_line)
         head = tail - int(p.bbox[3]) + 1
+        if valve.by_shape:
+            items += windows_to_items(
+                shape_windows(
+                    p,
+                    nozzle_map,
+                    offset_x=off,
+                    head_line=head,
+                    line_time=line_time,
+                    valve=valve,
+                    expand=expand,
+                )
+            )
+            continue
         t_open, duration = blow_window(line_time(head), line_time(tail), valve)
         items.append(
             EjectItem(

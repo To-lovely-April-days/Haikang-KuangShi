@@ -63,7 +63,7 @@ class ValveParams(StrictModel):
     """喷阀参数（docs/04 v0.2）。
 
     ``open_time / hold / reblow / max_blow`` 下发下位机（前三项的硬件含义待下位机一方确认）；
-    ``delay / lead / lag / min_blow / early_ms / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
+    ``delay / lead / lag / min_blow / fixed_blow / by_shape / early_ms / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
     """
 
     open_time: int = Field(255, ge=0, le=255, description="开阀时间（下位机驱动参数）")
@@ -73,6 +73,18 @@ class ValveParams(StrictModel):
     lead: float = Field(3.0, ge=0, le=50, description="开阀提前量（ms），补偿电磁阀开启响应")
     lag: float = Field(2.0, ge=0, le=50, description="关阀滞后量（ms）")
     min_blow: float = Field(5.0, ge=0.1, le=200, description="最短吹气时间（ms）")
+    fixed_blow: float = Field(
+        0.0,
+        ge=0,
+        le=200,
+        description="维持吹气时长（ms）：大于 0 时每颗都从开阀起吹这么久就关，不看石头长短"
+        "（lag、min_blow 不起作用）；0 = 按石头长度",
+    )
+    by_shape: bool = Field(
+        False,
+        description="按形状吹：每个喷头只在矿石经过它的那一段时间打开，只沾到一点边的喷头不开；"
+        "关 = 占到的喷头一起从头吹到尾",
+    )
     early_ms: float = Field(
         0.0,
         ge=0,
@@ -88,6 +100,8 @@ class ValveParams(StrictModel):
     def _check(self) -> ValveParams:
         if self.min_blow > self.max_blow:
             raise ValueError(f"min_blow({self.min_blow}) 不能大于 max_blow({self.max_blow})")
+        if self.fixed_blow > self.max_blow:
+            raise ValueError(f"fixed_blow({self.fixed_blow}) 不能大于 max_blow({self.max_blow})")
         if self.test_blow > self.max_blow:
             raise ValueError(f"test_blow({self.test_blow}) 不能大于 max_blow({self.max_blow})")
         return self
