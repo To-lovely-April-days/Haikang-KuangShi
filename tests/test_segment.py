@@ -1131,7 +1131,103 @@ def test_lazy_bottom_off_when_splitting_enabled():
     img[:] = (0, 0, 255)
     cv2.rectangle(img, (300, 700), (420, 1023), (220, 40, 30), -1)
     parts = sg.segment(img, None, st, coarse_scale=4, lazy_bottom=True)
-    assert len(parts) == 1 and not parts[0].extra.get("stub") and parts[0].crop_rgba.size > 0
+    # 外框、面积照常细算，只是没过完的先不切图；要用时补上，与直接切的一样
+    assert len(parts) == 1 and not parts[0].extra.get("stub") and parts[0].crop_rgba.size == 0
+    full = sg.segment(img, None, st, coarse_scale=4)
+    assert (parts[0].bbox, parts[0].area) == (full[0].bbox, full[0].area)
+    sg.ensure_crop(parts[0])
+    assert np.array_equal(parts[0].crop_rgba, full[0].crop_rgba)
+    sg.ensure_crop(parts[0])  # 再调一次不变
+    assert np.array_equal(parts[0].crop_rgba, full[0].crop_rgba)
+
+
+@pytest.mark.parametrize("thr", [0.0, 0.5, 1.0, 27.3, 40.0, 100.0, 255.0])
+def test_exceeds_matches_distance(thr):
+    """整数平方比较与"浮点距离 > 阈值"逐像素一致（含恰好等于阈值、阈值上限）。"""
+    rng = np.random.default_rng(5)
+    img = rng.integers(0, 256, (300, 257, 3), np.uint8)
+    img[:, :100] = np.clip(np.int16([1, 11, 255]) + rng.integers(-9, 10, (300, 100, 3)), 0, 255)
+    col = ColumnBackground()
+    col.learn([np.broadcast_to(rng.integers(0, 256, (1, 600, 3), np.uint8), (8, 600, 3))])
+    for bg, x0, step in ((ColorBackground((1, 11, 255)), 0, 1), (col, 30, 1), (col, 0, 2)):
+        want = cv2.compare(bg.distance_at(img, x0, step), thr, cv2.CMP_GT)
+        assert np.array_equal(bg.exceeds_at(img, thr, x0, step), want)
+
+
+def test_only_component_matches_labelling():
+    """只有一颗够大的时，不做标记得到的掩码、外框、面积、质心与连通域标记一致；不止一颗时返回 None。"""
+    rng = np.random.default_rng(8)
+    singles = several = 0
+    for k in range(60):
+        m = np.zeros((200, 220), np.uint8)
+        cv2.circle(m, (100, 100), 60, 255, -1 if k % 3 else 12)  # 实心或圆环
+        if k % 4 == 0:
+            cv2.circle(m, (190, 30), 20, 255, -1)  # 第二颗够大的
+        for _ in range(int(rng.integers(0, 25))):
+            x, y, r = int(rng.integers(220)), int(rng.integers(200)), int(rng.integers(0, 6))
+            cv2.circle(m, (x, y), r, 255, 1)
+        n, lab, st, ce = cv2.connectedComponentsWithStats(m, connectivity=8)
+        big = [i for i in range(1, n) if st[i][2] * st[i][3] >= 400]
+        got = sg._only_component(m, 400)
+        if len(big) != 1:
+            assert got is None
+            several += 1
+            continue
+        singles += 1
+        assert got is not None and got[0] == 2
+        assert np.array_equal(got[1] == 1, lab == big[0])
+        assert np.array_equal(got[2][1], st[big[0]])
+        assert np.allclose(got[3][1], ce[big[0]])
+    assert singles > 20 and several > 5
+    assert sg._only_component(np.zeros((9, 9), np.uint8), 4)[0] == 1
+
+
+def test_fine_foreground_reused_between_chunks(monkeypatch):
+    """没过完的矿石下一块只算新露出的行：比不用缓存少算很多像素，结果逐颗相同。"""
+    from oresorter.camera.base import Frame
+    from oresorter.vision.stitch import ChunkStitcher
+
+    img = _canvas(256 * 8, 2048)
+    # 上窄下宽：下一块里候选区域会往两边变宽
+    cv2.fillPoly(img, [np.array([[600, 300], [700, 300], [900, 1000], [400, 1000]])], RED)
+    cv2.circle(img, (1500, 900), 170, GREEN, -1)
+    cfg = _settings(split_touching=True, split_concave=True)
+    pixels = [0]
+    orig = ColorBackground.exceeds_at
+
+    def counted(self, image, *a, **k):
+        pixels[0] += image.shape[0] * image.shape[1]
+        return orig(self, image, *a, **k)
+
+    monkeypatch.setattr(ColorBackground, "exceeds_at", counted)
+
+    def run(reuse: bool):
+        st, cache, out = ChunkStitcher(768), sg.CoarseCache(), []
+        pixels[0] = 0
+        for i in range(8):
+
+            def seg(x: np.ndarray, st=st, cache=cache):
+                if not reuse:
+                    cache.fine = []
+                return sg.segment(
+                    x,
+                    None,
+                    cfg,
+                    coarse_scale=4,
+                    skip_above=st.overlap_used - 1 if st.overlap_used else None,
+                    coarse_cache=cache,
+                    origin_line=st.y_offset,
+                    lazy_bottom=True,
+                )
+
+            for p in st.process(Frame(i, i * 256, img[i * 256 : (i + 1) * 256], 0.0, 1), seg):
+                out.append((p.bbox, p.trailing_line, p.area, p.crop_rgba.tobytes()))
+        return out, pixels[0]
+
+    a, na = run(True)
+    b, nb = run(False)
+    assert len(a) == 2 and a == b
+    assert na < 0.75 * nb
 
 
 def test_dense_piles_chunked_matches_whole_image():

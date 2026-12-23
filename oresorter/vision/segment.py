@@ -31,6 +31,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -187,6 +188,16 @@ class Particle:
 
 
 @dataclass(slots=True)
+class _FinePatch:
+    """原图上一块矩形的前景判定（形态学之前），坐标是列号和全局行号。"""
+
+    x0: int
+    line0: int
+    fg: np.ndarray
+    """``uint8 (h, w)``，0/255，与背景的距离是否超过阈值。"""
+
+
+@dataclass(slots=True)
 class CoarseCache:
     """连续多块之间复用"粗找"结果的缓存（运行时流水线用，见 :func:`segment` 的 ``coarse_cache``）。
 
@@ -207,6 +218,8 @@ class CoarseCache:
     """最近一幅处理图的粗掩码（不管能不能给下一幅复用）；算占用率用。"""
     hits: int = 0
     misses: int = 0
+    fine: list[_FinePatch] = field(default_factory=list)
+    """上一幅处理图里到原图上细算过的各块（同一个 ``key`` 下）；没过完的矿石下一幅只算新露出的行。"""
 
     def reset(self) -> None:
         """清空（断块、背景或参数变化后调用；不清计数）。"""
@@ -214,6 +227,7 @@ class CoarseCache:
         self.raw = None
         self.latest = None
         self.end_line = 0
+        self.fine = []
 
     def coverage(self, lines: int, x0: int, x1: int) -> float | None:
         """最近一幅处理图最后 ``lines`` 行、列 ``[x0, x1)`` 内的前景比例；没走粗找时返回 None。
@@ -282,7 +296,11 @@ def _check_rgb(image: np.ndarray) -> tuple[int, int]:
 
 def mask_from_distance(dist: np.ndarray, settings: CaptureSettings) -> np.ndarray:
     """距离图 → 前景掩码 ``uint8 (0/255)``：阈值 → 腐蚀（``erode_px``）→ 膨胀（``dilate_px``），椭圆核。"""
-    mask = cv2.compare(dist, float(settings.bg_threshold), cv2.CMP_GT)
+    return _clean_mask(cv2.compare(dist, float(settings.bg_threshold), cv2.CMP_GT), settings)
+
+
+def _clean_mask(mask: np.ndarray, settings: CaptureSettings) -> np.ndarray:
+    """逐像素前景判定 → 腐蚀（``erode_px``）→ 膨胀（``dilate_px``）；都为 0 时原样返回同一个数组。"""
     if settings.erode_px > 0:
         mask = cv2.erode(mask, _ellipse_kernel(settings.erode_px))
     if settings.dilate_px > 0:
@@ -851,6 +869,45 @@ def _erase_done(mask: np.ndarray, x0: int, y0: int, done: Sequence[DoneRegion]) 
             mask[ya:yb, xa:xb][dm[ya - ay : yb - ay, xa - ax : xb - ax] > 0] = 0
 
 
+def _only_component(
+    mask: np.ndarray, min_area: int
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray] | None:
+    """候选区域里只有一颗够大的连通域时（最常见），不做连通域标记，直接给出与它等价的结果。
+
+    ``findContours`` 沿边走一圈就知道有几块，比逐像素标记快一个量级。外接框比 ``min_area`` 还小的碎屑
+    本来就要丢弃，先擦掉（碎屑的洞里只可能是更小的碎屑，一起擦掉不影响结果）。剩下不止一块时返回 None，
+    照常标记。返回值依次对应 ``connectedComponentsWithStats`` 的四个输出。
+    """
+    # RETR_CCOMP：洞里的小岛也算外层轮廓；RETR_EXTERNAL 会漏掉它们
+    contours, tree = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    big: tuple[int, int, int, int] | None = None
+    specks: list[tuple[int, tuple[int, int, int, int]]] = []
+    for i, c in enumerate(contours):
+        if tree[0][i][3] >= 0:
+            continue  # 洞的轮廓
+        x, y, w, h = cv2.boundingRect(c)
+        if w * h < min_area:
+            specks.append((i, (x, y, w, h)))
+        elif big is not None:
+            return None
+        else:
+            big = (x, y, w, h)
+    if big is None:
+        zero = np.zeros((1, 5), np.int32)
+        return 1, mask, zero, np.zeros((1, 2), np.float64)
+    if specks:
+        mask = mask.copy()
+        for i, _ in specks:
+            cv2.drawContours(mask, contours, i, 0, cv2.FILLED)
+    x, y, w, h = big
+    labels = cv2.compare(mask, 0, cv2.CMP_GT) & 1
+    mom = cv2.moments(labels[y : y + h, x : x + w], binaryImage=True)
+    area = int(mom["m00"])
+    stats = np.array([[0, 0, 0, 0, 0], [x, y, w, h, area]], np.int32)
+    centroids = np.array([[0.0, 0.0], [mom["m10"] / area + x, mom["m01"] / area + y]])
+    return 2, labels, stats, centroids
+
+
 def _find_components(
     mask: np.ndarray, settings: CaptureSettings, image: np.ndarray | None = None
 ) -> list[_Component]:
@@ -862,9 +919,13 @@ def _find_components(
     不会为整帧前景这类连通域付出拆分代价。拆分过程中的 OpenCV 异常按"不可拆"处理并告警，
     不让流水线的一个块因此失败。
     """
-    n, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        mask, connectivity=8, ltype=cv2.CV_32S
-    )
+    single = _only_component(mask, int(settings.min_area_px))
+    if single is not None:
+        n, labels, stats, centroids = single
+    else:
+        n, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            mask, connectivity=8, ltype=cv2.CV_32S
+        )
     min_area = int(settings.min_area_px)
     max_area = int(settings.max_area_px)
     out: list[_Component] = []
@@ -931,7 +992,7 @@ def _coarse_raw(
         ph = part.shape[0]
         # 最近邻缩小（尺寸向上取整）；比 numpy 隔行隔列切片再拷贝快一个量级
         sub = cv2.resize(part, (cw, -(-ph // s)), interpolation=cv2.INTER_NEAREST)
-        return cv2.compare(bg.distance_at(sub, 0, s), thr, cv2.CMP_GT)
+        return bg.exceeds_at(sub, thr, 0, s)
 
     if cache is None or origin_line is None:
         return compute(image)
@@ -957,6 +1018,7 @@ def _coarse_raw(
     else:
         raw = compute(image)
         cache.misses += 1
+        cache.fine = []  # 粗找都对不上，细算过的也不能用
     if h % s == 0:
         cache.key, cache.raw, cache.end_line = key, raw, int(origin_line) + h
     else:
@@ -998,7 +1060,7 @@ def _bottom_stub(
     margin = int(settings.erode_px) + int(settings.dilate_px) + 1
     y0 = max(0, ay0 - pad, r0 - margin)
     roi = np.ascontiguousarray(image[y0:h, x0:x1])
-    mask = mask_from_distance(bg.distance_at(roi, x0, 1), settings)
+    mask = _clean_mask(bg.exceeds_at(roi, settings.bg_threshold, x0), settings)
     own = (labels[cy : cy + ch, cx : cx + cw] == k).astype(np.uint8)
     own = cv2.resize(own, (cw * s, ch * s), interpolation=cv2.INTER_NEAREST)
     sub = mask[r0 - y0 :, ax0 - x0 : ax1 - x0]
@@ -1018,7 +1080,7 @@ def _bottom_stub(
         t1 = min(r0, ay0 + STUB_TOP_ROWS + margin)
         ty0 = max(0, ay0 - pad)
         strip = np.ascontiguousarray(image[ty0:t1, x0:x1])
-        tmask = mask_from_distance(bg.distance_at(strip, x0, 1), settings)
+        tmask = _clean_mask(bg.exceeds_at(strip, settings.bg_threshold, x0), settings)
         tsub = tmask[ay0 - ty0 : t1 - ty0 - margin, ax0 - x0 : ax1 - x0]
         tsub[own[: tsub.shape[0], : ax1 - ax0] == 0] = 0
         rows = np.flatnonzero(tsub.any(axis=1))
@@ -1057,7 +1119,7 @@ def segment_bottom_region(
     if xb <= xa or ya >= img_h:
         return []
     roi = np.ascontiguousarray(image[ya:img_h, xa:xb])
-    mask = mask_from_distance(bg.distance_at(roi, xa, 1), settings)
+    mask = _clean_mask(bg.exceeds_at(roi, settings.bg_threshold, xa), settings)
     margin = int(settings.margin_px)
     out: list[Particle] = []
     for comp in _find_components(mask, settings, roi):
@@ -1080,6 +1142,48 @@ def segment_bottom_region(
                 extra={"label": int(comp.label)},
             )
         )
+    return out
+
+
+def _fine_foreground(
+    image: np.ndarray,
+    bg: Background,
+    thr: float,
+    box: tuple[int, int, int, int],
+    known: Sequence[_FinePatch],
+    origin_line: int,
+) -> np.ndarray:
+    """原图 ``box = (x0, y0, x1, y1)`` 内的逐像素前景判定；上一幅图算过的部分直接取用。
+
+    没过完的矿石每块都会再出现，只有新露出的行、和因为变宽而多出来的几列需要算。``known`` 里挑重叠
+    面积最大的一块；它要盖住 ``box`` 的顶行（矿石只往下长），否则整块重算。结果与整块计算逐像素一致。
+    """
+    x0, y0, x1, y1 = box
+    best: _FinePatch | None = None
+    most = 0
+    for p in known:
+        top = p.line0 - origin_line
+        rows = min(y1, top + p.fg.shape[0]) - y0
+        cols = min(x1, p.x0 + p.fg.shape[1]) - max(x0, p.x0)
+        if top <= y0 and rows > 0 and cols > 0 and rows * cols > most:
+            best, most = p, rows * cols
+
+    def compute(xa: int, ya: int, xb: int, yb: int) -> np.ndarray:
+        return bg.exceeds_at(np.ascontiguousarray(image[ya:yb, xa:xb]), thr, xa)
+
+    if best is None:
+        return compute(x0, y0, x1, y1)
+    dy = y0 - (best.line0 - origin_line)
+    ym = min(y1, y0 + best.fg.shape[0] - dy)
+    xa, xb = max(x0, best.x0), min(x1, best.x0 + best.fg.shape[1])
+    out = np.empty((y1 - y0, x1 - x0), np.uint8)
+    out[: ym - y0, xa - x0 : xb - x0] = best.fg[dy : dy + ym - y0, xa - best.x0 : xb - best.x0]
+    if xa > x0:
+        out[: ym - y0, : xa - x0] = compute(x0, y0, xa, ym)
+    if xb < x1:
+        out[: ym - y0, xb - x0 :] = compute(xb, y0, x1, ym)
+    if ym < y1:
+        out[ym - y0 :] = compute(x0, ym, x1, y1)
     return out
 
 
@@ -1118,12 +1222,20 @@ def _find_components_coarse(
     grown = cv2.dilate(raw, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8, ltype=cv2.CV_32S)
     if n <= 1:
+        if cache is not None:
+            cache.fine = []
         return []
     raw_count = np.bincount(labels[raw > 0], minlength=int(n))
     min_area = int(settings.min_area_px)
     oversize = COARSE_OVERSIZE_FACTOR * float(settings.max_area_px)
     pad = ctx + 1
     splitting = settings.split_touching or settings.split_concave
+    thr = float(settings.bg_threshold)
+    # 只有粗找缓存这一幅仍然有效（背景、阈值、宽度没变，行号接得上）时，细算过的才能接着用
+    keep = cache is not None and origin_line is not None and cache.raw is not None
+    known: list[_FinePatch] = cache.fine if keep and cache is not None else []
+    first_line = 0 if origin_line is None else int(origin_line)
+    fresh: list[_FinePatch] = []
     jobs: list[tuple[int, int, int, int, int]] = []
     for k in range(1, int(n)):
         cx, cy, cw, ch, carea = (int(v) for v in stats[k])
@@ -1149,16 +1261,18 @@ def _find_components_coarse(
                 return stub
         x0, y0 = max(0, ax0 - pad), max(0, ay0 - pad)
         x1, y1 = min(w, ax1 + pad), min(h, ay1 + pad)
-        roi = np.ascontiguousarray(image[y0:y1, x0:x1])
-        mask = mask_from_distance(bg.distance_at(roi, x0, 1), settings)
-        own = (labels[cy : cy + ch, cx : cx + cw] == k).astype(np.uint8)
+        fg = _fine_foreground(image, bg, thr, (x0, y0, x1, y1), known, first_line)
+        if keep and ay1 >= h:
+            fresh.append(_FinePatch(x0, first_line + y0, fg))  # 触底的下一块还会再来
+        mask = _clean_mask(fg, settings)
+        own = cv2.compare(labels[cy : cy + ch, cx : cx + cw], k, cv2.CMP_EQ)
         own = cv2.resize(own, (cw * s, ch * s), interpolation=cv2.INTER_NEAREST)
         allow = np.zeros(mask.shape, np.uint8)
         allow[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0] = own[: ay1 - ay0, : ax1 - ax0]
-        mask[allow == 0] = 0
+        mask = cv2.bitwise_and(mask, allow)  # 另存一份：mask 可能就是要留给下一块的 fg
         if splitting:
             _erase_done(mask, x0, y0, done)
-        comps = _find_components(mask, settings, roi)
+        comps = _find_components(mask, settings, image[y0:y1, x0:x1])
         for c in comps:
             bx, by, bw, bh = c.bbox
             c.bbox = (bx + x0, by + y0, bw, bh)
@@ -1171,6 +1285,8 @@ def _find_components_coarse(
         results = list(_fine_pool().map(fine, jobs))
     else:
         results = [fine(j) for j in jobs]
+    if cache is not None:
+        cache.fine = fresh
     out: list[_Component] = []
     base = 0
     for res in results:  # 编号按候选区域的顺序依次排，与逐个算时完全一样
@@ -1213,6 +1329,13 @@ def _make_crop(image: np.ndarray, comp: _Component, bg: Background, margin: int)
     return crop
 
 
+def ensure_crop(p: Particle) -> None:
+    """``lazy_bottom`` 时没过完的矿石先不切图；要拿它去分类之前调用一次，把切图补上（已有的不动）。"""
+    make = p.extra.pop("crop_later", None)
+    if make is not None:
+        p.crop_rgba = make()
+
+
 def segment(
     image: np.ndarray,
     bg: Background | None,
@@ -1244,7 +1367,9 @@ def segment(
             返回的 ``Particle`` 带 ``extra["stub"] = True``、``touches_bottom = True``，``bbox`` 是粗找的
             候选区域的列范围（左右各大几个像素、不会更小）、真实顶沿、图像底边，``crop_rgba`` 是空数组。运行时流水线用：
             这些矿石本块反正要留给下一块，每块都细算、切图是白费（矿石多时处理会跟不上）。
-            需要它的图时用 :func:`segment_bottom_region` 细算。只在走先粗后细、且没开拆粘连时起作用。
+            需要它的图时用 :func:`segment_bottom_region` 细算。只在走先粗后细时起作用。
+            开了拆粘连时仍要细算（不然不知道连着的几颗里哪颗过完了），外框、面积都是准的，只是触底的那些
+            ``crop_rgba`` 先留空，需要时用 :func:`ensure_crop` 补。
 
         done: 已经处理过的矿石（拼接器的 ``done_regions``）。连成一片的矿石是一颗一颗过完的，开了拆粘连时
             先把处理过的从前景里扣掉，剩下的才拆：不必每块把整片重拆一遍，拆开的位置也不会前后不一。
@@ -1285,6 +1410,8 @@ def segment(
                 c for c in comps if c.split_from is not None or c.bbox[1] + c.bbox[3] > skip_above
             ]
     margin = int(settings.margin_px)
+    # 没过完的矿石这一块反正要留给下一块，先不切图；抢先吹要用时再切（见 ensure_crop）
+    defer_crop = lazy_bottom and scale > 1
 
     particles: list[Particle] = []
     for comp in comps:
@@ -1308,6 +1435,12 @@ def segment(
                 )
             )
             continue
+        crop: np.ndarray
+        if defer_crop and y + h == img_h:
+            crop = np.zeros((0, 0, 4), np.uint8)
+            extra["crop_later"] = partial(_make_crop, image, comp, bg, margin)
+        else:
+            crop = _make_crop(image, comp, bg, margin)
         particles.append(
             Particle(
                 bbox=comp.bbox,
@@ -1315,7 +1448,7 @@ def segment(
                 centroid_y=comp.cy,
                 area=comp.area,
                 trailing_y=y + h - 1,
-                crop_rgba=_make_crop(image, comp, bg, margin),
+                crop_rgba=crop,
                 touches_top=(y == 0),
                 touches_bottom=(y + h == img_h),
                 extra=extra,

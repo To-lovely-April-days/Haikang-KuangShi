@@ -44,6 +44,9 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
 _CHANNEL_SUM = np.ones((1, 3), np.float32)
 
+_SQRT_TABLE = np.sqrt(np.arange(65536, dtype=np.float32))
+"""0~65535 的平方根（float32），把距离阈值换算成平方和的整数上限用。"""
+
 DISTANCE_CHUNK_ROWS = 256
 """``lab_distance`` 每次处理的行数：临时数组只有块大小（4096 宽时每块约 13 MB），而不是整幅
 ``(h, w, 3) float32``（4096×768 一块的瞬时分配约 150 MB，Jetson 共享内存吃不消）。"""
@@ -106,6 +109,42 @@ def lab_distance(image: np.ndarray, bg_lab_block: np.ndarray) -> np.ndarray:
         dist = cv2.transform(diff, _CHANNEL_SUM)
         # out[y0:y1] 是连续的行切片，OpenCV 会原地写入
         cv2.sqrt(dist, dst=out[y0:y1])
+    return out
+
+
+def distance_limit(threshold: float) -> int:
+    """最大的整数 ``n`` 使 ``sqrt(n) <= threshold``（按 float32 比较，与 ``lab_distance`` 的结果一致）。"""
+    return int(np.searchsorted(_SQRT_TABLE, np.float32(threshold), side="right")) - 1
+
+
+def lab_exceeds(image: np.ndarray, bg_lab: np.ndarray, threshold: float) -> np.ndarray:
+    """``lab_distance(image, bg_lab) > threshold`` 的掩码 ``uint8 (h, w)``，0/255，逐像素一致但更快。
+
+    图像和背景的 Lab 都是 8 位整数，距离的平方也是整数：直接在 16 位整数上比较平方，省去转浮点和开方，
+    临时内存约为 ``lab_distance`` 的 1/4。平方和饱和在 65535，而阈值上限 255 的平方是 65025，不影响比较。
+
+    Args:
+        image: ``(h, w, 3) uint8`` RGB。
+        bg_lab: 列背景 Lab，``(1, w, 3)``，值是整数（由 uint8 转换来）。
+        threshold: 距离阈值，``[0, 255]``。
+    """
+    h, w = _check_image(image)
+    if bg_lab.shape != (1, w, 3):
+        raise ValueError(f"背景 Lab 形状 {bg_lab.shape} 与图像宽度 {w} 不匹配")
+    limit = distance_limit(threshold)
+    rows = min(h, DISTANCE_CHUNK_ROWS)
+    block = np.ascontiguousarray(np.broadcast_to(bg_lab.astype(np.uint8), (rows, w, 3)))
+    out = np.empty((h, w), np.uint8)
+    for y0 in range(0, h, rows):
+        y1 = min(h, y0 + rows)
+        lab = cv2.cvtColor(np.ascontiguousarray(image[y0:y1]), cv2.COLOR_RGB2LAB)
+        total: np.ndarray | None = None
+        for d in cv2.split(cv2.absdiff(lab, block[: y1 - y0])):
+            sq = np.multiply(d, d, dtype=np.uint16)
+            total = sq if total is None else cv2.add(total, sq, dst=total)
+        assert total is not None
+        # out[y0:y1] 是连续的行切片，OpenCV 会原地写入
+        cv2.compare(total, limit, cv2.CMP_GT, dst=out[y0:y1])
     return out
 
 
@@ -242,6 +281,18 @@ class ColumnBackground:
             raise ValueError(f"列范围 x0={x0} step={step} w={w} 超出背景宽度 {self._lab.shape[1]}")
         return lab_distance(image, cols)
 
+    def exceeds_at(
+        self, image: np.ndarray, threshold: float, x0: int = 0, step: int = 1
+    ) -> np.ndarray:
+        """``distance_at(image, x0, step) > threshold`` 的掩码 ``uint8 (h, w)``，0/255（结果一致，更快）。"""
+        self._require_ready()
+        assert self._lab is not None
+        _, w = _check_image(image)
+        cols = self._lab[:, int(x0) :: int(step)][:, :w]
+        if x0 < 0 or step < 1 or cols.shape[1] != w:
+            raise ValueError(f"列范围 x0={x0} step={step} w={w} 超出背景宽度 {self._lab.shape[1]}")
+        return lab_exceeds(image, cols, threshold)
+
     def row_rgb(self, x0: int, x1: int) -> np.ndarray:
         """列区间 ``[x0, x1)`` 的背景 RGB ``(x1 - x0, 3) uint8``；越界列取最近的有效列。"""
         self._require_ready()
@@ -368,6 +419,13 @@ class ColorBackground:
         """同 ``ColumnBackground.distance_at``；固定颜色背景与列无关，``x0`` / ``step`` 不起作用。"""
         _, w = _check_image(image)
         return lab_distance(image, np.broadcast_to(self._lab[None, None, :], (1, w, 3)))
+
+    def exceeds_at(
+        self, image: np.ndarray, threshold: float, x0: int = 0, step: int = 1
+    ) -> np.ndarray:
+        """同 ``ColumnBackground.exceeds_at``；``x0`` / ``step`` 不起作用。"""
+        _, w = _check_image(image)
+        return lab_exceeds(image, np.broadcast_to(self._lab[None, None, :], (1, w, 3)), threshold)
 
     def row_rgb(self, x0: int, x1: int) -> np.ndarray:
         """``(x1 - x0, 3) uint8``，全部为 ``bg_color``。"""

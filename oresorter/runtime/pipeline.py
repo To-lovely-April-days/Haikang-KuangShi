@@ -58,6 +58,7 @@ from oresorter.vision.preprocess import to_tensor, to_tensor_batch
 from oresorter.vision.segment import (
     CoarseCache,
     Particle,
+    ensure_crop,
     foreground_mask,
     segment,
     segment_bottom_region,
@@ -395,6 +396,7 @@ class ClassifySink:
                 if self._find_early(x0, x1, head, head + p.height - 1) is not None:
                     continue
                 if not p.extra.get("stub"):
+                    ensure_crop(p)
                     cands.append(p)
                     continue
                 if refine is None:

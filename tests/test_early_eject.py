@@ -59,6 +59,7 @@ def _run(
     enabled: bool = True,
     overlap: int = 768,
     lazy: bool = False,
+    split_touching: bool = False,
 ):
     """逐块喂给 拼接器 + 分选 sink，返回 ``(sink, [(块号, EjectItem)], 累计 blown, 全部 decisions)``。
 
@@ -66,7 +67,12 @@ def _run(
     """
     clf = clf if clf is not None else _Clf()
     st = CaptureSettings(
-        bg_mode="color", bg_color=list(BLUE), erode_px=0, dilate_px=0, min_area_px=50
+        bg_mode="color",
+        bg_color=list(BLUE),
+        erode_px=0,
+        dilate_px=0,
+        min_area_px=50,
+        split_touching=split_touching,
     )
     sink = ClassifySink(
         clf,
@@ -284,3 +290,21 @@ def test_stitcher_pending_lists_stones_still_passing():
     assert seen[6] == (1, [])  # 整颗过完：进入 select 的结果，不再 pending
     stitcher.reset()
     assert stitcher.pending == []
+
+
+def test_early_with_splitting_classifies_a_real_crop(monkeypatch):
+    """开了拆粘连时没过完的矿石先不切图；抢先吹拿去分类之前要补上，不能拿空图去判。"""
+    seen: list[tuple[int, ...]] = []
+    orig = sg.ensure_crop
+
+    def spy(p):
+        assert p.crop_rgba.size == 0
+        orig(p)
+        seen.append(p.crop_rgba.shape)
+
+    monkeypatch.setattr("oresorter.runtime.pipeline.ensure_crop", spy)
+    belt = _belt([(300, 200, 80, 600)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=10)
+    sink, items, blown, _ = _run(belt, v, lazy=True, split_touching=True)
+    assert sink.early_sent == 1 and blown == 1 and len(items) == 2
+    assert len(seen) == 1 and seen[0][0] > 200 and seen[0][1] > 80
