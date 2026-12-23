@@ -329,3 +329,18 @@ def test_eject_items_skips_out_of_range_unknown_line_and_not_blown():
     straddle = make_particle(x=500, w=100, trailing_line=4)  # 500~599 ∩ [512,1024) → 喷头 1~2
     it = _eject([straddle], _blown(1), nm, offset_x=0)[0]
     assert (it.nozzle_first, it.nozzle_last) == (1, 2)
+
+
+@pytest.mark.parametrize("rate", [21500.0, 20400.0])
+def test_line_clock_ignores_late_frames(rate):
+    """偶尔晚到的块不能影响推算的时刻：不只是晚到的那一块，它成为窗口里最老一块时也不行。"""
+    clock = LineClock(nominal_rate_hz=21500.0)
+    rng = np.random.default_rng(3)
+    img = np.zeros((256, 2, 3), np.uint8)
+    for k in range(600):
+        late = 0.008 if rng.random() < 0.05 else rng.exponential(0.0002)
+        ts = 50.0 + (k + 1) * 256 / rate + late
+        clock.update(Frame(seq=k, line_start=k * 256, image=img, ts=ts, camera_id=1))
+        if k >= 100:
+            line = k * 256 + 100
+            assert clock.time_of(line) == pytest.approx(50.0 + (line + 1) / rate, abs=0.0007)

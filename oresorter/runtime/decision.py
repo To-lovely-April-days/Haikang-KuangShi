@@ -188,10 +188,12 @@ class LineClock:
     每块图只有一个时间戳 ``frame.ts``（收到整块的时刻），块内各行的时刻要按行频反推：
     ``t(line) = base + line / rate``。
 
-    - ``rate``：窗口内首尾两块的行数差 ÷ 时间差。不直接用配置里的行频，是因为相机实际行频可能
-      和设定值不同（曝光过长时相机会自己降行频）；窗口太短时退回标称值。
-    - ``base``：各块 ``ts − line_end / rate`` 的**最小值**。取图回调被调度得晚只会让时间戳偏大，
-      取最小值可以滤掉这种抖动。
+    取图回调被调度得晚只会让 ``ts`` 偏大，不会偏小，所以真实的"行号—时刻"直线贴着窗口内各点的
+    **下沿**：取各点下凸包上跨过窗口中点的那条边，斜率给出 ``rate``，截距给出 ``base``，晚到的块不参与。
+    不能用首尾两块直接相除：首块晚到几毫秒就会把行频算高，外推到最新一行时几乎原样变成"提前几毫秒开阀"。
+
+    不直接用配置里的行频，是因为相机实际行频可能和设定值不同（曝光过长时相机会自己降行频）；
+    窗口太短时退回标称值，``base`` 取各块 ``ts − line_end / rate`` 的最小值。
 
     ``frame.ts`` 里固定的一段延迟（相机出图、网络传输）没法从这里知道，它被并进现场标定的
     ``valve.delay`` 里。行号不连续（重新开流）时自动重来。
@@ -225,10 +227,27 @@ class LineClock:
         l0, t0 = self._frames[0]
         span = ts - t0
         if span >= LINE_CLOCK_MIN_SPAN_S and line_end > l0:
-            self._rate = (line_end - l0) / span
-        else:
-            self._rate = self.nominal_rate
+            (xa, ta), (xb, tb) = self._lower_edge()
+            if tb > ta:
+                self._rate = (xb - xa) / (tb - ta)
+                self._base = ta - xa / self._rate
+                return
+        self._rate = self.nominal_rate
         self._base = min(t - le / self._rate for le, t in self._frames)
+
+    def _lower_edge(self) -> tuple[tuple[int, float], tuple[int, float]]:
+        """窗口内各点 ``(行号, 时刻)`` 的下凸包上，跨过行号中点的那条边。至少要有两块。"""
+        hull: list[tuple[int, float]] = []
+        for x, t in self._frames:  # 行号严格递增，直接单调链
+            while len(hull) >= 2:
+                (x1, t1), (x2, t2) = hull[-2], hull[-1]
+                if (t2 - t1) * (x - x1) < (t - t1) * (x2 - x1):
+                    break
+                hull.pop()
+            hull.append((x, t))
+        mid = (self._frames[0][0] + self._frames[-1][0]) / 2.0
+        k = next(i for i in range(1, len(hull)) if hull[i][0] >= mid)
+        return hull[k - 1], hull[k]
 
     def time_of(self, line: int) -> float:
         """行 ``line`` 扫描完成的时刻。
