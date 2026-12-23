@@ -345,11 +345,21 @@ class ClassifySink:
         return (np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]), classes
 
     def _find_early(self, x0: int, x1: int, head: int, bottom: int) -> int | None:
-        """在抢先吹记录里找与 ``[x0, x1]`` 列区间重叠、且头部行落在 ``[head − 容差, bottom]`` 内的那条。"""
+        """在抢先吹记录里找与 ``[x0, x1]`` 列区间重叠、且头部行落在 ``[head − 容差, bottom]`` 内的那条。
+
+        挨得近的两颗外框会互相重叠，符合条件的可能不止一条：取头部行最接近的（同一颗前后两次看到的
+        头部几乎不变），一样近再取列重叠最多的。不能见到第一条就用，否则旁边那颗的"吹"会安到这颗头上。
+        """
+        best: int | None = None
+        best_key = (0, 0)
         for k, rec in enumerate(self._early):
-            if rec.x0 <= x1 and x0 <= rec.x1 and head - EARLY_HEAD_TOL_LINES <= rec.head <= bottom:
-                return k
-        return None
+            overlap = min(rec.x1, x1) - max(rec.x0, x0) + 1
+            if overlap <= 0 or not head - EARLY_HEAD_TOL_LINES <= rec.head <= bottom:
+                continue
+            key = (abs(rec.head - head), -overlap)
+            if best is None or key < best_key:
+                best, best_key = k, key
+        return best
 
     def handle(
         self,

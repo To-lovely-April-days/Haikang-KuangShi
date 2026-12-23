@@ -308,3 +308,33 @@ def test_early_with_splitting_classifies_a_real_crop(monkeypatch):
     sink, items, blown, _ = _run(belt, v, lazy=True, split_touching=True)
     assert sink.early_sent == 1 and blown == 1 and len(items) == 2
     assert len(seen) == 1 and seen[0][0] > 200 and seen[0][1] > 80
+
+
+class _ClfByColour:
+    """偏红的判 C（吹），其余判 A。"""
+
+    backend = "fake"
+    image_size = 32
+    classes = CLASSES
+
+    def predict(self, batch: np.ndarray):
+        probs = np.full((batch.shape[0], 3), 0.05, np.float32)
+        for i, x in enumerate(batch):
+            red = float((x[0] * 0.229 + 0.485).mean() - (x[1] * 0.224 + 0.456).mean())
+            probs[i, 2 if red > 0.02 else 0] = 0.9
+        return probs, list(CLASSES)
+
+
+@pytest.mark.parametrize("phase", range(0, CHUNK, 16))
+def test_neighbour_early_blow_is_not_taken_by_a_good_stone(lazy, phase):
+    """L 形的好石头旁边紧挨着一颗该吹的（外框互相重叠，该吹的靠左、记录排在前面）：只吹该吹的那颗，好的不能对上它的记录。"""
+    belt = _belt([], CHUNK * 14)
+    y = 200 + phase
+    grey, red = (150, 150, 150), (220, 30, 30)
+    cv2.rectangle(belt, (300, y + 60), (460, y + 700), red, -1)
+    cv2.rectangle(belt, (480, y), (600, y + 560), grey, -1)
+    cv2.rectangle(belt, (400, y), (600, y + 40), grey, -1)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=8)
+    _, _, blown, decisions = _run(belt, v, clf=_ClfByColour(), lazy=lazy)
+    assert len(decisions) == 2 and blown == 1
+    assert sorted(d.cls for d in decisions) == ["A", "C"]
