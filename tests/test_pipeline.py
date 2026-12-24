@@ -241,6 +241,19 @@ def test_lead_stats_count_late_and_past_close(ctx: AppContext):
     assert -15 < st["lead_ms_p50"] <= -5
 
 
+def _capture_eject(ctx: AppContext, monkeypatch, *, wait_s: float = 0.0) -> list:
+    """把 ``ctx.mcu.send_eject`` 换成记录用的假实现；``wait_s`` 模拟写出前等总线的时间。"""
+    got: list = []
+
+    def fake(items, *, prepare=None):
+        if wait_s:
+            time.sleep(wait_s)
+        got.extend(prepare(items) if prepare else items)
+
+    monkeypatch.setattr(ctx.mcu, "send_eject", fake)
+    return got
+
+
 def test_late_commands_are_shifted_to_start_now_instead_of_sent_with_a_past_time(
     ctx: AppContext, monkeypatch
 ):
@@ -249,33 +262,84 @@ def test_late_commands_are_shifted_to_start_now_instead_of_sent_with_a_past_time
     现场的阀板固件收到开阀时刻已过的指令会整条丢弃，原样发等于这颗没吹。
     """
     from oresorter.mcu.link import EjectItem
-    from oresorter.runtime.pipeline import EJECT_MIN_LEAD_S, EJECT_SHIFT_MIN_S
+    from oresorter.runtime.pipeline import EJECT_SHIFT_MIN_S
 
+    margin = ctx.cfg.valve.send_margin / 1000.0
+    assert margin == pytest.approx(0.004)
     ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
     pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
-    got: list[EjectItem] = []
-    monkeypatch.setattr(ctx.mcu, "send_eject", lambda items: got.extend(items))
+    got = _capture_eject(ctx, monkeypatch)
     now = time.monotonic()
     ok = EjectItem(now + 0.050, 0.010, 1, 2)  # 来得及：原样
     late = EjectItem(now - 0.005, 0.030, 3, 3)  # 迟 5 ms，还剩 25 ms 可吹
     tight = EjectItem(now + 0.001, 0.020, 5, 6)  # 没迟，但到阀板那里就过了
     gone = EjectItem(now - 0.100, 0.010, 4, 4)  # 关阀时刻也过了
-    stub = EjectItem(now - 0.005, 0.005 + EJECT_MIN_LEAD_S + EJECT_SHIFT_MIN_S / 2, 7, 7)
+    stub = EjectItem(now - 0.005, 0.005 + margin + EJECT_SHIFT_MIN_S / 2, 7, 7)
     pipe._send_batch([ok, late, tight, gone, stub])
     after = time.monotonic()
 
     assert [(i.nozzle_first, i.nozzle_last) for i in got] == [(1, 2), (3, 3), (5, 6)]
     assert got[0] == ok
     for sent, want in zip(got[1:], (late, tight), strict=True):
-        assert now + EJECT_MIN_LEAD_S <= sent.t_open <= after + EJECT_MIN_LEAD_S
+        assert now + margin <= sent.t_open <= after + margin
         assert sent.t_open + sent.duration == pytest.approx(want.t_open + want.duration, abs=1e-9)
     st = pipe.stats()
     assert st["eject_shifted"] == 2 and st["eject_too_late"] == 2 and st["eject_sent"] == 3
     assert st["eject_late"] == 3 and st["eject_past_close"] == 1  # 这两个数的含义不变
 
-    got.clear()
+    calls: list = []
+    monkeypatch.setattr(ctx.mcu, "send_eject", lambda items, **kw: calls.append(items))
     pipe._send_batch([gone])  # 一条都发不了：不去碰下位机
-    assert got == [] and pipe.stats()["eject_sent"] == 3
+    assert calls == [] and pipe.stats()["eject_sent"] == 3
+
+
+def test_open_time_is_fixed_up_when_the_bus_is_actually_free_not_when_queued(
+    ctx: AppContext, monkeypatch
+):
+    """余量按"真正写出那一刻"算：排队等总线（心跳的应答约 3 ms）吃掉的时间也要补上。
+
+    交给链路时还有 6 ms、看着够，等了 5 ms 才轮到，只剩 1 ms：这时原样发，到阀板就过点了。
+    """
+    from oresorter.mcu.link import EjectItem
+
+    margin = ctx.cfg.valve.send_margin / 1000.0
+    ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    got = _capture_eject(ctx, monkeypatch, wait_s=0.005)
+    now = time.monotonic()
+    roomy = EjectItem(now + 0.060, 0.010, 1, 1)
+    eaten = EjectItem(now + 0.006, 0.020, 2, 2)
+    short = EjectItem(now + 0.001, 0.009, 3, 3)  # 交出时还剩 6 ms 可吹，等完只剩 1 ms：不发
+    pipe._send_batch([roomy, eaten, short])
+    after = time.monotonic()
+
+    assert [i.nozzle_first for i in got] == [1, 2]
+    assert got[0] == roomy
+    assert now + 0.005 + margin <= got[1].t_open <= after + margin
+    assert got[1].t_open + got[1].duration == pytest.approx(eaten.t_open + eaten.duration, abs=1e-9)
+    st = pipe.stats()
+    assert st["eject_shifted"] == 1 and st["eject_too_late"] == 1 and st["eject_sent"] == 2
+    assert st["eject_late"] == 0  # 交给链路时都还没过点
+
+
+def test_send_margin_is_read_from_valve_params_each_batch(ctx: AppContext, monkeypatch):
+    """最小余量是喷阀参数，改完下一批就生效（现场边跑边试）。"""
+    from oresorter.mcu.link import EjectItem
+
+    ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    got = _capture_eject(ctx, monkeypatch)
+    now = time.monotonic()
+    pipe._send_batch([EjectItem(now + 0.006, 0.020, 1, 1)])
+    assert got[-1].t_open == pytest.approx(now + 0.006) and pipe.stats()["eject_shifted"] == 0
+
+    ctx.config.update("valve", {"send_margin": 10.0})
+    now = time.monotonic()
+    pipe._send_batch([EjectItem(now + 0.006, 0.020, 1, 1)])
+    after = time.monotonic()
+    assert now + 0.010 <= got[-1].t_open <= after + 0.010
+    assert got[-1].t_open + got[-1].duration == pytest.approx(now + 0.026, abs=1e-9)
+    assert pipe.stats()["eject_shifted"] == 1
 
 
 def test_sort_pipeline_reuses_coarse_results_between_chunks(ctx: AppContext):

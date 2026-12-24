@@ -63,7 +63,7 @@ class ValveParams(StrictModel):
     """喷阀参数（docs/04 v0.2）。
 
     ``open_time / hold / reblow / max_blow`` 下发下位机（前三项的硬件含义待下位机一方确认）；
-    ``delay / lead / lag / min_blow / fixed_blow / by_shape / early_ms / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
+    ``delay / lead / lag / min_blow / fixed_blow / by_shape / early_ms / send_margin / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
     """
 
     open_time: int = Field(255, ge=0, le=255, description="开阀时间（下位机驱动参数）")
@@ -90,6 +90,13 @@ class ValveParams(StrictModel):
         ge=0,
         le=100,
         description="抢先吹：矿石露出相机这么多毫秒后就按已看到的部分判断并下发，不等整颗过完；0 = 关闭",
+    )
+    send_margin: float = Field(
+        4.0,
+        ge=0,
+        le=30,
+        description="最小余量（ms）：指令写进串口时，离开阀时刻不到这么久的，把开阀时刻往后挪到"
+        "“现在 + 这么久”再发（关阀时刻不变），免得到了阀板已经过点被整条丢弃",
     )
     max_blow: float = Field(200.0, ge=1, le=500, description="单次开阀时长上限（ms），下发下位机")
     test_blow: float = Field(

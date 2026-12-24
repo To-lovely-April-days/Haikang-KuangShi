@@ -96,10 +96,6 @@ EARLY_EXTEND_MIN_S = 0.002
 """尾巴短于它就不补发了。"""
 LEAD_WINDOW = 200
 """喷阀指令提前量统计的滑动窗口（最近多少条指令）。"""
-EJECT_MIN_LEAD_S = 0.004
-"""喷阀指令交给串口时，开阀时刻至少还要这么久才到：串口传输加阀板处理约 1～3 ms，到了阀板那里
-开阀时刻已过的指令，现场的阀板固件整条丢弃（协议定的是"立刻开、吹到关阀时刻"，固件没这么做）。
-不够的把开阀时刻往后挪到"现在 + 这么久"，关阀时刻不变：少吹前面一小段，好过整条不吹。"""
 EJECT_SHIFT_MIN_S = 0.002
 """开阀时刻往后挪了之后剩下的吹气时间短于它，这条就不发了（电磁阀来不及动作）。"""
 ACQUIRE_POLL_S = 0.25
@@ -1334,13 +1330,17 @@ class Pipeline:
     def _send_batch(self, items: list[EjectItem]) -> None:
         """把一批喷阀指令交给下位机链路。
 
-        来不及的（开阀时刻离现在不到 ``EJECT_MIN_LEAD_S``）不原样发：现场的阀板固件收到开阀时刻
-        已过的指令会整条丢弃，所以把开阀时刻挪到"现在 + ``EJECT_MIN_LEAD_S``"、关阀时刻不变再发；
-        挪完剩不到 ``EJECT_SHIFT_MIN_S`` 的不发。提前量统计仍按原来的开阀时刻算。
+        来不及的（开阀时刻离写出那一刻不到 ``valve.send_margin``）不原样发：现场的阀板固件收到
+        开阀时刻已过的指令会整条丢弃，所以把开阀时刻挪到"此刻 + ``send_margin``"、关阀时刻不变再发：
+        少吹前面一小段，好过整条不吹；挪完剩不到 ``EJECT_SHIFT_MIN_S`` 的不发。
+
+        "此刻"取的是串口真正轮到这一批的时候（``send_eject`` 的 ``prepare`` 回调）：从这里到写出之间
+        可能要等上一帧的应答（心跳约 3 ms），在这里算就把那段等待漏掉了。提前量统计仍按交给链路时、
+        原来的开阀时刻算。
         """
+        margin = self.ctx.cfg.valve.send_margin / 1000.0
         now = time.monotonic()
-        floor = now + EJECT_MIN_LEAD_S
-        out: list[EjectItem] = []
+        alive: list[EjectItem] = []
         with self._lead_lock:
             for it in items:
                 lead = (it.t_open - now) * 1000.0
@@ -1349,28 +1349,51 @@ class Pipeline:
                     self._eject_late += 1
                     if it.t_open + it.duration <= now:
                         self._eject_past_close += 1
-                if it.t_open >= floor:
-                    out.append(it)
-                    continue
-                left = it.t_open + it.duration - floor
-                if left < EJECT_SHIFT_MIN_S:
+                # 现在就已经剩不下的，等到写出时只会更少：不用去碰下位机
+                if it.t_open + it.duration - (now + margin) < EJECT_SHIFT_MIN_S:
                     self._eject_too_late += 1
-                    continue
-                self._eject_shifted += 1
-                out.append(EjectItem(floor, left, it.nozzle_first, it.nozzle_last))
-        items = out
-        if not items:
+                else:
+                    alive.append(it)
+        if not alive:
             return
+        sent: list[EjectItem] = []
+
+        def fit(batch: list[EjectItem]) -> list[EjectItem]:
+            sent[:] = self._fit_to_now(batch, margin)
+            return sent
+
         try:
-            self.ctx.mcu.send_eject(items)
-            self._eject_sent += len(items)
+            self.ctx.mcu.send_eject(alive, prepare=fit)
+            self._eject_sent += len(sent)
         except (McuError, OSError) as exc:
-            self._eject_failed += len(items)
+            n = len(sent) or len(alive)
+            self._eject_failed += n
             if self._warn.allow("send"):
-                log.warning("喷阀批发送失败", extra={"n": len(items), "err": str(exc)})
+                log.warning("喷阀批发送失败", extra={"n": n, "err": str(exc)})
         except Exception:
-            self._eject_failed += len(items)
+            self._eject_failed += len(sent) or len(alive)
             log.exception("喷阀批发送异常")
+
+    def _fit_to_now(self, items: list[EjectItem], margin: float) -> list[EjectItem]:
+        """按此刻修正一批指令：开阀时刻离现在不到 ``margin`` 秒的往后挪，剩不下的去掉（并计数）。"""
+        floor = time.monotonic() + margin
+        out: list[EjectItem] = []
+        shifted = too_late = 0
+        for it in items:
+            if it.t_open >= floor:
+                out.append(it)
+                continue
+            left = it.t_open + it.duration - floor
+            if left < EJECT_SHIFT_MIN_S:
+                too_late += 1
+                continue
+            shifted += 1
+            out.append(EjectItem(floor, left, it.nozzle_first, it.nozzle_last))
+        if shifted or too_late:
+            with self._lead_lock:
+                self._eject_shifted += shifted
+                self._eject_too_late += too_late
+        return out
 
     # ---- 线程 ----
     def _acquire_loop(self) -> None:

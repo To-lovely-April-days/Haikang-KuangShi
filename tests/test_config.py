@@ -31,6 +31,7 @@ def test_defaults_match_docs():
         "fixed_blow": 0.0,
         "by_shape": False,
         "early_ms": 0.0,
+        "send_margin": 4.0,
         "max_blow": 200.0,
         "test_blow": 20.0,
     }
@@ -179,6 +180,7 @@ def test_limits_shape(tmp_path: Path):
         "min_blow": [0.1, 200],
         "fixed_blow": [0, 200],
         "early_ms": [0, 100],
+        "send_margin": [0, 30],
         "max_blow": [1, 500],
         "test_blow": [0.1, 500],
     }

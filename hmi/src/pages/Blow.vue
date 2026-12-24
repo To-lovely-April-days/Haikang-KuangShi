@@ -8,6 +8,7 @@ import { confirm, run, toast, toastWarnings } from "../ui";
 import NumField from "../components/NumField.vue";
 
 const D = ref<any>(null); // /mcu/debug 的最新快照
+const sentSnap = ref<any>(null); // 主机这边的发送计数：停机后接口不再给，留着最后一次的，方便停下来再看
 const paused = ref(false); // 暂停刷新帧记录（方便对着看）
 const frames = ref<any[]>([]);
 
@@ -15,6 +16,7 @@ async function poll() {
   try {
     const d = await get("/mcu/debug");
     D.value = d;
+    if (d.pipeline?.eject_sent != null) sentSnap.value = d.pipeline;
     if (!paused.value) frames.value = (d.link?.frames ?? []).slice(-80).reverse();
   } catch {
     D.value = null; // 后端不在线：顶栏已有提示，这里只清空
@@ -58,6 +60,15 @@ const INFO = computed(() => [
   ["状态帧长度", online.value ? `${link.value?.status_len ?? "—"} / ${link.value?.status_expect_len ?? "—"} 字节` : "—"],
 ]);
 const shortStatus = computed(() => online.value && (link.value?.status_len ?? 0) < (link.value?.status_expect_len ?? 0));
+// 主机这边：发出的条数，和其中来不及的
+const SENT = computed(() => {
+  const p = sentSnap.value ?? {};
+  return [
+    ["主机已发", p.eject_sent ?? 0, false],
+    ["来不及、晚开了阀", p.eject_shifted ?? 0, true],
+    ["太晚、没发", p.eject_too_late ?? 0, true],
+  ] as [string, number, boolean][];
+});
 const COUNTERS = [
   ["eject_rx", "收到"],
   ["eject_done", "按时完成"],
@@ -102,6 +113,7 @@ const TIMING = [
   { key: "min_blow", label: "最短吹气", hint: "小石头至少吹这么久", decimal: true },
   { key: "fixed_blow", label: "维持吹气时长", hint: "0=按石头长度", decimal: true },
   { key: "early_ms", label: "抢先吹", hint: "露出这么久先判断，0=关", decimal: true },
+  { key: "send_margin", label: "最小余量", hint: "来不及时晚这么久开阀", decimal: true },
   { key: "max_blow", label: "时长上限", hint: "单次最长，下发下位机", decimal: true },
 ];
 // 每颗吹固定时长时，按石头长度算关阀时刻的两项用不上
@@ -145,6 +157,13 @@ const fmtTime = (t: number) => {
 
       <section class="panel" style="flex: 1; min-height: 0">
         <h2 class="ptitle">喷阀指令计数 <span class="hint">自本次运行开始</span></h2>
+        <template v-if="sentSnap">
+          <div v-for="[label, v, warn] in SENT" :key="label" style="display: flex; justify-content: space-between; min-height: 28px; font-size: 15px">
+            <span>{{ label }}</span>
+            <b style="font-variant-numeric: tabular-nums" :style="{ color: warn && v > 0 ? '#8c1d14' : undefined }">{{ v }}</b>
+          </div>
+          <p class="hint" style="margin: 2px 0 8px; padding-bottom: 8px; font-size: 13px; border-bottom: 1px solid #c9cdd3">以上是主机发出的条数{{ D?.pipeline ? "" : "（上一次运行）" }}；以下是阀板回报的，固件不上报时都是 0。</p>
+        </template>
         <div v-for="[k, label] in COUNTERS" :key="k" style="display: flex; justify-content: space-between; min-height: 28px; font-size: 15px">
           <span>{{ label }}</span>
           <b style="font-variant-numeric: tabular-nums">{{ counters[k] ?? 0 }}</b>
@@ -154,7 +173,7 @@ const fmtTime = (t: number) => {
           <b>{{ onTime }}</b>
         </div>
         <p class="hint" style="margin: 8px 0 0; font-size: 13px">“只吹到后半段”和“迟到作废”多，说明石头从相机到喷嘴的时间不够，指令来不及送到。</p>
-        <p v-if="D?.pipeline?.line_rate_est" class="hint" style="margin: 6px 0 0; font-size: 13px">实测行频 {{ D.pipeline.line_rate_est }} 行/秒　·　已发 {{ D.pipeline.eject_sent }} 条<template v-if="D.pipeline.eject_shifted || D.pipeline.eject_too_late">　·　来不及、只吹后半段 {{ D.pipeline.eject_shifted ?? 0 }} 条　·　太晚没发 {{ D.pipeline.eject_too_late ?? 0 }} 条</template></p>
+        <p v-if="D?.pipeline?.line_rate_est" class="hint" style="margin: 6px 0 0; font-size: 13px">实测行频 {{ D.pipeline.line_rate_est }} 行/秒</p>
       </section>
     </div>
 

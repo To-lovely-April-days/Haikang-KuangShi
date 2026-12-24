@@ -23,6 +23,7 @@ from oresorter.mcu import protocol as P
 from oresorter.mcu.link import (
     Ack,
     EjectItem,
+    EjectPrepare,
     McuDisconnected,
     McuLink,
     McuNack,
@@ -390,12 +391,16 @@ class MockMcuLink(McuLink):
     def mcu_time(self, host_time_s: float | None = None) -> int | None:
         return self.model.ticks_at(time.monotonic() if host_time_s is None else host_time_s)
 
-    def send_eject(self, batch: list[EjectItem]) -> None:
+    def send_eject(self, batch: list[EjectItem], *, prepare: EjectPrepare | None = None) -> None:
         if not batch:
             return
         if not self._connected:
             self.eject_dropped_offline += len(batch)
             return
+        if prepare is not None:
+            batch = prepare(batch)
+            if not batch:
+                return
         items = [
             (
                 self.model.ticks_at(b.t_open),

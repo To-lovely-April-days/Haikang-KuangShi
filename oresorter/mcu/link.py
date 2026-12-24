@@ -120,6 +120,8 @@ class LinkEvent:
 
 
 EventCallback = Callable[[LinkEvent], None]
+EjectPrepare = Callable[[list[EjectItem]], list[EjectItem]]
+"""``send_eject`` 的写出前回调：拿到这一批，返回实际要发的（可改时刻、可删）。"""
 
 _M32 = 0xFFFFFFFF
 
@@ -170,8 +172,14 @@ class McuLink(ABC):
         ``need_ack=False`` 立即返回 ``Ack(ok=True, result=0)``。"""
 
     @abstractmethod
-    def send_eject(self, batch: list[EjectItem]) -> None:
-        """发送喷阀批（不等 ACK；超过 100 条自动拆帧）。未连接 / 未完成时钟同步时静默丢弃并计数。"""
+    def send_eject(self, batch: list[EjectItem], *, prepare: EjectPrepare | None = None) -> None:
+        """发送喷阀批（不等 ACK；超过 100 条自动拆帧）。未连接 / 未完成时钟同步时静默丢弃并计数。
+
+        ``prepare`` 在**真正写出之前**调一次（串口已经轮到这一批、不会再等了），返回实际要发的指令，
+        可以改时刻、可以删掉几条；返回空列表就什么都不发。调用方用它按"此刻"修正来不及的指令——
+        从调用本方法到写出之间可能要等上一帧的应答（心跳约 3 ms），在调用之前算就把这段等待漏掉了。
+        回调在持有发送锁时执行，要快，不能再调本链路的发送方法。
+        """
 
     def debug_info(self) -> dict[str, Any]:
         """调试页用的链路内部信息（计数、时钟同步、最近收发的帧）。"""
@@ -1155,10 +1163,11 @@ class SerialMcuLink(McuLink):
             return None
         return (host_ticks(host_time_s) + offset) & _M32
 
-    def send_eject(self, batch: list[EjectItem]) -> None:
+    def send_eject(self, batch: list[EjectItem], *, prepare: EjectPrepare | None = None) -> None:
         """喷阀批：换算到下位机时钟，按 100 条拆帧，一次写出；不等 ACK。
 
         未连接计 ``eject_dropped_offline``；未完成时钟同步计 ``eject_dropped_nosync``。
+        ``prepare`` 在等到总线空闲之后、写出之前调（见基类说明）。
         """
         if not batch:
             return
@@ -1173,6 +1182,10 @@ class SerialMcuLink(McuLink):
             if offset is None:
                 self.eject_dropped_nosync += len(batch)
                 return
+            if prepare is not None:
+                batch = prepare(batch)
+                if not batch:
+                    return
             items = [
                 (
                     (host_ticks(b.t_open) + offset) & _M32,
