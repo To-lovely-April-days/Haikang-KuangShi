@@ -154,7 +154,7 @@ const fmtTime = (t: number) => {
           <b>{{ onTime }}</b>
         </div>
         <p class="hint" style="margin: 8px 0 0; font-size: 13px">“只吹到后半段”和“迟到作废”多，说明石头从相机到喷嘴的时间不够，指令来不及送到。</p>
-        <p v-if="D?.pipeline?.line_rate_est" class="hint" style="margin: 6px 0 0; font-size: 13px">实测行频 {{ D.pipeline.line_rate_est }} 行/秒　·　已发 {{ D.pipeline.eject_sent }} 条</p>
+        <p v-if="D?.pipeline?.line_rate_est" class="hint" style="margin: 6px 0 0; font-size: 13px">实测行频 {{ D.pipeline.line_rate_est }} 行/秒　·　已发 {{ D.pipeline.eject_sent }} 条<template v-if="D.pipeline.eject_shifted || D.pipeline.eject_too_late">　·　来不及、只吹后半段 {{ D.pipeline.eject_shifted ?? 0 }} 条　·　太晚没发 {{ D.pipeline.eject_too_late ?? 0 }} 条</template></p>
       </section>
     </div>
 

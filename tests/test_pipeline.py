@@ -241,6 +241,43 @@ def test_lead_stats_count_late_and_past_close(ctx: AppContext):
     assert -15 < st["lead_ms_p50"] <= -5
 
 
+def test_late_commands_are_shifted_to_start_now_instead_of_sent_with_a_past_time(
+    ctx: AppContext, monkeypatch
+):
+    """来不及的指令：开阀时刻挪到"现在 + 余量"、关阀时刻不变再发；剩不下多少的不发。
+
+    现场的阀板固件收到开阀时刻已过的指令会整条丢弃，原样发等于这颗没吹。
+    """
+    from oresorter.mcu.link import EjectItem
+    from oresorter.runtime.pipeline import EJECT_MIN_LEAD_S, EJECT_SHIFT_MIN_S
+
+    ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    got: list[EjectItem] = []
+    monkeypatch.setattr(ctx.mcu, "send_eject", lambda items: got.extend(items))
+    now = time.monotonic()
+    ok = EjectItem(now + 0.050, 0.010, 1, 2)  # 来得及：原样
+    late = EjectItem(now - 0.005, 0.030, 3, 3)  # 迟 5 ms，还剩 25 ms 可吹
+    tight = EjectItem(now + 0.001, 0.020, 5, 6)  # 没迟，但到阀板那里就过了
+    gone = EjectItem(now - 0.100, 0.010, 4, 4)  # 关阀时刻也过了
+    stub = EjectItem(now - 0.005, 0.005 + EJECT_MIN_LEAD_S + EJECT_SHIFT_MIN_S / 2, 7, 7)
+    pipe._send_batch([ok, late, tight, gone, stub])
+    after = time.monotonic()
+
+    assert [(i.nozzle_first, i.nozzle_last) for i in got] == [(1, 2), (3, 3), (5, 6)]
+    assert got[0] == ok
+    for sent, want in zip(got[1:], (late, tight), strict=True):
+        assert now + EJECT_MIN_LEAD_S <= sent.t_open <= after + EJECT_MIN_LEAD_S
+        assert sent.t_open + sent.duration == pytest.approx(want.t_open + want.duration, abs=1e-9)
+    st = pipe.stats()
+    assert st["eject_shifted"] == 2 and st["eject_too_late"] == 2 and st["eject_sent"] == 3
+    assert st["eject_late"] == 3 and st["eject_past_close"] == 1  # 这两个数的含义不变
+
+    got.clear()
+    pipe._send_batch([gone])  # 一条都发不了：不去碰下位机
+    assert got == [] and pipe.stats()["eject_sent"] == 3
+
+
 def test_sort_pipeline_reuses_coarse_results_between_chunks(ctx: AppContext):
     ctx.classifier = FakeClassifier("C")  # type: ignore[assignment]
     pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")

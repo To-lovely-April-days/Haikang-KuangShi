@@ -747,6 +747,8 @@ class RuntimeService:
                     "chunk_lines",
                     "eject_late",
                     "eject_past_close",
+                    "eject_shifted",
+                    "eject_too_late",
                     "lead_ms_min",
                     "lead_ms_p50",
                     "lead_ms_max",
