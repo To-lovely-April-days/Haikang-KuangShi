@@ -395,3 +395,19 @@ def test_learn_bg_cli_errors(tmp_path: Path):
     assert learn_bg_cli(argparse.Namespace(config=cfg_path, camera=0, frames=1, images=None)) == 1
     assert not background_path(tmp_path / "data", 1).exists()
     assert not background_path(tmp_path / "data", 0).exists()
+
+
+def test_lab_exceeds_uniform_background_gives_the_same_mask():
+    """固定颜色背景走的快路径（不铺背景块）与逐列背景的算法逐像素一致。"""
+    from oresorter.vision.background import lab_distance, lab_exceeds
+
+    rng = np.random.default_rng(3)
+    for _ in range(30):
+        h, w = int(rng.integers(1, 300)), int(rng.integers(1, 80))
+        img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        one = cv2.cvtColor(rng.integers(0, 256, (1, 1, 3), dtype=np.uint8), cv2.COLOR_RGB2LAB)
+        bg = np.broadcast_to(one.astype(np.float32), (1, w, 3))
+        thr = float(rng.choice([0.0, 12.5, 40.0, 100.0, 254.9, 255.0]))
+        fast = lab_exceeds(img, bg, thr, uniform=True)
+        assert np.array_equal(fast, lab_exceeds(img, bg, thr))
+        assert np.array_equal(fast > 0, lab_distance(img, bg) > thr)

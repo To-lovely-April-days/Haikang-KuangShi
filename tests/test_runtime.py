@@ -810,6 +810,14 @@ def test_stats_short_elapsed_uses_one_second(clock: FakeClock):
     assert snap["particles_per_min"] == 600 and snap["blown_per_min"] == 120
 
 
+def test_stats_joined_chunks_count_as_several(clock: FakeClock):
+    """几块图接成一块处理的，块数按原始块数累计。"""
+    st = RunStats(clock=clock)
+    st.on_chunk(1.0, 1, 0)
+    st.on_chunk(30.0, 5, 2, chunks=3)
+    assert st.snapshot()["chunks_total"] == 4
+
+
 def test_stats_latency_percentiles(clock: FakeClock):
     st = RunStats(latency_samples=1000, clock=clock)
     for v in range(100, 0, -1):

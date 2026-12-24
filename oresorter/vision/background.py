@@ -117,7 +117,9 @@ def distance_limit(threshold: float) -> int:
     return int(np.searchsorted(_SQRT_TABLE, np.float32(threshold), side="right")) - 1
 
 
-def lab_exceeds(image: np.ndarray, bg_lab: np.ndarray, threshold: float) -> np.ndarray:
+def lab_exceeds(
+    image: np.ndarray, bg_lab: np.ndarray, threshold: float, *, uniform: bool = False
+) -> np.ndarray:
     """``lab_distance(image, bg_lab) > threshold`` 的掩码 ``uint8 (h, w)``，0/255，逐像素一致但更快。
 
     图像和背景的 Lab 都是 8 位整数，距离的平方也是整数：直接在 16 位整数上比较平方，省去转浮点和开方，
@@ -127,19 +129,32 @@ def lab_exceeds(image: np.ndarray, bg_lab: np.ndarray, threshold: float) -> np.n
         image: ``(h, w, 3) uint8`` RGB。
         bg_lab: 列背景 Lab，``(1, w, 3)``，值是整数（由 uint8 转换来）。
         threshold: 距离阈值，``[0, 255]``。
+        uniform: 调用方保证 ``bg_lab`` 每一列都相同（固定颜色背景）：直接与这一个颜色比，不必先把背景
+            铺成和图像一样大的一块（小块图像上这一步占了近一半时间）。
     """
     h, w = _check_image(image)
     if bg_lab.shape != (1, w, 3):
         raise ValueError(f"背景 Lab 形状 {bg_lab.shape} 与图像宽度 {w} 不匹配")
     limit = distance_limit(threshold)
     rows = min(h, DISTANCE_CHUNK_ROWS)
-    block = np.ascontiguousarray(np.broadcast_to(bg_lab.astype(np.uint8), (rows, w, 3)))
+    one: tuple[float, float, float, float] | None = None
+    block: np.ndarray | None = None
+    if uniform:
+        c = bg_lab[0, 0].astype(np.uint8)
+        one = (float(c[0]), float(c[1]), float(c[2]), 0.0)
+    else:
+        block = cv2.repeat(np.ascontiguousarray(bg_lab.astype(np.uint8)), rows, 1)
     out = np.empty((h, w), np.uint8)
     for y0 in range(0, h, rows):
         y1 = min(h, y0 + rows)
         lab = cv2.cvtColor(np.ascontiguousarray(image[y0:y1]), cv2.COLOR_RGB2LAB)
+        if one is not None:
+            diff = cv2.absdiff(lab, one)
+        else:
+            assert block is not None
+            diff = cv2.absdiff(lab, block[: y1 - y0])
         total: np.ndarray | None = None
-        for d in cv2.split(cv2.absdiff(lab, block[: y1 - y0])):
+        for d in cv2.split(diff):
             sq = np.multiply(d, d, dtype=np.uint16)
             total = sq if total is None else cv2.add(total, sq, dst=total)
         assert total is not None
@@ -425,7 +440,9 @@ class ColorBackground:
     ) -> np.ndarray:
         """同 ``ColumnBackground.exceeds_at``；``x0`` / ``step`` 不起作用。"""
         _, w = _check_image(image)
-        return lab_exceeds(image, np.broadcast_to(self._lab[None, None, :], (1, w, 3)), threshold)
+        return lab_exceeds(
+            image, np.broadcast_to(self._lab[None, None, :], (1, w, 3)), threshold, uniform=True
+        )
 
     def row_rgb(self, x0: int, x1: int) -> np.ndarray:
         """``(x1 - x0, 3) uint8``，全部为 ``bg_color``。"""

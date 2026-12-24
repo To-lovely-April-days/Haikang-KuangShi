@@ -715,6 +715,8 @@ def test_threaded_path_gives_same_result_as_sync(tmp_path: Path, monkeypatch, sp
     )
     cfg.pipeline.overlap_lines = 512  # 处理图够大，走先粗后细（才有"只定位不细算"的矿石）
     ctx = make_ctx(cfg)
+    # 这里要逐条比较，不让处理线程把排着队的块接起来处理（那样指令的分段会不同，另有测试）
+    monkeypatch.setattr("oresorter.runtime.pipeline.MERGE_MAX_CHUNKS", 1)
     rng = np.random.default_rng(5)
     n = 60
     belt = np.empty((CHUNK * n, CAM_WIDTH, 3), np.uint8)
@@ -766,6 +768,167 @@ def test_threaded_path_gives_same_result_as_sync(tmp_path: Path, monkeypatch, sp
     assert got == want
     for key in ("selected", "deferred", "recovered", "blown", "early_sent", "early_extended"):
         assert st1[key] == st2[key]
+
+
+class ColourClassifier(FakeClassifier):
+    """红的判 A（吹），其它判 B（不吹）：只露出一部分和整颗看，结论一样。"""
+
+    def predict(self, batch: np.ndarray):
+        self.calls += 1
+        probs = np.full((batch.shape[0], len(CLASSES)), 0.05, np.float32)
+        red = batch[:, 0].mean(axis=(1, 2)) > batch[:, 1].mean(axis=(1, 2))
+        probs[np.arange(len(red)), np.where(red, 0, 1)] = 0.9
+        return probs, list(CLASSES)
+
+
+def _covered(sent: list[tuple], nozzles: int = 64) -> list[list[tuple[float, float]]]:
+    """每个喷头被吹到的时间段（合并相接、重叠的）。"""
+    spans: list[list[tuple[float, float]]] = [[] for _ in range(nozzles + 1)]
+    for t_open, duration, first, last in sent:
+        for z in range(first, last + 1):
+            spans[z].append((t_open, t_open + duration))
+    out = []
+    for one in spans:
+        merged: list[tuple[float, float]] = []
+        for a, b in sorted(one):
+            if merged and a <= merged[-1][1] + 1e-9:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        out.append(merged)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("split", "bg_mode"), [(False, "color"), (True, "color"), (True, "column")]
+)
+def test_backlog_is_processed_several_chunks_at_a_time(
+    tmp_path: Path, monkeypatch, split: bool, bg_mode: str
+):
+    """处理跟不上、图块排队时几块接成一块处理：石头一颗不多一颗不少，该吹的照样吹到。
+
+    接起来之后一颗石头常常一眼就看全了，指令不再分成"抢先一段 + 补一段"，所以不逐条比较，
+    比的是每个喷头被吹到的时间段：逐块处理时吹到的，合并处理时都吹到，多出来的只是两段之间的缝。
+    """
+    from oresorter.camera.base import Frame
+    from oresorter.camera.mock import draw_particle
+    from oresorter.runtime.pipeline import MERGE_MAX_CHUNKS
+
+    cfg = pipe_cfg(
+        tmp_path,
+        **{
+            "blow.classes": ["A", "C"],
+            "valve.early_ms": 8.0,
+            "capture.split_touching": split,
+            "capture.split_concave": split,
+        },
+    )
+    cfg.pipeline.overlap_lines = 512
+    ctx = make_ctx(cfg)
+    if bg_mode == "column":  # 现场用的是逐列背景：学一份空皮带，再切过去
+        from oresorter.vision.background import ColumnBackground
+
+        empty = np.empty((CHUNK, CAM_WIDTH, 3), np.uint8)
+        empty[:] = (0, 0, 255)
+        learned = ColumnBackground()
+        learned.learn([empty] * 4)
+        ctx.backgrounds[1] = learned
+        ctx.cfg.capture = ctx.cfg.capture.model_copy(update={"bg_mode": "column"})
+    rng = np.random.default_rng(11)
+    n = 60
+    belt = np.empty((CHUNK * n, CAM_WIDTH, 3), np.uint8)
+    belt[:] = (0, 0, 255)
+    stones = 0
+    for row in range(22):  # 一排三颗，互不挨着；红的该吹，绿的不该吹
+        for col in range(3):
+            x = 170 + col * 340 + int(rng.integers(-40, 40))
+            y = 500 + row * 640 + int(rng.integers(-150, 150))
+            colour = [(220, 40, 30), (40, 200, 60)][int(rng.integers(2))]
+            draw_particle(belt, rng, x, y, int(rng.integers(120, 260)), colour)
+            stones += 1
+    rate = float(ctx.cfg.camera(1).line_rate_hz)
+    frames = [
+        Frame(k, k * CHUNK, belt[k * CHUNK : (k + 1) * CHUNK], 100.0 + (k + 1) * CHUNK / rate, 1)
+        for k in range(n)
+    ]
+
+    def run(threaded: bool):
+        ctx.classifier = ColourClassifier()  # type: ignore[assignment]
+        pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+        sent: list[tuple] = []
+        monkeypatch.setattr(
+            pipe,
+            "_dispatch_eject",
+            lambda items: sent.extend(
+                (i.t_open, i.duration, i.nozzle_first, i.nozzle_last) for i in items
+            ),
+        )
+        if not threaded:
+            for f in frames:
+                pipe.process_frame(f)
+        else:
+            pipe._queue = type(pipe._queue)(frames)  # 全部排着队：处理线程每次能取到好几块
+            threads = [
+                threading.Thread(target=t, daemon=True)
+                for t in (pipe._process_loop, pipe._classify_loop)
+            ]
+            for t in threads:
+                t.start()
+            wait_until(lambda: pipe._chunks + pipe._errors >= n, timeout=30)
+            pipe._stop.set()
+            for t in threads:
+                t.join(5)
+                assert not t.is_alive()
+        assert pipe._errors == 0 and pipe._chunks == n
+        assert pipe._settings.bg_mode == bg_mode
+        return sent, pipe.stats()
+
+    want, st1 = run(False)
+    got, st2 = run(True)
+    assert st1["chunks_merged"] == 0 and st1["early_sent"] > 5
+    assert st2["chunks_merged"] >= n // MERGE_MAX_CHUNKS - 1
+    assert st1["selected"] == st2["selected"] == stones
+    assert st1["blown"] == st2["blown"] > 10
+    assert st2["dropped"] == 0 and st2["resets"] == 0 and st2["lost"] == 0
+    extra = 0.0
+    for z, (a, b) in enumerate(zip(_covered(want), _covered(got), strict=True)):
+        for lo, hi in a:  # 逐块处理时吹到的每一段，合并处理时都整段吹到
+            assert any(x <= lo + 1e-6 and hi <= y + 1e-6 for x, y in b), (z, lo, hi, b)
+        extra += sum(y - x for x, y in b) - sum(y - x for x, y in a)
+    # 多吹的只是"抢先一段"和"补一段"之间留的缝、以及太短没补的尾巴：每颗每个喷头不超过 3 毫秒
+    assert 0.0 <= extra <= 0.003 * 8 * st1["blown"]
+
+
+def test_only_contiguous_chunks_are_joined_and_never_when_sampling(ctx: AppContext):
+    """接不上的块（跳号、行号不连、宽度变了）不接；采样时一块一块处理。"""
+    from oresorter.camera.base import Frame
+    from oresorter.runtime.pipeline import MERGE_MAX_CHUNKS
+
+    def frame(seq: int, line: int, width: int = CAM_WIDTH) -> Frame:
+        return Frame(seq, line, np.zeros((CHUNK, width, 3), np.uint8), 10.0 + seq, 1)
+
+    pipe = Pipeline(ctx, ctx.cameras[1], mode="sort")
+    pipe._queue.extend(frame(k, k * CHUNK) for k in range(MERGE_MAX_CHUNKS + 2))
+    group = pipe._take_frames()
+    assert [f.seq for f in group] == list(range(MERGE_MAX_CHUNKS))  # 一次最多这么多块
+    joined = pipe._join_frames(group)
+    assert joined.chunks == MERGE_MAX_CHUNKS and joined.seq == MERGE_MAX_CHUNKS - 1
+    assert joined.line_start == 0 and joined.lines == MERGE_MAX_CHUNKS * CHUNK
+    assert joined.ts == group[-1].ts
+    assert pipe._join_frames(group[:1]) is group[0]  # 只有一块：原样，不拷贝
+    pipe._queue.clear()
+
+    for bad in (frame(2, CHUNK), frame(1, CHUNK + 1), frame(1, CHUNK, CAM_WIDTH - 8)):
+        pipe._queue.extend([frame(0, 0), bad])
+        assert [f.seq for f in pipe._take_frames()] == [0]
+        assert len(pipe._queue) == 1
+        pipe._queue.clear()
+
+    ctx.store.create(1, "m1")
+    sink = CaptureSink(ctx.store.samples(1), "A", 1, max_samples=5)
+    sampling = Pipeline(ctx, ctx.cameras[1], mode="capture", sink=sink)
+    sampling._queue.extend(frame(k, k * CHUNK) for k in range(3))
+    assert len(sampling._take_frames()) == 1 and len(sampling._queue) == 2
 
 
 def test_slow_classifier_does_not_block_stop_and_drops_only_in_acquire_queue(ctx: AppContext):

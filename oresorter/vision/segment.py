@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -106,6 +106,12 @@ CONCAVE_MIN_PIECE_PX = 64
 
 CONCAVE_MAX_PARTS = 6
 """按凹口切分：一个连通域最多切成几块。"""
+
+CONCAVE_MAX_SHRINK = 4
+"""按凹口切分：大块最多缩小到几分之一再算（见 ``_shrink_for``）。"""
+
+CONCAVE_SHRINK_CONTEXT = 2
+"""按凹口切分：缩小时在这一团的外框之外多带几格（缩小后的像素）图像。"""
 
 COARSE_SCALE = 4
 """先粗后细：粗找阶段横竖各每隔多少像素抽一个。4 时粗找的像素数是原图的 1/16。"""
@@ -397,6 +403,12 @@ class _LevelLabels:
         return lo
 
 
+def _shrink_for(area: int) -> int:
+    """按凹口切一个面积为 ``area`` 的连通域时先缩小几倍：小的不缩，``SPLIT_HALF_MIN_AREA`` 起缩一半，
+    越大缩得越多（缩小后的面积不低于 ``SPLIT_HALF_MIN_AREA / 4``），最多 ``CONCAVE_MAX_SHRINK`` 倍。"""
+    return max(1, min(CONCAVE_MAX_SHRINK, math.isqrt(4 * int(area) // SPLIT_HALF_MIN_AREA)))
+
+
 def split_touching_mask(
     roi_mask: np.ndarray, *, max_area: int | None = None
 ) -> list[np.ndarray] | None:
@@ -544,13 +556,27 @@ def _find_notches(
     n = len(pts)
     order = np.sort(np.unique(hull_idx.astype(np.int64)))
     out: list[tuple[np.ndarray, float, np.ndarray]] = []
-    for k in range(len(order)):
+    if len(order) < 2:
+        return out
+    # 先一次算出每条凸包边下面的弧离弦最远有多远：绝大多数边下面没有够深的凹口，不必逐条进循环
+    first = int(order[0])
+    ring = np.roll(pts, -first, axis=0)  # 让第一个凸包点排在最前，每条边对应连续的一段
+    starts = order - first
+    ends = np.append(starts[1:], n)
+    edge = np.repeat(np.arange(len(order)), ends - starts)
+    pa = ring[starts][edge]
+    ch = ring[ends % n][edge] - pa
+    rel0 = ring - pa
+    dist = (ch[:, 0] * rel0[:, 1] - ch[:, 1] * rel0[:, 0]) / np.maximum(
+        np.hypot(ch[:, 0], ch[:, 1]), 1e-6
+    )
+    sign = np.where(np.add.reduceat(dist, starts) >= 0, 1.0, -1.0)
+    deepest = np.maximum.reduceat(dist * sign[edge], starts)
+    for k in np.flatnonzero((deepest >= min_depth) & (ends - starts >= 3)):
         a = int(order[k])
         b = int(order[(k + 1) % len(order)])
         if b <= a:
             b += n
-        if b - a < 3:
-            continue
         arc = pts[np.arange(a, b + 1) % n]
         side = 0.0  # 这条凸包边上"内部"在弦的哪一侧（叉积符号），由整段弧定一次
         stack = [(0, len(arc) - 1)]
@@ -578,7 +604,7 @@ def _find_notches(
 
 
 def _edge_path(
-    gray: np.ndarray, m: np.ndarray, p0: np.ndarray, p1: np.ndarray
+    gray: np.ndarray, m: np.ndarray, p0: np.ndarray, p1: np.ndarray, scale: int = 1
 ) -> np.ndarray | None:
     """两个凹口之间沿"看得见的交界线"走的切线（折线点 ``(n, 2) float``）；交界线不明显返回 ``None``。
 
@@ -587,13 +613,16 @@ def _edge_path(
     的网格，代价取灰度梯度的倒数（梯度大 = 交界线 = 便宜），石头外面代价极高；从 ``o=0`` 出发、到
     ``o=0`` 结束，相邻两步偏移变化不超过 ``CONCAVE_PATH_SLOPE``，动态规划求代价最小的路径。
     路径上的平均梯度不到石头内部梯度中位数的 ``CONCAVE_PATH_MIN_EDGE`` 倍时认为没有明显交界线。
+
+    ``scale``：``gray`` / ``m`` / 两个端点是原图缩小了多少倍之后的（见 ``split_concave_mask``）；
+    以像素计的几个尺寸（平滑半径、"离外轮廓多远算内部"、最短连线）跟着缩小，对应原图上同样的大小。
     """
     seg = p1 - p0
     length = float(np.hypot(*seg))
     n = round(length)
-    if n < 8:
+    if n * scale < 8:
         return None
-    half = max(4, round(CONCAVE_PATH_HALF_WIDTH * length))
+    half = max(-(-4 // scale), round(CONCAVE_PATH_HALF_WIDTH * length))
     u = seg / length
     v = np.array([-u[1], u[0]])
     # 只在带状区域的外接框上算梯度
@@ -604,14 +633,16 @@ def _edge_path(
     y1 = min(gray.shape[0], int(corners[:, 1].max()) + 9)
     if x1 - x0 < 8 or y1 - y0 < 8:
         return None
-    g = cv2.GaussianBlur(gray[y0:y1, x0:x1], (0, 0), CONCAVE_PATH_SIGMA).astype(np.float32)
+    g = cv2.GaussianBlur(gray[y0:y1, x0:x1], (0, 0), CONCAVE_PATH_SIGMA / scale).astype(np.float32)
     mag = cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1))
     sub_m = m[y0:y1, x0:x1]
-    inner = cv2.erode(sub_m, np.ones((13, 13), np.uint8)) > 0  # 离外轮廓 ≥ 6 像素的内部
+    k_in = 2 * (6 // scale) + 1
+    inner = cv2.erode(sub_m, np.ones((k_in, k_in), np.uint8)) > 0  # 离外轮廓 ≥ 6 像素（原图）的内部
     if not inner.any():
         return None
     # 下限：表面完全均匀（合成图、过曝）时中位数接近 0，任何一点梯度都会被放大成"明显交界线"
-    base = max(float(np.median(mag[inner])), CONCAVE_PATH_MIN_BASE)
+    # 缩小 scale 倍后同一条边每个像素的灰度差是原来的 scale 倍，下限跟着放大
+    base = max(float(np.median(mag[inner])), CONCAVE_PATH_MIN_BASE * scale)
     t = np.arange(n + 1, dtype=np.float32)[None, :]
     o = np.arange(-half, half + 1, dtype=np.float32)[:, None]
     xs = (p0[0] - x0 + u[0] * t + v[0] * o).astype(np.float32)
@@ -650,7 +681,7 @@ def _edge_path(
     away = (
         cv2.remap(inner.astype(np.uint8), xs, ys, cv2.INTER_NEAREST, borderValue=0)[offs, steps] > 0
     )
-    if int(away.sum()) < max(4, n // 4):
+    if int(away.sum()) < max(-(-4 // scale), n // 4):
         return None
     strength = float(edge[offs, steps][away].mean()) / base
     log.debug("凹口切线", extra={"edge_strength": round(strength, 2), "length": n})
@@ -673,12 +704,17 @@ def _tight_piece(mask: np.ndarray, ox: int, oy: int) -> _Piece:
 
 
 def _concave_cut(
-    piece: _Piece, min_piece: int, gray: np.ndarray | None = None
+    piece: _Piece,
+    min_piece: int,
+    gray_of: Callable[[], np.ndarray] | None = None,
+    scale: int = 1,
 ) -> tuple[_Piece, _Piece] | None:
     """在一个连通域上找一条"凹口对凹口"的切线并切开；找不到合格的切线返回 ``None``。
 
     只在这一块自己的外框里算（一大堆要切好几刀，每刀都算整堆的话，切得越多越慢）。``gray`` 是整块画布的
-    灰度图（给出时切线沿看得见的交界线走，见 ``_edge_path``；没有时用直线）。判据见 ``split_concave_mask``。
+    灰度图（给出时切线沿看得见的交界线走，见 ``_edge_path``；没有时用直线），以"用到时才算"的函数给出：
+    多数连通域找不到一对相对的凹口，用不着它。判据见 ``split_concave_mask``。
+    ``scale``：这一块和灰度图是原图缩小了多少倍之后的；``min_piece`` 已经按缩小后的像素给。
     """
     m, ox, oy = piece
     contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -692,31 +728,31 @@ def _concave_cut(
     if hull_idx is None or len(hull_idx) < 3:
         return None
     eq_diam = math.sqrt(4.0 * area / math.pi)
-    min_depth = max(CONCAVE_MIN_DEPTH_PX, CONCAVE_MIN_DEPTH_RATIO * eq_diam)
+    min_depth = max(CONCAVE_MIN_DEPTH_PX / scale, CONCAVE_MIN_DEPTH_RATIO * eq_diam)
     notches = _find_notches(cnt[:, 0, :].astype(np.float64), hull_idx.ravel(), min_depth)
     if len(notches) < 2:
         return None
-    best: tuple[float, np.ndarray, np.ndarray] | None = None
-    for i in range(len(notches)):
-        for j in range(i + 1, len(notches)):
-            pi, di, vi = notches[i]
-            pj, dj, vj = notches[j]
-            seg = pj - pi
-            length = float(np.hypot(*seg))
-            if length < 2.0:
-                continue
-            u = seg / length
-            # 两个凹口要"面对面"：各自的凹入方向都大致指向对方
-            if float(vi @ u) < CONCAVE_FACING_COS or float(vj @ -u) < CONCAVE_FACING_COS:
-                continue
-            ratio = length / (length + di + dj)
-            if ratio > CONCAVE_MAX_CUT_RATIO or length > CONCAVE_MAX_CUT_DIAM * eq_diam:
-                continue
-            if best is None or ratio < best[0]:
-                best = (ratio, pi, pj)
-    if best is None:
+    # 两两配对一次算完（凹口多时逐对算很慢）；并列时取靠前的一对，与逐对比较的结果一样
+    pts = np.array([q[0] for q in notches])
+    deep = np.array([q[1] for q in notches])
+    inward = np.array([q[2] for q in notches])
+    ii, jj = np.triu_indices(len(notches), 1)
+    seg = pts[jj] - pts[ii]
+    length = np.hypot(seg[:, 0], seg[:, 1])
+    u = seg / np.maximum(length, 1e-9)[:, None]
+    ratio = length / (length + deep[ii] + deep[jj])
+    ok = (
+        (length >= 2.0 / scale)
+        # 两个凹口要"面对面"：各自的凹入方向都大致指向对方
+        & ((inward[ii] * u).sum(axis=1) >= CONCAVE_FACING_COS)
+        & ((inward[jj] * -u).sum(axis=1) >= CONCAVE_FACING_COS)
+        & (ratio <= CONCAVE_MAX_CUT_RATIO)
+        & (length <= CONCAVE_MAX_CUT_DIAM * eq_diam)
+    )
+    if not ok.any():
         return None
-    _, pi, pj = best
+    k = int(np.where(ok, ratio, np.inf).argmin())
+    pi, pj = pts[ii[k]], pts[jj[k]]
     a_pt = (round(pi[0]), round(pi[1]))
     b_pt = (round(pj[0]), round(pj[1]))
     # 切线必须基本都在石头内部（穿过背景说明这两个凹口并不相对）
@@ -726,15 +762,16 @@ def _concave_cut(
     if on_line == 0 or cv2.countNonZero(cv2.bitwise_and(line, m)) < CONCAVE_MIN_INSIDE * on_line:
         return None
     cut = m.copy()
-    if gray is None:
+    if gray_of is None:
         cv2.line(cut, a_pt, b_pt, 0, 3)
     else:
         # 有图像时必须看得见交界线才切：花生形 / 哑铃形的单块石头也有一对相对的凹口，但中间没有交界线
         # 梯度要用到这一块外面的像素，所以在整块画布上算
+        gray = gray_of()
         canvas = np.zeros(gray.shape, np.uint8)
         canvas[oy : oy + m.shape[0], ox : ox + m.shape[1]] = m
         shift = np.array([ox, oy], np.float64)
-        path = _edge_path(gray, canvas, pi + shift, pj + shift)
+        path = _edge_path(gray, canvas, pi + shift, pj + shift, scale)
         if path is None:
             return None
         cv2.polylines(cut, [np.rint(path - shift).astype(np.int32)], False, 0, 3)
@@ -780,6 +817,11 @@ def split_concave_mask(
        面积（太小的是石头上的凸起，不是另一块石头）；
     4. 对切出的每一块递归，最多 ``max_parts`` 块。
 
+    面积不小于 ``SPLIT_HALF_MIN_AREA`` 的连通域在缩小的掩码和灰度图上做以上各步（以像素计的门槛跟着
+    缩小），切出的归属再放大回原尺寸。缩小倍数随面积增大（2 倍起，最多 ``CONCAVE_MAX_SHRINK`` 倍，
+    缩小后的面积不低于 ``SPLIT_HALF_MIN_AREA / 4``）：交界处与原尺寸计算差几个像素，计算量降到几分之一
+    ——几颗粘成一大团时，原尺寸上切一次要好几毫秒，是矿石密集时处理跟不上的主要原因。
+
     只有一个凹口（如月牙形、豆形的单块石头）不会被切。
 
     Returns:
@@ -791,34 +833,118 @@ def split_concave_mask(
     m = np.asarray(roi_mask)
     if m.ndim != 2:
         raise ValueError(f"roi_mask 必须是二维掩码，得到 shape={m.shape}")
-    if not m.any():
-        return None
+    if image is not None and image.shape[:2] != m.shape:
+        raise ValueError(f"image 尺寸 {image.shape[:2]} 与掩码 {m.shape} 不一致")
     h, w = m.shape
-    gray = None
+    full = cv2.compare(m.view(np.uint8) if m.dtype == bool else m, 0, cv2.CMP_NE)
+    area = cv2.countNonZero(full)
+    if area == 0:
+        return None
+    # 大块在缩小的掩码和灰度图上找凹口、走交界线，归属再放大回原尺寸；越大缩得越多，
+    # 缩小后的面积保持在 SPLIT_HALF_MIN_AREA / 4 以上（约 70 像素见方，凹口和交界线仍然看得清）
+    s = _shrink_for(area)
+    x0 = y0 = 0
+    x1, y1 = w, h
+    work = full
+    if s > 1:
+        # 缩小用的网格从这一团自己的外框起算（往外多带 CONCAVE_SHRINK_CONTEXT 格图像，交界线贴近外框时
+        # 梯度才算得对）：同一团矿石不管落在画布的什么位置，切法都一样
+        bx, by, bw, bh = cv2.boundingRect(full)
+        ctx = CONCAVE_SHRINK_CONTEXT
+        x0, y0 = bx - s * min(ctx, bx // s), by - s * min(ctx, by // s)
+        x1, y1 = min(w, bx + bw + s * ctx), min(h, by + bh + s * ctx)
+        work = np.ascontiguousarray(full[y0:y1:s, x0:x1:s])
+    hs, ws = work.shape
+    gray_of: Callable[[], np.ndarray] | None = None
     if image is not None:
-        if image.shape[:2] != m.shape:
-            raise ValueError(f"image 尺寸 {image.shape[:2]} 与掩码 {m.shape} 不一致")
-        g = image if image.ndim == 2 else cv2.cvtColor(image[:, :, :3], cv2.COLOR_RGB2GRAY)
-        gray = cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_REPLICATE)
-    floor = max(int(min_piece), CONCAVE_MIN_PIECE_PX)
+        made: list[np.ndarray] = []
+
+        def gray_of() -> np.ndarray:
+            if not made:
+                g = image[y0:y1, x0:x1]
+                if g.ndim == 3:
+                    g = cv2.cvtColor(np.ascontiguousarray(g[:, :, :3]), cv2.COLOR_RGB2GRAY)
+                if s > 1:
+                    # 每 s×s 个像素取平均。先把边补齐到 s 的整数倍：不是整数倍时 INTER_AREA 走的是
+                    # 慢几十倍的通用算法
+                    g = cv2.copyMakeBorder(
+                        g, 0, hs * s - (y1 - y0), 0, ws * s - (x1 - x0), cv2.BORDER_REPLICATE
+                    )
+                    g = cv2.resize(g, (ws, hs), interpolation=cv2.INTER_AREA)
+                made.append(cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_REPLICATE))
+            return made[0]
+
+    floor = max(1, max(int(min_piece), CONCAVE_MIN_PIECE_PX) // (s * s))
     done: list[_Piece] = []
     # 画布比输入四周各大 1 像素；每块自带一圈 0，贴着 bbox 边的轮廓也能正常求凸包缺陷
-    todo = [_tight_piece(m > 0, 1, 1)]
+    todo = [_tight_piece(work, 1, 1)]
     while todo:
         cur = todo.pop()
-        pair = None if len(done) + len(todo) + 2 > max_parts else _concave_cut(cur, floor, gray)
+        pair = (
+            None if len(done) + len(todo) + 2 > max_parts else _concave_cut(cur, floor, gray_of, s)
+        )
         if pair is None:
             done.append(cur)
         else:
             todo.extend(pair)
     if len(done) < 2:
         return None
-    out = []
-    for pm, ox, oy in done:
-        full = np.zeros((h + 2, w + 2), bool)
-        full[oy : oy + pm.shape[0], ox : ox + pm.shape[1]] = pm > 0
-        out.append(np.ascontiguousarray(full[1:-1, 1:-1]))
-    return out
+    if s == 1:
+        out = []
+        for pm, ox, oy in done:
+            canvas = np.zeros((h + 2, w + 2), bool)
+            canvas[oy : oy + pm.shape[0], ox : ox + pm.shape[1]] = pm > 0
+            out.append(np.ascontiguousarray(canvas[1:-1, 1:-1]))
+        return out
+    owner = np.zeros((hs + 2, ws + 2), np.uint8)  # 0 = 不属于任何一块，k + 1 = 第 k 块
+    for k, (pm, ox, oy) in enumerate(done):
+        owner[oy : oy + pm.shape[0], ox : ox + pm.shape[1]][pm > 0] = k + 1
+    # 原图掩码边缘有些像素缩小时没取到（几个像素宽）：先让每个位置都有归属（取最近的一块）再放大
+    owner = _nearest_owner(owner[1:-1, 1:-1])
+    owner = np.repeat(np.repeat(owner, s, axis=0), s, axis=1)[: y1 - y0, : x1 - x0]
+    owner = _reattach_crumbs(cv2.bitwise_and(owner, full[y0:y1, x0:x1]), len(done))
+    parts = []
+    for k in range(len(done)):
+        canvas = np.zeros((h, w), bool)
+        canvas[y0:y1, x0:x1] = owner == k + 1
+        if canvas.any():
+            parts.append(canvas)
+    return parts if len(parts) >= 2 else None
+
+
+def _nearest_owner(owner: np.ndarray) -> np.ndarray:
+    """``owner``（uint8，0 = 还没有归属）里每个 0 换成离它最近的非 0 值；至少要有一个非 0。"""
+    _, nearest = cv2.distanceTransformWithLabels(
+        cv2.compare(owner, 0, cv2.CMP_EQ), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    of_label = np.zeros(int(nearest.max()) + 1, np.uint8)
+    have = owner > 0
+    of_label[nearest[have]] = owner[have]
+    return of_label[nearest]
+
+
+def _reattach_crumbs(owner: np.ndarray, n: int) -> np.ndarray:
+    """放大回原尺寸后，切口附近可能有几个像素与自己那一块不相连：每块只留最大的一片，零碎的并给紧挨着的那块。
+
+    ``owner``：uint8，0 = 背景，``1..n`` = 各块。返回同样含义的数组（每块自身连通，并集不变）。
+    """
+    # 绝大多数时候没有零碎：先沿外轮廓数一下各有几片（比逐像素标记快一个量级），都只有一片就原样返回
+    masks = [cv2.compare(owner, k, cv2.CMP_EQ) for k in range(1, n + 1)]
+    pieces = [
+        len(cv2.findContours(q, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]) for q in masks
+    ]
+    if max(pieces) <= 1:
+        return owner
+    keep = np.zeros_like(owner)
+    for k, (mine, cnt) in enumerate(zip(masks, pieces, strict=True), start=1):
+        if cnt <= 1:
+            keep[mine > 0] = k
+            continue
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mine, connectivity=8, ltype=cv2.CV_32S
+        )
+        keep[labels == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())] = k
+    return np.where(owner > 0, _nearest_owner(keep), 0).astype(np.uint8)
 
 
 def _component_from_mask(

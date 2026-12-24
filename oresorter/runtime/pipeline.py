@@ -717,6 +717,13 @@ class CaptureSink:
 CLASSIFY_QUEUE_MAX = 2
 """分割完、等分类的块最多攒几块。攒多了没有用：分类跟不上时石头照样来不及吹。"""
 
+MERGE_MAX_CHUNKS = 3
+"""分选时处理线程一次最多把几块排着队的图接成一块处理。
+
+矿石密集时一块图的处理时间会超过出图间隔，后面的块开始排队，排队的时间直接变成"吹气指令发晚了"。
+逐块处理时每块都有一份固定开销，还没过完的矿石每块都要重新看一遍；接成一块，这些只做一次，
+两三块的处理时间和一块差不多，积压很快消掉。不排队时取到的就是一块，行为和以前完全一样。"""
+
 
 @dataclass(slots=True)
 class _Segmented:
@@ -729,6 +736,8 @@ class _Segmented:
     """处理图（拼接器缓冲区的视图；拿着它缓冲区就不会被改写）。"""
     settings: CaptureSettings
     bg: Any
+    t_arrive: float
+    """收到这一块的时刻（几块接成的取最早那块的）。"""
     t_start: float
     t_done: float
     coverage: float
@@ -819,6 +828,7 @@ class Pipeline:
         self._queue_dropped = 0
         self._send_dropped = 0
         self._chunks = 0
+        self._merged = 0
         self._errors = 0
         self._consecutive_errors = 0
         self._eject_sent = 0
@@ -1105,8 +1115,45 @@ class Pipeline:
         """
         return self._finish_chunk(self._segment_chunk(frame))
 
-    def _segment_chunk(self, frame: Frame) -> _Segmented:
-        """前半步：拼接 + 分割 + 去重。后半步要用、而下一块会改掉的东西都在这里取好。"""
+    def _take_frames(self) -> list[Frame]:
+        """从采集队列取下一块；分选时把后面已经排着队、接得上的几块一起取走（调用方持有 ``_q_cond``）。"""
+        group = [self._queue.popleft()]
+        if self.mode != "sort":
+            return group
+        while self._queue and len(group) < MERGE_MAX_CHUNKS:
+            last, nxt = group[-1], self._queue[0]
+            if (
+                nxt.chunks != 1
+                or last.chunks != 1
+                or nxt.seq != last.seq + 1
+                or nxt.line_start != last.line_end
+                or nxt.image.shape[1:] != last.image.shape[1:]
+                or nxt.camera_id != last.camera_id
+            ):
+                break
+            group.append(self._queue.popleft())
+        return group
+
+    @staticmethod
+    def _join_frames(group: list[Frame]) -> Frame:
+        """把接得上的几块接成一块（见 ``MERGE_MAX_CHUNKS``）；只有一块时原样返回。"""
+        if len(group) == 1:
+            return group[0]
+        last = group[-1]
+        return Frame(
+            seq=last.seq,
+            line_start=group[0].line_start,
+            image=np.concatenate([f.image for f in group], axis=0),
+            ts=last.ts,
+            camera_id=last.camera_id,
+            chunks=len(group),
+        )
+
+    def _segment_chunk(self, frame: Frame, arrived: float | None = None) -> _Segmented:
+        """前半步：拼接 + 分割 + 去重。后半步要用、而下一块会改掉的东西都在这里取好。
+
+        ``arrived``：收到这一块的时刻，几块接成一块时是最早那块的（排队时间从它算起）；不给时用 ``frame.ts``。
+        """
         settings, bg = self._require_background()
         adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
 
@@ -1143,6 +1190,7 @@ class Pipeline:
             image=proc[0],
             settings=settings,
             bg=bg,
+            t_arrive=float(frame.ts) if arrived is None else float(arrived),
             t_start=t_start,
             t_done=t_done,
             coverage=self._coverage(frame, particles) if self._density is not None else 0.0,
@@ -1165,7 +1213,7 @@ class Pipeline:
         now = time.monotonic()
         # 排队 = 收到图到开始分割 + 分割完到开始分类
         ms = (
-            (sg.t_start - float(frame.ts) + t_begin - sg.t_done) * 1000.0,
+            (sg.t_start - sg.t_arrive + t_begin - sg.t_done) * 1000.0,
             (sg.t_done - sg.t_start) * 1000.0,
             (now - t_begin) * 1000.0,
         )
@@ -1173,16 +1221,20 @@ class Pipeline:
             # 只记有矿石的块：空块占绝大多数，混在一起看不出有矿石时到底花了多久
             with self._lead_lock:
                 self._busy_ms.append(ms)
-        latency_ms = max(0.0, (now - float(frame.ts)) * 1000.0)
+        latency_ms = max(0.0, (now - sg.t_arrive) * 1000.0)
         if self.mode == "sort":
-            self.ctx.stats.on_chunk(latency_ms, res.n_particles, res.blown, res.per_class or None)
+            self.ctx.stats.on_chunk(
+                latency_ms, res.n_particles, res.blown, res.per_class or None, chunks=frame.chunks
+            )
         if isinstance(self.sink, ClassifySink):
             self._update_classifier_fault(self.sink.consecutive_predict_errors)
         self._eject_skipped += res.skipped
         self._blown_total += res.blown
         if res.eject:
             self._dispatch_eject(res.eject)
-        self._chunks += 1
+        self._chunks += max(1, frame.chunks)
+        if frame.chunks > 1:
+            self._merged += 1
         self._last_latency_ms = latency_ms
         self._last_processed_t = now
         if latency_ms > self.latency_warn_ms and self._warn.allow("latency"):
@@ -1210,6 +1262,7 @@ class Pipeline:
                         self._queue_dropped,
                         self._eject_late,
                         sg.recovered,
+                        max(1, frame.chunks),
                     ),
                 )
             except Exception:
@@ -1367,7 +1420,8 @@ class Pipeline:
                     self._q_cond.wait(0.2)
                 if self._stop.is_set():
                     return
-                frame = self._queue.popleft()
+                group = self._take_frames()
+            frame = self._join_frames(group)
             if self._reset_pending:
                 self._reset_pending = False
                 self.stitcher.reset()
@@ -1375,7 +1429,7 @@ class Pipeline:
                 if not split:
                     self.process_frame(frame)
                 else:
-                    seg = self._segment_chunk(frame)
+                    seg = self._segment_chunk(frame, group[0].ts)
             except Exception as exc:
                 self._chunk_failed(frame, exc)
                 continue
@@ -1513,6 +1567,7 @@ class Pipeline:
                 "send_queue_len": slen,
                 "send_dropped": self._send_dropped,
                 "chunks": self._chunks,
+                "chunks_merged": self._merged,
                 "errors": self._errors,
                 "consecutive_errors": self._consecutive_errors,
                 "blown": self._blown_total,

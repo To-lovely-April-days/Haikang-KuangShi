@@ -1365,3 +1365,51 @@ def test_edge_path_follows_visible_curved_boundary():
     assert path is not None
     dist = np.hypot(path[:, 0] - 110, path[:, 1] - 120)
     assert np.abs(dist - 70).mean() < 3.0 and path[:, 0].max() > 172
+
+
+# --------------------------------------------------------------------------------------
+# 大块缩小了再按凹口切
+# --------------------------------------------------------------------------------------
+
+
+def test_concave_shrink_factor_grows_with_area():
+    half = sg.SPLIT_HALF_MIN_AREA
+    assert [sg._shrink_for(a) for a in (0, half - 1, half, 2 * half, 4 * half, 100 * half)] == [
+        1,
+        1,
+        2,
+        2,
+        4,
+        sg.CONCAVE_MAX_SHRINK,
+    ]
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.6, 2.4])
+def test_split_concave_shrunk_cut_matches_full_size(monkeypatch, scale: float):
+    """大块在缩小的图上切：块数一样、每块自身连通、并集不变，和原尺寸上切的只在交界处差几个像素。"""
+    h = w = int(420 * scale)
+    m = np.zeros((h, w), np.uint8)
+    for (cx, cy), (ax, ay), ang in (((160, 160), (95, 130), 0), ((240, 290), (110, 55), -35)):
+        cv2.ellipse(
+            m,
+            (int(cx * scale), int(cy * scale)),
+            (int(ax * scale), int(ay * scale)),
+            ang,
+            0,
+            360,
+            255,
+            -1,
+        )
+    area = int(cv2.countNonZero(m))
+    assert sg._shrink_for(area) >= 2
+    got = sg.split_concave_mask(m, min_piece=400)
+    monkeypatch.setattr(sg, "CONCAVE_MAX_SHRINK", 1)
+    want = sg.split_concave_mask(m, min_piece=400)
+    assert got is not None and want is not None and len(got) == len(want) == 2
+    _assert_partition(got, m)
+    for p in got:
+        assert cv2.connectedComponents(p.astype(np.uint8), connectivity=8)[0] == 2
+    got.sort(key=lambda p: int(p.sum()))
+    want.sort(key=lambda p: int(p.sum()))
+    for a, b in zip(got, want, strict=True):
+        assert (a & b).sum() / (a | b).sum() > 0.97

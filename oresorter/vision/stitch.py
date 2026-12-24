@@ -77,6 +77,8 @@ class ChunkInfo:
     width: int
     ts: float
     camera_id: int
+    chunks: int = 1
+    """由几块相机原始块接成（``Frame.chunks``）；``seq`` 是最后一块的序号。"""
 
     @property
     def line_end(self) -> int:
@@ -93,6 +95,7 @@ class ChunkInfo:
             width=int(frame.image.shape[1]),
             ts=float(frame.ts),
             camera_id=int(frame.camera_id),
+            chunks=max(1, int(frame.chunks)),
         )
 
 
@@ -241,9 +244,9 @@ class ChunkStitcher:
         reason: str | None = None
         if prev is None or tail is None:
             reason = "first"
-        elif info.seq != prev.seq + 1:
-            if info.seq > prev.seq + 1:
-                self._dropped += info.seq - prev.seq - 1
+        elif info.seq - info.chunks != prev.seq:  # 几块接成的一块：看其中第一块的序号接不接得上
+            if info.seq - info.chunks > prev.seq:
+                self._dropped += info.seq - info.chunks - prev.seq
                 reason = "dropped"
             else:
                 reason = "seq_rewind"

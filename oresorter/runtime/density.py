@@ -78,7 +78,11 @@ _NAME = re.compile(r"^run(\d{6})_cam(\d+)(?:_occ(\d{3})_\d{4})?\.(csv|json|jpg)$
 
 
 class ChunkSample(NamedTuple):
-    """处理线程每块交过来的数字。``dropped / late / recovered`` 是累计值。"""
+    """处理线程每块交过来的数字。``dropped / late / recovered`` 是累计值。
+
+    ``chunks``：这一块由几块相机原始块接成（处理跟不上时流水线会合并处理）。块数、时长按它算；
+    ``segment_ms`` / ``classify_ms`` 是这几块一起处理用的时间，``wait_ms`` 是其中最早一块等的时间。
+    """
 
     t: float
     coverage: float
@@ -90,6 +94,7 @@ class ChunkSample(NamedTuple):
     dropped: int
     late: int
     recovered: int
+    chunks: int = 1
 
 
 def level_of(occupancy: float) -> str:
@@ -163,15 +168,19 @@ class _Bucket:
         self.maxs = [0.0, 0.0, 0.0]
 
     def add(self, s: ChunkSample, period_s: float, dropped: int, late: int) -> None:
-        self.chunks += 1
-        self.seconds += period_s
+        n = max(1, s.chunks)
+        self.chunks += n
+        self.seconds += period_s * n
         self.stones += s.stones
         self.dropped += dropped
         self.late += late
-        if max(s.segment_ms, s.classify_ms) > period_s * 1000.0:  # 两步同时进行，看慢的那步
-            self.over += 1
-        for k, v in enumerate((s.wait_ms, s.segment_ms, s.classify_ms)):
+        # 两步同时进行，看慢的那步；几块一起处理的，可用时间也是几块的
+        if max(s.segment_ms, s.classify_ms) > period_s * 1000.0 * n:
+            self.over += n
+        # 平均值按原始块数算：一起处理的几块都等了这么久，处理时间则是几块合计
+        for k, v in enumerate((s.wait_ms * n, s.segment_ms, s.classify_ms)):
             self.sums[k] += v
+        for k, v in enumerate((s.wait_ms, s.segment_ms, s.classify_ms)):
             self.maxs[k] = max(self.maxs[k], v)
 
     def to_dict(self, lo: float, hi: float) -> dict[str, Any]:
@@ -263,7 +272,7 @@ class DensityRecorder:
             return
         self._samples.append(sample)
         rec = self._recent
-        if rec and rec[-1][0].seq + 1 != frame.seq:
+        if rec and rec[-1][0].seq + max(1, frame.chunks) != frame.seq:
             rec.clear()  # 断块：前后接不上，不能拼成一幅
         rec.append((frame, sample.coverage))
         if len(rec) == rec.maxlen:
@@ -320,7 +329,8 @@ class DensityRecorder:
         delta = [0, 0, 0]
         with self._lock:
             for s in batch:
-                self._window.append(s.coverage)
+                for _ in range(max(1, s.chunks)):
+                    self._window.append(s.coverage)
                 occ = sum(self._window) / len(self._window)
                 occs.append(occ)
                 prev = self._last
@@ -349,7 +359,7 @@ class DensityRecorder:
         return [
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             round(batch[-1].t - self._t0, 1),
-            n,
+            sum(max(1, s.chunks) for s in batch),
             round(mean * 100, 1),
             round(max(occs) * 100, 1),
             sum(s.stones for s in batch),
@@ -377,7 +387,8 @@ class DensityRecorder:
         full = len(self._images) >= IMAGES_PER_RUN
         if full and occ <= min(self._images)[0]:
             return
-        image = np.concatenate([f.image for f in frames], axis=0)
+        # 合并处理过的块比平时高：只留最后 WINDOW_LINES 行，图的大小和平时一样
+        image = np.concatenate([f.image for f in frames], axis=0)[-WINDOW_LINES:]
         ok, buf = cv2.imencode(
             ".jpg",
             cv2.cvtColor(image, cv2.COLOR_RGB2BGR),

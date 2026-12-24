@@ -932,3 +932,61 @@ def test_done_regions_follow_the_processed_image():
     assert st.done_regions == []
     st.push(_blank(5))
     assert st.done_regions == []
+
+
+# ---------------- 几块接成一块（处理跟不上时流水线会这样做） ----------------
+
+
+@pytest.mark.parametrize("group", [2, 3])
+def test_joined_chunks_give_the_same_particles_and_are_not_counted_as_dropped(group: int):
+    """排着队的几块接成一块再推进来：不算丢块、不断块，每颗矿石仍然恰好处理一次。"""
+    chunk, overlap, n_chunks = 64, 128, 12
+    belt, truth = make_belt(
+        7, width=256, height=chunk * n_chunks, n_particles=30, diameter_range=(12, 40)
+    )
+    frames = make_frames(belt, chunk)
+    st = ChunkStitcher(overlap, rolling=True)
+    selected: list[Particle] = []
+    k = 0
+    for size in [1, group, 1, group, group, 1] * 4:  # 时而一块，时而几块一起
+        part = frames[k : k + size]
+        if not part:
+            break
+        k += len(part)
+        joined = Frame(
+            seq=part[-1].seq,
+            line_start=part[0].line_start,
+            image=np.concatenate([f.image for f in part], axis=0),
+            ts=part[-1].ts,
+            camera_id=1,
+            chunks=len(part),
+        )
+        selected += st.process(joined, toy_segment)
+        info = st.last_chunk
+        assert info is not None and (info.seq, info.chunks) == (part[-1].seq, len(part))
+        assert info.line_end == part[-1].line_end
+    s = st.stats()
+    assert k == n_chunks and s["dropped"] == 0 and s["resets"] == 0 and s["lost"] == 0
+    whole = [b for b in truth if b[1] + b[3] < chunk * n_chunks]  # 最后一行上的还没过完
+    assert_each_once(selected, whole)
+
+
+def test_joined_chunk_after_a_real_gap_still_counts_the_dropped_ones():
+    """接成的一块前面真丢了块：按其中第一块的序号算丢了几块。"""
+    belt = blank_belt(64 * 8)
+    frames = make_frames(belt, 64)
+    st = ChunkStitcher(128)
+    st.process(frames[0], toy_segment)
+    joined = Frame(
+        seq=5,
+        line_start=frames[3].line_start,
+        image=belt[3 * 64 : 6 * 64],
+        ts=5.0,
+        camera_id=1,
+        chunks=3,
+    )
+    st.process(joined, toy_segment)  # 第 1、2 块没来
+    s = st.stats()
+    assert s["dropped"] == 2 and s["resets"] == 1
+    st.process(frames[6], toy_segment)
+    assert st.stats()["resets"] == 1

@@ -179,3 +179,27 @@ def test_density_api(client):
     assert r.status_code == 200 and "density_cam1.zip" in r.headers["content-disposition"]
     names = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
     assert len(names) == 3 and names[0] == "run000001_cam1.csv"
+
+
+def test_joined_chunks_count_as_several(tmp_path: Path):
+    """几块接成一块处理的：块数、时长按原始块数算，可用时间也是几块的；存的图仍是 1024 行。"""
+    r = _rec(tmp_path)
+    for k in range(4):
+        r.add(_frame(k), _sample(0.42, seg=5.0))
+    seq = 3
+    for _ in range(4):  # 每次三块一起，处理用了 30 ms：三块的可用时间是 35.7 ms，不算超时
+        seq += 3
+        img = np.full((768, 64, 3), 7, np.uint8)
+        frame = Frame(camera_id=1, seq=seq, line_start=(seq - 2) * 256, ts=0.0, image=img, chunks=3)
+        r.add(frame, D.ChunkSample(time.monotonic(), 0.42, 2, 1, 9.0, 30.0, 2.0, 0, 0, 0, 3))
+    r.close()
+    s = r.summary()
+    top = s["buckets"][-1]
+    assert top["chunks"] == 16 and top["over_budget_pct"] == 0.0
+    assert top["seconds"] == round(16 * 256 / 21500, 1)
+    assert top["segment_ms"] == [round((4 * 5.0 + 4 * 30.0) / 16, 1), 30.0]
+    assert top["wait_ms"] == [round((4 * 1.0 + 12 * 9.0) / 16, 1), 9.0]
+    names = [p.name for p in D.latest_files(tmp_path, 1)]
+    row = (tmp_path / names[0]).read_text().splitlines()[1].split(",")
+    assert row[2] == "16"
+    assert cv2.imread(str(tmp_path / names[2])).shape == (1024, 64, 3)

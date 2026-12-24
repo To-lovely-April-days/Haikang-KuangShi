@@ -102,6 +102,7 @@ class RunStats:
         blown: int,
         per_class: dict[str, int] | None = None,
         dropped: int = 0,
+        chunks: int = 1,
     ) -> None:
         """记录一个处理完的块。
 
@@ -111,10 +112,11 @@ class RunStats:
             blown: 块内吹气颗粒数。
             per_class: 各类别颗粒数。
             dropped: 该块之前丢弃的块数（一并计入 ``dropped_chunks``）。
+            chunks: 这一块由几块相机原始块接成（处理跟不上时流水线会合并处理），块数按它累计。
         """
         now = self._clock()
         with self._lock:
-            self._chunks_total += 1
+            self._chunks_total += max(1, int(chunks))
             self._particles_total += int(n_particles)
             self._blown_total += int(blown)
             self._dropped += int(dropped)

@@ -44,6 +44,9 @@ class Frame:
     ts: float
     """单调时钟（``time.monotonic()``）。"""
     camera_id: int = 0
+    chunks: int = 1
+    """这一块由几块相机出的原始块接成。相机出的都是 1；处理跟不上时流水线会把排着队的几块接成一块
+    一起处理（见 ``Pipeline``），此时 ``seq`` / ``ts`` 是其中最后一块的。"""
 
     @property
     def lines(self) -> int:
