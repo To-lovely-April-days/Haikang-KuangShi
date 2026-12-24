@@ -157,7 +157,8 @@ const LEVEL: Record<string, { cls: string; text: string }> = {
 };
 const level = computed(() => LEVEL[density.value?.level] ?? LEVEL.empty);
 const sorting = computed(() => runState.value === "running" || runState.value === "paused");
-const dur = (s?: number) => (s == null ? "—" : s < 60 ? `${Math.round(s)} 秒` : `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`);
+// 不到 10 秒的带一位小数：最密的那一档常常只有零点几秒，写成"0 秒"会被看成没有发生过
+const dur = (s?: number) => (s == null ? "—" : s < 10 ? `${s.toFixed(1)} 秒` : s < 60 ? `${Math.round(s)} 秒` : `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`);
 const ms2 = (v?: number[]) => (v ? `${v[0]} / ${v[1]}` : "—");
 function exportDensity() {
   const a = document.createElement("a");
@@ -270,12 +271,13 @@ const perClass = computed(() => {
           </div>
           <table class="tbl">
             <thead>
-              <tr><th>石头占皮带</th><th>时长</th><th>排队 ms</th><th>找石头 ms</th><th>分类 ms</th><th>超时的画面</th><th>丢画面</th><th>指令迟到</th></tr>
+              <tr><th>石头占皮带</th><th>时长</th><th>石头</th><th>排队 ms</th><th>找石头 ms</th><th>分类 ms</th><th>超时的画面</th><th>丢画面</th><th>指令迟到</th></tr>
             </thead>
             <tbody>
               <tr v-for="b in density?.buckets ?? []" :key="b.from_pct">
                 <td>{{ b.from_pct }}% ~ {{ b.to_pct }}%</td>
                 <td>{{ dur(b.seconds) }}</td>
+                <td>{{ b.stones ?? "—" }} 颗</td>
                 <td>{{ ms2(b.wait_ms) }}</td>
                 <td>{{ ms2(b.segment_ms) }}</td>
                 <td>{{ ms2(b.classify_ms) }}</td>
@@ -283,7 +285,7 @@ const perClass = computed(() => {
                 <td :style="b.dropped ? 'color:#8c1d14;font-weight:600' : ''">{{ b.dropped }}</td>
                 <td :style="b.eject_late ? 'color:#8c1d14;font-weight:600' : ''">{{ b.eject_late }}</td>
               </tr>
-              <tr v-if="!density?.buckets?.length"><td colspan="8" style="color: #4a5260">还没有记录，运行分选后自动开始。</td></tr>
+              <tr v-if="!density?.buckets?.length"><td colspan="9" style="color: #4a5260">还没有记录，运行分选后自动开始。</td></tr>
             </tbody>
           </table>
           <p v-if="density?.budget_ms" class="hint" style="margin: 12px 0 0; font-size: 13px">耗时写的是“平均 / 最大”。“找石头”和“分类”同时进行，每一步都要在 {{ density.budget_ms }} ms 内算完，超过就会排队。越密的行超时越多，说明是石头太密处理不过来；“找石头”和“分类”哪一列大，就是哪一步慢。</p>
