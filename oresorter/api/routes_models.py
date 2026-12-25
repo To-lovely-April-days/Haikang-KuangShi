@@ -18,6 +18,7 @@ from oresorter.api.schemas import (
     CancelledOut,
     JobIdOut,
     JobOut,
+    ModelCheckOut,
     ModelCreateIn,
     ModelDeletedOut,
     ModelImportOut,
@@ -140,6 +141,23 @@ def train_model(model_id: int, request: Request, body: TrainIn | None = None) ->
     """提交训练任务；已有训练 → 409；样本不足 → 400 ``VALIDATION``（``detail.insufficient``）。"""
     body = body or TrainIn()
     return get_runtime(request).train_model(model_id, body.classes)
+
+
+@router.post(
+    "/models/{model_id}/check", response_model=JobIdOut, status_code=status.HTTP_202_ACCEPTED
+)
+def check_model(model_id: int, request: Request) -> dict[str, Any]:
+    """提交样本详细检查（把样本分 5 份轮流训练，每张都由没见过它的模型判一次）。
+
+    已有训练或检查任务 → 409；样本不足 → 400 ``VALIDATION``（``detail.insufficient``）。用时约为一次训练的数倍。
+    """
+    return get_runtime(request).check_model(model_id)
+
+
+@router.get("/models/{model_id}/check", response_model=ModelCheckOut)
+def model_check(model_id: int, request: Request) -> dict[str, Any]:
+    """上一次详细检查的结果：判错的样本（带编号和图片地址）、混淆矩阵、预计用时。"""
+    return get_runtime(request).model_check(model_id)
 
 
 # ---- 任务 ----

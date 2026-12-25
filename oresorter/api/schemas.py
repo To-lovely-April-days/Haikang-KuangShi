@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 RunStateName = Literal["stopped", "running", "paused", "sampling", "fault"]
 JobStatusName = Literal["queued", "running", "succeeded", "failed", "cancelled"]
-JobTypeName = Literal["capture", "train", "deploy", "valve_test", "backup", "fleet_deploy"]
+JobTypeName = Literal["capture", "train", "deploy", "valve_test", "backup", "fleet_deploy", "check"]
 ParamSection = Literal["valve", "clean", "feed", "outputs", "blow", "capture"]
 
 
@@ -590,6 +590,40 @@ class JobOut(_Out):
 
 class CancelledOut(_Out):
     cancelled: bool
+
+
+class CheckItemOut(_Out):
+    """详细检查里判错的一张样本。"""
+
+    n: int = Field(description="编号，从 1 起；同一次检查结果内不变")
+    cls: str = Field(description="采样时标注的类别")
+    pred: str = Field(description="识别成的类别")
+    conf: float = Field(description="识别成该类别的把握（0~1）")
+    sample_id: str
+    thumb_url: str | None = Field(None, description="样本已被彻底清除时为空")
+    image_url: str | None = None
+    exists: bool = Field(description="样本是否还在样本库里（删除后为 false，回收站里的仍带图）")
+
+
+class ModelCheckOut(_Out):
+    """样本详细检查的结果。``available=false`` 时只有 ``estimate_s`` 有意义。"""
+
+    available: bool
+    stale: bool = Field(False, description="检查之后样本有增删（新采的没查过、删掉的仍列着）")
+    estimate_s: float | None = Field(
+        None, description="按上一次训练估的检查用时（秒）；没训练过为空"
+    )
+    checked_at: str | None = None
+    classes: list[str] = Field(default_factory=list)
+    folds: int | None = None
+    epochs: int | None = None
+    duration_s: float | None = None
+    total: int = Field(0, description="一共判了多少张样本")
+    accuracy: float | None = None
+    labels: list[str] = Field(default_factory=list)
+    matrix: list[list[int]] = Field(default_factory=list, description="行 = 标注，列 = 识别结果")
+    stop_reason: str | None = None
+    misjudged: list[CheckItemOut] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------------------

@@ -770,6 +770,15 @@ def test_models_crud_and_backup(client):
     assert r.status_code == 404
     r = client.get(f"{API}/models/1/metrics")
     assert r.status_code == 404 and err(r)["code"] == "NOT_FOUND"
+    # 详细检查：没检查过也返回 200（available=false）；没样本 → 400；编号不存在 → 404
+    r = client.get(f"{API}/models/1/check")
+    assert r.status_code == 200
+    assert r.json()["available"] is False and r.json()["misjudged"] == []
+    assert r.json()["estimate_s"] is None
+    r = client.post(f"{API}/models/1/check")
+    assert r.status_code == 400 and err(r)["code"] == "VALIDATION"
+    assert client.get(f"{API}/models/3/check").status_code == 404
+    assert client.post(f"{API}/models/3/check").status_code == 404
     r = client.post(f"{API}/models/1/deploy")
     assert r.status_code == 409 and err(r)["code"] == "CONFLICT", "未训练"
     r = client.post(f"{API}/models/3/deploy")
@@ -986,6 +995,25 @@ def test_full_chain_capture_train_deploy_run(client):
     assert metrics["labels"] == ["A", "B"] and len(metrics["matrix"]) == 2
     m1 = client.get(f"{API}/models").json()[0]
     assert m1["trained_at"] and m1["image_size"] == TRAIN_SIZE and m1["metrics_summary"]
+
+    # ---- 详细检查 ----
+    r = client.get(f"{API}/models/1/check")
+    assert r.json()["available"] is False and r.json()["estimate_s"] > 0
+    r = client.post(f"{API}/models/1/check")
+    assert r.status_code == 202
+    cjid = r.json()["job_id"]
+    r = client.post(f"{API}/models/1/train", json={"classes": ["A", "B"]})
+    assert r.status_code == 409 and err(r)["detail"]["type"] == "check", "检查时不能训练"
+    job = wait_job(client, cjid, 150)
+    assert job["status"] == "succeeded", job
+    assert job["type"] == "check" and job["result"]["folds"] == 5
+    chk = client.get(f"{API}/models/1/check").json()
+    assert chk["available"] is True and chk["stale"] is False
+    assert chk["labels"] == ["A", "B"] and chk["total"] == job["result"]["total"]
+    assert len(chk["misjudged"]) == job["result"]["misjudged"]
+    for item in chk["misjudged"]:
+        assert client.get(item["thumb_url"]).status_code == 200
+        assert client.get(item["image_url"]).status_code == 200
 
     # ---- 部署 ----
     r = client.post(f"{API}/models/1/deploy")

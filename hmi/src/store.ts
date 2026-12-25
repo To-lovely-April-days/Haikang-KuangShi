@@ -83,6 +83,7 @@ export const backgroundOk = computed(() => {
 export const activeJobs = computed(() => Object.values(S.jobs).filter((j) => !jobDone(j)));
 export const captureJob = computed(() => activeJobs.value.find((j) => j.type === "capture") ?? null);
 export const trainJob = computed(() => activeJobs.value.find((j) => j.type === "train") ?? null);
+export const checkJob = computed(() => activeJobs.value.find((j) => j.type === "check") ?? null);
 export const busy = computed(() => ["running", "paused", "sampling"].includes(runState.value));
 
 export const FAULT_TEXT: Record<string, string> = {

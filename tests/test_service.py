@@ -646,6 +646,108 @@ def test_train_cancel_terminates_subprocess(deployed: AppContext):
     assert deployed.classifier is not None and deployed.classifier.image_size == TRAIN_SIZE
 
 
+def test_check_precheck_and_empty_result(ctx: AppContext, trained_model_dir: Path):
+    svc = ctx.runtime
+    svc.create_model(3, "m3")
+    repo = ctx.store.samples(3)
+    rng = np.random.default_rng(2)
+    paths = make_sample_set(ctx.data_dir / "synth", ["A", "B"], 2, rng=rng, size_range=(24, 40))
+    for cls, pngs in paths.items():
+        for p in pngs:
+            repo.add(cls, read_rgba(p), {"camera_id": 1})
+    with pytest.raises(TrainError) as ei:
+        svc.check_model(3)
+    assert ei.value.code == "VALIDATION" and ei.value.detail["insufficient"] == {"A": 2, "B": 2}
+    svc.create_model(4)
+    with pytest.raises(TrainError) as ei:
+        svc.check_model(4)
+    assert ei.value.code == "VALIDATION" and "2 个" in ei.value.message
+    with pytest.raises(StoreError):
+        svc.check_model(5)
+    assert ctx.jobs.running(JobType.check) is None
+    # 没检查过：只有"还没有结果"，没训练过所以估不出用时
+    assert svc.model_check(3) == {
+        "available": False,
+        "stale": False,
+        "estimate_s": None,
+        "misjudged": [],
+    }
+    with pytest.raises(StoreError):
+        svc.model_check(5)
+
+
+@pytest.mark.slow
+def test_check_subprocess_lists_misjudged_samples(deployed: AppContext):
+    """详细检查（子进程）：每张样本判一次、判错的带编号和图片地址；不碰训练产物和已部署的模型。"""
+    svc = deployed.runtime
+    before = svc.model_check(1)
+    assert before["available"] is False and before["estimate_s"] > 0
+    onnx_before = (deployed.store.train_dir(1) / "model.onnx").read_bytes()
+    r = svc.check_model(1)
+    # 检查和训练都占显卡：互相排斥；检查期间也不能删这个模型
+    with pytest.raises(JobConflict):
+        svc.check_model(1)
+    with pytest.raises(JobConflict) as ei:
+        svc.train_model(1)
+    assert ei.value.job_type is JobType.check
+    with pytest.raises(StoreError) as se:
+        svc.delete_model(1)
+    assert se.value.code == "CONFLICT"
+    job = wait_job(deployed, r["job_id"], 240)
+    log_tail = (deployed.store.model_dir(1) / "check" / "subprocess.log").read_text()[-1500:]
+    assert job.status is JobStatus.succeeded, f"{job.message} / {log_tail}"
+    assert job.result["total"] == 3 * SAMPLES_PER_CLASS and job.result["folds"] == 5
+    assert job.meta["classes"] == CLASSES3
+
+    doc = svc.model_check(1)
+    assert doc["available"] is True and doc["stale"] is False
+    assert doc["total"] == 3 * SAMPLES_PER_CLASS and doc["classes"] == CLASSES3
+    assert sum(sum(row) for row in doc["matrix"]) == doc["total"]
+    wrong = doc["misjudged"]
+    assert len(wrong) == job.result["misjudged"]
+    assert [m["n"] for m in wrong] == list(range(1, len(wrong) + 1))
+    for m in wrong:
+        assert m["exists"] is True and m["cls"] != m["pred"]
+        assert m["sample_id"].startswith(f"1/{m['cls']}/")
+        assert m["thumb_url"].startswith("/static/models/1/thumbs/")
+        assert deployed.store.samples(1).get(m["sample_id"]).path.is_file()
+    assert (deployed.store.train_dir(1) / "model.onnx").read_bytes() == onnx_before
+    assert deployed.deployed_model_id == 1 and deployed.classifier is not None
+
+    # 检查之后删样本：结果标成"样本有改动"，被删的那张 exists=False（还在回收站里，图仍能看）
+    victim = wrong[0]["sample_id"] if wrong else svc.list_samples(1, CLASSES3[0])["items"][0]["sample_id"]
+    svc.delete_sample(victim)
+    after = svc.model_check(1)
+    assert after["stale"] is True
+    if wrong:
+        assert after["misjudged"][0]["exists"] is False
+        assert "/.trash/" in after["misjudged"][0]["thumb_url"]
+
+
+def test_check_is_rejected_while_training(deployed: AppContext):
+    svc = deployed.runtime
+    with deployed.suppress_param_sync():
+        deployed.config.update("ml", {"max_epochs": 200, "patience": 100})
+    r = svc.train_model(1)
+    with pytest.raises(JobConflict) as ei:
+        svc.check_model(1)
+    assert ei.value.job_type is JobType.train
+    svc.cancel_job(r["job_id"])
+    assert wait_job(deployed, r["job_id"], 30).status is JobStatus.cancelled
+
+
+def test_check_cancel_terminates_subprocess(deployed: AppContext):
+    svc = deployed.runtime
+    with deployed.suppress_param_sync():
+        deployed.config.update("ml", {"max_epochs": 20})
+    r = svc.check_model(1)
+    wait_until(lambda: deployed.jobs.get(r["job_id"]).status is JobStatus.running, timeout=5)
+    time.sleep(1.5)
+    assert svc.cancel_job(r["job_id"]) == {"cancelled": True}
+    assert wait_job(deployed, r["job_id"], 30).status is JobStatus.cancelled
+    assert svc.model_check(1)["available"] is False
+
+
 def test_backup_model_job(ctx: AppContext, trained_model_dir: Path):
     svc = ctx.runtime
     shutil.copytree(trained_model_dir, ctx.data_dir / "models" / "1")

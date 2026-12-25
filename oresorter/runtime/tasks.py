@@ -23,6 +23,7 @@ from oresorter.fsutil import atomic_write_text, ensure_dir, read_json
 from oresorter.log import get_logger
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import McuError
+from oresorter.ml import check as ml_check
 from oresorter.ml.train import TrainError
 from oresorter.runtime.jobs import JobCancelled, JobConflict, JobHandle
 from oresorter.runtime.pipeline import CaptureSink, Pipeline
@@ -188,6 +189,74 @@ def _terminate(proc: subprocess.Popen, grace_s: float) -> None:
             log.error("训练子进程无法结束", extra={"pid": proc.pid})
 
 
+def _run_ml_subprocess(
+    handle: JobHandle, cmd: list[str], log_path: Path, progress_path: Path, what: str
+) -> int:
+    """启动训练 / 检查子进程并等它结束，返回退出码。
+
+    每 0.5 s 读一次 ``progress_path`` 转发进度；任务被取消 → SIGTERM，10 s 不退 → SIGKILL，
+    然后抛 ``JobCancelled``。子进程的标准输出和错误输出写入 ``log_path``。
+    """
+    env = dict(os.environ)
+    root = str(_package_root())
+    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    handle.set_progress(0.0, "starting")
+    handle.log.info(f"启动{what}子进程", extra={"cmd": " ".join(cmd)})
+    with log_path.open("wb") as log_file:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            raise TrainError("INTERNAL", f"无法启动{what}子进程: {exc}") from exc
+        last_progress: tuple[float, str | None] | None = None
+        cancelled = False
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if handle.cancelled and not cancelled:
+                    cancelled = True
+                    handle.log.info(f"取消{what}，通知子进程", extra={"pid": proc.pid})
+                    _terminate(proc, TRAIN_TERM_GRACE_S)
+                    continue
+                doc = _read_json_tolerant(progress_path)
+                if doc is not None:
+                    cur = (float(doc.get("progress", 0.0) or 0.0), doc.get("stage"))
+                    if cur != last_progress:
+                        last_progress = cur
+                        handle.set_progress(cur[0], str(cur[1]) if cur[1] else None)
+                handle.cancel_event.wait(TRAIN_PROGRESS_POLL_S)
+        finally:
+            if proc.poll() is None:
+                _terminate(proc, TRAIN_TERM_GRACE_S)
+    if handle.cancelled:
+        raise JobCancelled(f"{what}已取消")
+    return int(proc.returncode)
+
+
+def _raise_subprocess_error(rc: int, error_path: Path, log_path: Path, what: str) -> None:
+    """子进程退出码非 0：读它写下的 ``error.json`` 抛 ``TrainError``（没有则带上日志末尾）。"""
+    err = _read_json_tolerant(error_path)
+    if err is None:
+        raise TrainError(
+            "INTERNAL",
+            f"{what}子进程退出码 {rc}（无 error.json）",
+            {"returncode": rc, "log_tail": _tail_file(log_path)},
+        )
+    detail = dict(err.get("detail") or {})
+    detail.setdefault("returncode", rc)
+    raise TrainError(
+        str(err.get("code") or "INTERNAL"), str(err.get("message") or f"{what}失败"), detail
+    )
+
+
 def train_task(ctx: AppContext, model_id: int, classes: list[str] | None) -> TaskFn:
     """子进程训练：``python -m oresorter.ml.train --model-dir D --config runtime_config.yaml --nice 10 [--classes]``。
 
@@ -230,62 +299,10 @@ def train_task(ctx: AppContext, model_id: int, classes: list[str] | None) -> Tas
         ]
         if classes:
             cmd += ["--classes", ",".join(classes)]
-        env = dict(os.environ)
-        root = str(_package_root())
-        env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         log_path = train_dir / TRAIN_SUBPROCESS_LOG
-        handle.set_progress(0.0, "starting")
-        handle.log.info("启动训练子进程", extra={"cmd": " ".join(cmd)})
-        with log_path.open("wb") as log_file:
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=root,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                )
-            except OSError as exc:
-                raise TrainError("INTERNAL", f"无法启动训练子进程: {exc}") from exc
-            last_progress: tuple[float, str | None] | None = None
-            cancelled = False
-            try:
-                while True:
-                    rc = proc.poll()
-                    if rc is not None:
-                        break
-                    if handle.cancelled and not cancelled:
-                        cancelled = True
-                        handle.log.info("取消训练，通知子进程", extra={"pid": proc.pid})
-                        _terminate(proc, TRAIN_TERM_GRACE_S)
-                        continue
-                    doc = _read_json_tolerant(progress_path)
-                    if doc is not None:
-                        cur = (float(doc.get("progress", 0.0) or 0.0), doc.get("stage"))
-                        if cur != last_progress:
-                            last_progress = cur
-                            handle.set_progress(cur[0], str(cur[1]) if cur[1] else None)
-                    handle.cancel_event.wait(TRAIN_PROGRESS_POLL_S)
-            finally:
-                if proc.poll() is None:
-                    _terminate(proc, TRAIN_TERM_GRACE_S)
-        rc = proc.returncode
-        if handle.cancelled:
-            raise JobCancelled("训练已取消")
+        rc = _run_ml_subprocess(handle, cmd, log_path, progress_path, "训练")
         if rc != 0:
-            err = _read_json_tolerant(error_path)
-            if err is None:
-                raise TrainError(
-                    "INTERNAL",
-                    f"训练子进程退出码 {rc}（无 error.json）",
-                    {"returncode": rc, "log_tail": _tail_file(log_path)},
-                )
-            detail = dict(err.get("detail") or {})
-            detail.setdefault("returncode", rc)
-            raise TrainError(
-                str(err.get("code") or "INTERNAL"), str(err.get("message") or "训练失败"), detail
-            )
+            _raise_subprocess_error(rc, error_path, log_path, "训练")
         metrics_doc = _read_json_tolerant(train_dir / "metrics.json") or {}
         summary = {
             "val_accuracy": float(metrics_doc.get("accuracy", 0.0) or 0.0),
@@ -313,6 +330,55 @@ def train_task(ctx: AppContext, model_id: int, classes: list[str] | None) -> Tas
                 handle.log.warning("自动重新部署未能提交", extra={"err": str(exc)})
                 result["redeploy_error"] = str(exc)
         return result
+
+    return fn
+
+
+def check_task(ctx: AppContext, model_id: int, classes: list[str] | None) -> TaskFn:
+    """子进程做样本详细检查：``python -m oresorter.ml.check --model-dir D --config runtime_config.yaml --nice 10``。
+
+    进度、取消、失败的处理与训练任务相同，文件在 ``{model_dir}/check/`` 下，不碰 ``train/`` 的产物。
+    成功 → ``{"total", "misjudged", "accuracy", "folds", "epochs", "duration_s"}``。
+    """
+
+    def fn(handle: JobHandle) -> dict[str, Any]:
+        store = ctx.store
+        model_dir = store.model_dir(model_id)
+        if not store.exists(model_id):
+            raise StoreError("NOT_FOUND", f"模型 {model_id} 不存在", {"id": model_id})
+        config_path = write_runtime_config(ctx)
+        out_dir = ensure_dir(ml_check.check_dir(model_dir))
+        progress_path = out_dir / ml_check.PROGRESS_FILE
+        error_path = out_dir / ml_check.ERROR_FILE
+        progress_path.unlink(missing_ok=True)
+        error_path.unlink(missing_ok=True)
+        cmd = [
+            sys.executable,
+            "-m",
+            "oresorter.ml.check",
+            "--model-dir",
+            str(model_dir),
+            "--config",
+            str(config_path),
+            "--nice",
+            str(TRAIN_NICE),
+        ]
+        if classes:
+            cmd += ["--classes", ",".join(classes)]
+        log_path = out_dir / TRAIN_SUBPROCESS_LOG
+        rc = _run_ml_subprocess(handle, cmd, log_path, progress_path, "检查")
+        if rc != 0:
+            _raise_subprocess_error(rc, error_path, log_path, "检查")
+        doc = _read_json_tolerant(out_dir / ml_check.RESULT_FILE) or {}
+        handle.set_progress(1.0, "done")
+        return {
+            "total": int(doc.get("total", 0) or 0),
+            "misjudged": len(doc.get("misjudged") or []),
+            "accuracy": float(doc.get("accuracy", 0.0) or 0.0),
+            "folds": doc.get("folds"),
+            "epochs": doc.get("epochs"),
+            "duration_s": doc.get("duration_s"),
+        }
 
     return fn
 

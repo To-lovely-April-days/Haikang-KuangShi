@@ -61,6 +61,7 @@ from oresorter.fsutil import atomic_write_bytes, disk_free_mb, ensure_dir, read_
 from oresorter.log import get_logger
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import McuDisconnected, McuError, McuNack, McuTimeout
+from oresorter.ml import check as ml_check
 from oresorter.ml.train import TrainError
 from oresorter.runtime import state as S
 from oresorter.runtime.density import empty_summary, latest_files, latest_summary
@@ -77,6 +78,7 @@ from oresorter.runtime.state import Event, IllegalTransition, RunState
 from oresorter.runtime.tasks import (
     backup_task,
     capture_task,
+    check_task,
     deploy_task,
     train_task,
     valve_test_cycle_task,
@@ -112,6 +114,7 @@ BACKGROUND_NOT_LEARNED = "BACKGROUND_NOT_LEARNED"
 """``start`` 的 409 原因：column 模式列背景未学习（docs/03 §4 枚举之外的新增值，需同步文档）。"""
 ALL_JOB_TYPES: tuple[JobType, ...] = (
     JobType.train,
+    JobType.check,
     JobType.capture,
     JobType.deploy,
     JobType.backup,
@@ -1646,9 +1649,11 @@ class RuntimeService:
         """
         store = self.ctx.store
         store.meta(model_id)
-        running = self.ctx.jobs.running(JobType.train)
-        if running is not None:
-            raise JobConflict(JobType.train, running.job_id)
+        # 训练和详细检查都要占满显卡，同一时间只跑一个（不论是不是同一个模型）
+        for jt in (JobType.train, JobType.check):
+            running = self.ctx.jobs.running(jt)
+            if running is not None:
+                raise JobConflict(jt, running.job_id)
         busy = self._job_touching_model(
             model_id, (JobType.deploy, JobType.backup), backup_target_only=True
         )
@@ -1690,6 +1695,145 @@ class RuntimeService:
             meta={"classes": chosen},
         )
         return {"job_id": job.job_id}
+
+    # ---- 样本详细检查 ----
+    def _check_classes(self, model_id: int) -> list[str] | None:
+        """详细检查用哪些类别：训练过的模型用它训练时的类别（顺序按系统配置），否则交给检查程序自己定。"""
+        trained = [str(c) for c in self.ctx.store.meta(model_id).classes]
+        if not trained:
+            return None
+        return [c for c in self.cfg.system.class_names if c in trained]
+
+    def check_model(self, model_id: int) -> dict[str, Any]:
+        """``POST /models/{id}/check``：预检样本数 → 提交详细检查任务。
+
+        已有训练或检查任务 → ``JobConflict``；该模型正被备份覆盖 → ``StoreError CONFLICT``。检查只读样本、
+        结果写 ``check/``，不影响 ``train/`` 的产物和已部署的模型。
+        """
+        store = self.ctx.store
+        store.meta(model_id)
+        for jt in (JobType.check, JobType.train):
+            running = self.ctx.jobs.running(jt)
+            if running is not None:
+                raise JobConflict(jt, running.job_id)
+        busy = self._job_touching_model(model_id, (JobType.backup,), backup_target_only=True)
+        self._reject_if_model_busy(model_id, busy, "检查")
+        counts = store.samples(model_id).counts()
+        classes = self._check_classes(model_id)
+        chosen = (
+            classes
+            if classes is not None
+            else [c for c in self.cfg.system.class_names if counts.get(c, 0) > 0]
+        )
+        need = int(self.cfg.ml.min_samples_per_class)
+        insufficient = {c: counts.get(c, 0) for c in chosen if counts.get(c, 0) < need}
+        if insufficient:
+            raise TrainError(
+                "VALIDATION",
+                "样本不足: "
+                + ", ".join(f"{c} 仅 {n} 张（需 ≥ {need}）" for c, n in insufficient.items()),
+                {"insufficient": insufficient, "min_samples_per_class": need},
+            )
+        if len(chosen) < 2:
+            raise TrainError(
+                "VALIDATION",
+                f"至少需要 2 个有样本的类别，当前 {len(chosen)} 个",
+                {"classes": chosen, "insufficient": {}},
+            )
+        job = self.ctx.jobs.submit(
+            JobType.check,
+            check_task(self.ctx, model_id, classes),
+            model_id=model_id,
+            meta={"classes": chosen},
+        )
+        return {"job_id": job.job_id}
+
+    def _check_estimate_s(self, model_id: int, total: int) -> float | None:
+        """按上一次训练每轮的用时估一次详细检查要多久；没有训练记录 → None。"""
+        doc = read_json(self.ctx.store.train_dir(model_id) / "metrics.json", default=None)
+        if not isinstance(doc, dict):
+            return None
+        secs = [float(h.get("seconds", 0) or 0) for h in doc.get("history") or []]
+        trained_on = int(doc.get("train_size", 0) or 0)
+        if not secs or trained_on <= 0 or total <= 0:
+            return None
+        folds = ml_check.CHECK_FOLDS
+        epochs = min(int(self.cfg.ml.max_epochs), ml_check.CHECK_MAX_EPOCHS)
+        per_epoch = sum(secs) / len(secs) * (total * (folds - 1) / folds) / trained_on
+        return round(per_epoch * epochs * folds, 1)
+
+    def model_check(self, model_id: int) -> dict[str, Any]:
+        """``GET /models/{id}/check``：上一次详细检查的结果（没有 → ``available=False``）+ 预计用时。
+
+        判错的每一项补上样本 id 和图片地址；检查之后被删掉的样本 ``exists=False``（还在回收站里的仍带图）。
+        ``stale``：检查之后参与检查的类别样本有增删。
+        """
+        store = self.ctx.store
+        store.meta(model_id)
+        repo = store.samples(model_id)
+        counts = repo.counts()
+        classes = self._check_classes(model_id)
+        total_now = sum(
+            n
+            for c, n in counts.items()
+            if (classes is None and n > 0) or (classes and c in classes)
+        )
+        out: dict[str, Any] = {
+            "available": False,
+            "stale": False,
+            "estimate_s": self._check_estimate_s(model_id, total_now),
+            "misjudged": [],
+        }
+        path = ml_check.check_dir(store.model_dir(model_id)) / ml_check.RESULT_FILE
+        try:
+            doc = read_json(path, default=None)
+        except ValueError as exc:
+            raise StoreError("INTERNAL", "check.json 损坏", {"path": str(path)}) from exc
+        if not isinstance(doc, dict):
+            return out
+        checked = [str(c) for c in doc.get("classes") or []]
+        now = repo.fingerprints()
+        before = doc.get("fingerprints") or {}
+        items: list[dict[str, Any]] = []
+        for m in doc.get("misjudged") or []:
+            item = {
+                "n": int(m["n"]),
+                "cls": str(m["cls"]),
+                "pred": str(m["pred"]),
+                "conf": float(m["conf"]),
+                "sample_id": f"{model_id}/{m['cls']}/{m['stem']}",
+                "thumb_url": None,
+                "image_url": None,
+                "exists": False,
+            }
+            try:
+                sample = repo.get(item["sample_id"])
+            except StoreError:
+                sample = None
+            if sample is not None:
+                d = sample.to_dict()
+                item.update(
+                    thumb_url=d["thumb_url"], image_url=d["image_url"], exists=not sample.deleted
+                )
+            items.append(item)
+        out.update(
+            {
+                "available": True,
+                "stale": any(now.get(c) != before.get(c) for c in checked),
+                "checked_at": doc.get("checked_at"),
+                "classes": checked,
+                "folds": doc.get("folds"),
+                "epochs": doc.get("epochs"),
+                "duration_s": doc.get("duration_s"),
+                "total": int(doc.get("total", 0) or 0),
+                "accuracy": doc.get("accuracy"),
+                "labels": doc.get("labels") or checked,
+                "matrix": doc.get("matrix") or [],
+                "stop_reason": doc.get("stop_reason"),
+                "misjudged": items,
+            }
+        )
+        return out
 
     # ==================================================================================
     # 类别配置

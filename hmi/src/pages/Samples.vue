@@ -2,9 +2,10 @@
 // 图像页：选方案 → 选类别 → 连续采集 → 看图挑图 → 训练。方案管理（新建 / 备份 / 删除）也在这里。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { del, get, post, sid } from "../api";
-import { S, captureJob, deployedId, jobDone, onEvent, refreshModels, runState, trainJob } from "../store";
+import { S, captureJob, checkJob, deployedId, jobDone, onEvent, refreshModels, runState, trainJob } from "../store";
 import { confirm, run, toast } from "../ui";
 import CaptureSettingsDialog from "../components/CaptureSettingsDialog.vue";
+import CheckDialog from "../components/CheckDialog.vue";
 import TrainDialog from "../components/TrainDialog.vue";
 
 const PAGE = 24;
@@ -140,6 +141,7 @@ onBeforeUnmount(() => {
 async function afterChange() {
   await load(true);
   await run(refreshModels);
+  loadWrong();
 }
 async function removeSelected() {
   const s = selected.value;
@@ -188,6 +190,27 @@ async function backupTo(target: any) {
 
 const showSettings = ref(false);
 const showTrain = ref(false);
+const showCheck = ref(false);
+const checking = computed(() => checkJob.value?.model_id === modelId.value);
+
+// ---- 详细检查里判错的样本：小图左上角打上同样的编号 ----
+const wrongNo = ref<Record<string, number>>({});
+let wrongSeq = 0;
+async function loadWrong() {
+  const seq = ++wrongSeq;
+  let map: Record<string, number> = {};
+  if (created.value) {
+    try {
+      const d = await get(`/models/${modelId.value}/check`);
+      // 编号跟着那一次检查的结果走：之后删了几张、又采了几张，剩下的编号不变，照样标
+      if (d.available) map = Object.fromEntries(d.misjudged.filter((m: any) => m.exists).map((m: any) => [m.sample_id, m.n]));
+    } catch {
+      /* 没有结果就不标 */
+    }
+  }
+  if (seq === wrongSeq) wrongNo.value = map;
+}
+watch(modelId, loadWrong, { immediate: true });
 const training = computed(() => trainJob.value?.model_id === modelId.value);
 const changedText = computed(() => {
   const m = model.value;
@@ -236,8 +259,9 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
     <div style="display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; flex: 1; min-height: 0">
       <div v-if="created" style="background: #0b0d12; border-radius: 4px; padding: 6px; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); min-height: 0">
         <template v-for="(s, i) in cells" :key="i">
-          <button v-if="s" class="thumb" :class="{ sel: selected?.sample_id === s.sample_id }" :aria-label="'样本 ' + (page * PAGE + i + 1)" @click="selected = s">
+          <button v-if="s" class="thumb" :class="{ sel: selected?.sample_id === s.sample_id }" style="position: relative" :aria-label="'样本 ' + (page * PAGE + i + 1)" @click="selected = s">
             <img :src="s.thumb_url" alt="" loading="lazy" draggable="false" />
+            <span v-if="wrongNo[s.sample_id]" title="详细检查里判错的样本" style="position: absolute; left: 0; top: 0; background: #b3261e; color: #fff; font-size: 13px; font-weight: 600; padding: 1px 6px; border-radius: 0 0 4px 0">#{{ wrongNo[s.sample_id] }}</span>
           </button>
           <span v-else class="thumb empty" style="background: #0b0d12; border-color: #23262d"></span>
         </template>
@@ -252,7 +276,7 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
           <img v-if="selected" :src="selected.image_url" alt="选中的样本" draggable="false" />
         </div>
         <div class="hint" style="font-size: 13px; min-height: 18px">
-          <template v-if="selected">第 {{ page * PAGE + items.indexOf(selected) + 1 }} / {{ total }} 张　·　{{ selected.bbox?.[2] }} × {{ selected.bbox?.[3] }} 像素　·　{{ fmtTime(selected.created_at) }}</template>
+          <template v-if="selected">第 {{ page * PAGE + items.indexOf(selected) + 1 }} / {{ total }} 张　·　{{ selected.bbox?.[2] }} × {{ selected.bbox?.[3] }} 像素　·　{{ fmtTime(selected.created_at) }}<b v-if="wrongNo[selected.sample_id]" style="color: #8c1d14">　·　详细检查判错 #{{ wrongNo[selected.sample_id] }}</b></template>
           <template v-else-if="created">{{ cls }} 类还没有样本</template>
         </div>
         <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
@@ -274,6 +298,7 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
           <b>{{ model.name }}</b>　{{ modelTag(model) }}
           <template v-if="model.trained_at">　·　上次训练 {{ fmtTime(model.trained_at) }}，准确率 {{ pct(model.metrics_summary?.val_accuracy) }}</template>
           <span v-if="training" style="color: #6b4200">　·　正在训练 {{ Math.round((trainJob?.progress ?? 0) * 100) }}%</span>
+          <span v-else-if="checking" style="color: #6b4200">　·　正在详细检查 {{ Math.round((checkJob?.progress ?? 0) * 100) }}%</span>
           <span v-else-if="changedText" style="color: #6b4200">　·　{{ changedText }}</span>
         </template>
         <template v-else>选一个方案编号，新建后才能采样。</template>
@@ -281,12 +306,14 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
       <span v-if="captureBlock && created && !captureJob" class="hint" style="font-size: 13px">{{ captureBlock }}</span>
       <button class="btn" :disabled="!canCapture" @click="startCapture">连续采集</button>
       <button class="btn" :disabled="!created" @click="showTrain = true">{{ training ? "查看训练" : "开始训练" }}</button>
+      <button class="btn ghost" :disabled="!created" title="每一张样本都考一遍，列出判错的" @click="showCheck = true">{{ checking ? "查看检查" : "详细检查" }}</button>
       <button class="btn ghost" :disabled="!created" @click="showBackup = true">备份至…</button>
       <button class="btn ghost" style="color: #8c1d14; border-color: #8c1d14" :disabled="!created || model?.id === deployedId" @click="deleteModel">删除方案</button>
     </div>
 
     <CaptureSettingsDialog v-if="showSettings" :camera-id="cameraId" @close="showSettings = false" />
     <TrainDialog v-if="showTrain && model" :model="model" @close="showTrain = false" />
+    <CheckDialog v-if="showCheck && model" :model="model" @close="showCheck = false" @changed="afterChange" />
 
     <Teleport to="#screen">
     <template v-if="showBackup && model">

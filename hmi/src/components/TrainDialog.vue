@@ -2,7 +2,7 @@
 // 训练弹窗：选参加训练的类别 → 进度（可取消）→ 准确率与混淆矩阵。训练在后台进行，关掉弹窗不影响。
 import { computed, ref, watch } from "vue";
 import { ApiError, get, post } from "../api";
-import { S, deployedId, jobDone, trainJob } from "../store";
+import { S, checkJob, deployedId, jobDone, trainJob } from "../store";
 import { confirm, run, toast, toastError } from "../ui";
 
 const props = defineProps<{ model: any }>();
@@ -29,7 +29,7 @@ function toggle(c: string) {
   if (running.value) return;
   chosen.value.has(c) ? chosen.value.delete(c) : chosen.value.add(c);
 }
-const canStart = computed(() => !running.value && !otherTraining.value && chosen.value.size >= 2);
+const canStart = computed(() => !running.value && !otherTraining.value && !checkJob.value && chosen.value.size >= 2);
 
 async function start() {
   insufficient.value = {};
@@ -111,6 +111,7 @@ function dur(s?: number) {
             <span v-else-if="job?.status === 'succeeded'" class="chip ok">已完成</span>
             <span v-else-if="job?.status === 'failed'" class="chip bad">失败</span>
             <span v-else-if="otherTraining" class="chip warn">另一个方案正在训练</span>
+            <span v-else-if="checkJob" class="chip warn">正在详细检查，查完才能训练</span>
             <span v-else class="chip idle">未开始</span>
           </h2>
           <div class="bar"><i :style="{ width: (running ? progress : job?.status === 'succeeded' ? 100 : 0) + '%', background: job?.status === 'succeeded' ? '#1f7a3a' : '#2f6fd6' }"></i></div>

@@ -1054,6 +1054,74 @@
         "title": "CapturePreviewOut",
         "type": "object"
       },
+      "CheckItemOut": {
+        "additionalProperties": true,
+        "description": "详细检查里判错的一张样本。",
+        "properties": {
+          "cls": {
+            "description": "采样时标注的类别",
+            "title": "Cls",
+            "type": "string"
+          },
+          "conf": {
+            "description": "识别成该类别的把握（0~1）",
+            "title": "Conf",
+            "type": "number"
+          },
+          "exists": {
+            "description": "样本是否还在样本库里（删除后为 false，回收站里的仍带图）",
+            "title": "Exists",
+            "type": "boolean"
+          },
+          "image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Url"
+          },
+          "n": {
+            "description": "编号，从 1 起；同一次检查结果内不变",
+            "title": "N",
+            "type": "integer"
+          },
+          "pred": {
+            "description": "识别成的类别",
+            "title": "Pred",
+            "type": "string"
+          },
+          "sample_id": {
+            "title": "Sample Id",
+            "type": "string"
+          },
+          "thumb_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "样本已被彻底清除时为空",
+            "title": "Thumb Url"
+          }
+        },
+        "required": [
+          "n",
+          "cls",
+          "pred",
+          "conf",
+          "sample_id",
+          "exists"
+        ],
+        "title": "CheckItemOut",
+        "type": "object"
+      },
       "ClassesIn": {
         "additionalProperties": false,
         "properties": {
@@ -1861,7 +1929,8 @@
               "deploy",
               "valve_test",
               "backup",
-              "fleet_deploy"
+              "fleet_deploy",
+              "check"
             ],
             "title": "Type",
             "type": "string"
@@ -1875,6 +1944,143 @@
           "created_at"
         ],
         "title": "JobOut",
+        "type": "object"
+      },
+      "ModelCheckOut": {
+        "additionalProperties": true,
+        "description": "样本详细检查的结果。``available=false`` 时只有 ``estimate_s`` 有意义。",
+        "properties": {
+          "accuracy": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accuracy"
+          },
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "classes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Classes",
+            "type": "array"
+          },
+          "duration_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration S"
+          },
+          "epochs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epochs"
+          },
+          "estimate_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "按上一次训练估的检查用时（秒）；没训练过为空",
+            "title": "Estimate S"
+          },
+          "folds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folds"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "matrix": {
+            "description": "行 = 标注，列 = 识别结果",
+            "items": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "title": "Matrix",
+            "type": "array"
+          },
+          "misjudged": {
+            "items": {
+              "$ref": "#/components/schemas/CheckItemOut"
+            },
+            "title": "Misjudged",
+            "type": "array"
+          },
+          "stale": {
+            "default": false,
+            "description": "检查之后样本有增删（新采的没查过、删掉的仍列着）",
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Reason"
+          },
+          "total": {
+            "default": 0,
+            "description": "一共判了多少张样本",
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "title": "ModelCheckOut",
         "type": "object"
       },
       "ModelClassOut": {
@@ -4743,6 +4949,90 @@
           }
         },
         "summary": "Backup Model",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/api/v1/models/{model_id}/check": {
+      "get": {
+        "description": "上一次详细检查的结果：判错的样本（带编号和图片地址）、混淆矩阵、预计用时。",
+        "operationId": "model_check_api_v1_models__model_id__check_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelCheckOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Model Check",
+        "tags": [
+          "models"
+        ]
+      },
+      "post": {
+        "description": "提交样本详细检查（把样本分 5 份轮流训练，每张都由没见过它的模型判一次）。\n\n已有训练或检查任务 → 409；样本不足 → 400 ``VALIDATION``（``detail.insufficient``）。用时约为一次训练的数倍。",
+        "operationId": "check_model_api_v1_models__model_id__check_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobIdOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check Model",
         "tags": [
           "models"
         ]
