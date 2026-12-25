@@ -32,6 +32,13 @@ valve:                     # 喷阀（docs/04 v0.2）
   min_blow: 5.0            # 0.1~200 ms，最短吹气时间
   by_shape: false          # 按形状吹：每个喷头只在矿石经过它时打开；false = 占到的喷头一起从头吹到尾
   fixed_blow: 0.0          # 0~200 ms，维持吹气时长：每颗都吹这么久；0 = 按石头长度
+  neighbor: false          # 看邻居定宽窄（须 by_shape: true、fixed_blow: 0）：前后空着多吹，有好料的一侧收窄
+  neighbor_lead_max: 12.0  # 0~50 ms，前面空着时最多提前多少
+  neighbor_lag_max: 10.0   # 0~50 ms，后面空着时最多滞后多少
+  neighbor_lead_min: 3.0   # 0~50 ms，前面紧挨着好料时提前多少
+  neighbor_lag_min: 2.0    # 0~50 ms，后面紧挨着好料时滞后多少
+  neighbor_guard: 3.0      # 0~20 ms，吹气离好料至少留多少
+  neighbor_min_blow: 8.0   # 0.1~200 ms，看邻居时的最短吹气时间
   send_margin: 4.0         # 0~30 ms，最小余量：指令写进串口时离开阀不到这么久的，晚这么久再开阀（不然阀板整条丢弃）
   max_blow: 200.0          # 1~500 ms，单次开阀时长上限（下发下位机）
   test_blow: 20.0          # 0.1~500 ms，喷阀检测 / 手动吹气的开阀时长

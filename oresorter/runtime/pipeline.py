@@ -44,7 +44,10 @@ from oresorter.data.samples import SampleRepo, StoreError
 from oresorter.log import get_logger
 from oresorter.mcu.link import EjectItem, McuError
 from oresorter.runtime.decision import (
+    REASON_CLASS_NOT_SELECTED,
     REASON_EARLY,
+    REASON_LOW_CONFIDENCE,
+    REASON_TRUNCATED,
     Decision,
     LineClock,
     ShapeWindow,
@@ -55,6 +58,15 @@ from oresorter.runtime.decision import (
     windows_to_items,
 )
 from oresorter.runtime.density import ChunkSample, DensityRecorder
+from oresorter.runtime.neighbor import (
+    NEIGHBOR_KEEP_S,
+    PIECE_GAP_S,
+    PIECE_MIN_S,
+    NeighborPlanner,
+    Unknown,
+    blow_lanes,
+    good_lanes,
+)
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import to_tensor, to_tensor_batch
@@ -94,6 +106,8 @@ EARLY_EXTEND_GAP_S = 0.001
 把后一段提前关掉；1 ms 的间隙电磁阀来不及动作，气流不会断。"""
 EARLY_EXTEND_MIN_S = 0.002
 """尾巴短于它就不补发了。"""
+NEIGHBOR_PROTECT = frozenset({REASON_CLASS_NOT_SELECTED, REASON_LOW_CONFIDENCE, REASON_TRUNCATED})
+"""看邻居定宽窄：因为这些原因不吹的矿石算好料，吹气要让着它（粒度不在范围内的不算，见 ``runtime.neighbor``）。"""
 LEAD_WINDOW = 200
 """喷阀指令提前量统计的滑动窗口（最近多少条指令）。"""
 EJECT_SHIFT_MIN_S = 0.002
@@ -287,6 +301,8 @@ class ClassifySink:
         """累计抢先吹条数。"""
         self.early_extended = 0
         """其中整颗过完后又补发了一段尾巴的条数。"""
+        self._neighbor = NeighborPlanner()
+        self._neighbor_stale = False
 
     # ---- 热更新 ----
     def set_classifier(self, classifier: Classifier | None) -> Classifier | None:
@@ -311,6 +327,12 @@ class ClassifySink:
             self._offset_x = int(offset_x)
             if expand is not None:
                 self._expand = int(expand)
+            self._neighbor_stale = True
+
+    @property
+    def neighbor_extended(self) -> int:
+        """看邻居定宽窄：累计补发了多少段。"""
+        return self._neighbor.extended
 
     def set_max_area_px(self, max_area_px: int) -> None:
         if max_area_px < 1:
@@ -404,6 +426,14 @@ class ClassifySink:
         if self._early:
             floor = int(frame.line_start) - EARLY_KEEP_LINES
             self._early = [r for r in self._early if r.head >= floor][-EARLY_MAX_RECORDS:]
+        with self._lock:
+            stale, self._neighbor_stale = self._neighbor_stale, False
+        nb: NeighborPlanner | None = None
+        if enabled and valve.neighbor and valve.by_shape and valve.fixed_blow <= 0:
+            nb = self._neighbor
+        if (nb is None or stale) and not self._neighbor.idle:
+            self._neighbor.reset()
+        owners: dict[int, list[Particle]] = {}  # 细算过的未过完矿石 → 细算出来的几颗
         cands: list[Particle] = []
         if enabled and clf is not None and valve.early_ms > 0:
             early_lines = max(EARLY_MIN_LINES, int(valve.early_ms / 1000.0 * self.line_clock.rate))
@@ -425,14 +455,36 @@ class ClassifySink:
                     # 细看之后没有成形的矿石（碎屑）：记一笔，免得每块都再细算一次
                     self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
                     continue
+                owners[id(p)] = parts
                 for q in parts:
                     q.extra["seq"] = p.extra.get("seq")
                     q.extra["y_offset"] = p.extra.get("y_offset", 0)
                     q.extra["head_line"] = int(p.extra.get("y_offset", 0)) + q.bbox[1]
                     cands.append(q)
         n = len(particles)
+        if nb is not None:
+            unknown: list[Unknown] = []
+            for p in pending:
+                for q in owners.get(id(p), [p]):
+                    head = int(q.extra.get("head_line", -1))
+                    x0, x1 = q.x_range
+                    span = nozzle_map.span(x0 + offset_x, x1 + offset_x, 0)
+                    if head >= 0 and span is not None:
+                        unknown.append((int(span[0]), int(span[1]), head, id(q)))
+            nb.begin(
+                int(frame.line_end),
+                unknown,
+                t_floor=line_time(int(frame.line_end)) + valve.delay / 1000.0 - NEIGHBOR_KEEP_S,
+            )
         if n == 0 and not cands:
-            return SinkResult(decisions=[])
+            if nb is None:
+                return SinkResult(decisions=[])
+            return SinkResult(
+                decisions=[],
+                eject=windows_to_items(
+                    [(nozzle_map.to_global(z), a, b) for z, a, b in nb.finish(line_time, valve)]
+                ),
+            )
         # 整颗过完的先和抢先吹记录对号：抢先吹过的不再分类，只补尾巴
         matched: dict[int, _EarlyRec] = {}
         if enabled and self._early:
@@ -478,6 +530,29 @@ class ClassifySink:
                     )
                 all_decisions = [Decision.no_classifier() for _ in everything]
         rest_d, early_decisions = all_decisions[: len(rest_p)], all_decisions[len(rest_p) :]
+        if nb is not None:
+            # 这一块判了不吹的先记下位置，要吹的才知道该让着谁
+            for p, d in zip(rest_p, rest_d, strict=True):
+                if d.reason in NEIGHBOR_PROTECT and p.trailing_line >= 0:
+                    nb.add_good(
+                        good_lanes(
+                            p,
+                            nozzle_map,
+                            offset_x=offset_x,
+                            head_line=int(p.trailing_line) - p.height + 1,
+                        )
+                    )
+
+        def plan(p: Particle, head_line: int, owner: int | None = None):
+            """看邻居：一颗要吹的矿石 → [(本机喷头号, 首行, 末行, 开阀时刻, 关阀时刻)]。"""
+            assert nb is not None
+            lanes = blow_lanes(p, nozzle_map, offset_x=offset_x, head_line=head_line, expand=expand)
+            wins = nb.windows(lanes, line_time, valve, owner)
+            return [(z, l0, l1, a, b) for (z, l0, l1), (_, a, b) in zip(lanes, wins, strict=True)]
+
+        def send(z: int, t_open: float, t_close: float) -> list[ShapeWindow]:
+            assert nb is not None
+            return [(nozzle_map.to_global(z), a, b) for a, b in nb.commit(z, t_open, t_close)]
 
         items: list[EjectItem] = []
         early_sent = 0
@@ -490,6 +565,21 @@ class ClassifySink:
                 decisions.append(next(rest_iter))
                 continue
             decisions.append(Decision(True, rec.cls, rec.conf, REASON_EARLY))
+            if nb is not None and rec.sent is not None:
+                # 看邻居：没发过的喷头整段发，发过的只补更晚的那一段；后面那一侧留到下一块再看
+                more = []
+                tail = int(p.trailing_line)
+                for z, l0, l1, t_o, t_c in plan(p, tail - p.height + 1):
+                    done_until = rec.sent.get(nozzle_map.to_global(z))
+                    if done_until is None:
+                        more += send(z, t_o, t_c)
+                    elif t_c - (done_until + PIECE_GAP_S) >= PIECE_MIN_S:
+                        more += send(z, done_until + PIECE_GAP_S, t_c)
+                    nb.track(z, l0, l1, t_c if done_until is None else max(t_c, done_until))
+                if more:
+                    items += windows_to_items(more)
+                    self.early_extended += 1
+                continue
             if valve.by_shape and rec.sent is not None:
                 # 按形状：整颗的每个喷头各补各的——没发过的整段发，发过的只补比已发那段更晚的尾巴
                 more: list[ShapeWindow] = []
@@ -536,6 +626,27 @@ class ClassifySink:
             if span is None:
                 self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
                 continue
+            if nb is not None:
+                planned = plan(p, head, id(p))
+                if planned:
+                    for z, _, _, t_o, t_c in planned:
+                        items += windows_to_items(send(z, t_o, t_c))
+                    self._early.append(
+                        _EarlyRec(
+                            x0,
+                            x1,
+                            head,
+                            True,
+                            max(w[4] for w in planned),
+                            int(span[0]),
+                            int(span[1]),
+                            d.cls,
+                            d.conf,
+                            {nozzle_map.to_global(w[0]): w[4] for w in planned},
+                        )
+                    )
+                    early_sent += 1
+                    continue
             wins = (
                 shape_windows(
                     p,
@@ -587,15 +698,35 @@ class ClassifySink:
             p.extra["reason"] = d.reason
         if not enabled:
             return SinkResult(n_particles=n, per_class=dict(per_class), decisions=decisions)
-        rest_items, skipped = eject_items_counted(
-            rest_p,
-            rest_d,
-            nozzle_map,
-            offset_x=offset_x,
-            line_time=line_time,
-            valve=valve,
-            expand=expand,
-        )
+        if nb is not None:
+            rest_items, skipped = [], 0
+            for p, d in zip(rest_p, rest_d, strict=True):
+                if not d.blow:
+                    continue
+                tail = int(p.trailing_line)
+                planned = plan(p, tail - p.height + 1) if tail >= 0 else []
+                if not planned:
+                    skipped += 1  # 没有全局行号，或完全落在喷头映射之外
+                    continue
+                wins: list[ShapeWindow] = []
+                for z, l0, l1, t_o, t_c in planned:
+                    wins += send(z, t_o, t_c)
+                    nb.track(z, l0, l1, t_c)
+                rest_items += windows_to_items(wins)
+            # 上一块发出的：后面现在看清了，能放宽的补一段
+            rest_items += windows_to_items(
+                [(nozzle_map.to_global(z), a, b) for z, a, b in nb.finish(line_time, valve)]
+            )
+        else:
+            rest_items, skipped = eject_items_counted(
+                rest_p,
+                rest_d,
+                nozzle_map,
+                offset_x=offset_x,
+                line_time=line_time,
+                valve=valve,
+                expand=expand,
+            )
         blown = sum(1 for d in decisions if d.blow)
         return SinkResult(
             n_particles=n,
@@ -1644,6 +1775,7 @@ class Pipeline:
             d["predict_errors"] = self.sink.predict_errors
             d["early_sent"] = self.sink.early_sent
             d["early_extended"] = self.sink.early_extended
+            d["neighbor_extended"] = self.sink.neighbor_extended
             pm = list(self.sink.predict_ms)
             for k, name in enumerate(("classify_prep_ms", "classify_infer_ms", "classify_batch")):
                 vals = sorted(v[k] for v in pm)

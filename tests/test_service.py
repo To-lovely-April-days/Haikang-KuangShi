@@ -715,7 +715,11 @@ def test_check_subprocess_lists_misjudged_samples(deployed: AppContext):
     assert deployed.deployed_model_id == 1 and deployed.classifier is not None
 
     # 检查之后删样本：结果标成"样本有改动"，被删的那张 exists=False（还在回收站里，图仍能看）
-    victim = wrong[0]["sample_id"] if wrong else svc.list_samples(1, CLASSES3[0])["items"][0]["sample_id"]
+    victim = (
+        wrong[0]["sample_id"]
+        if wrong
+        else svc.list_samples(1, CLASSES3[0])["items"][0]["sample_id"]
+    )
     svc.delete_sample(victim)
     after = svc.model_check(1)
     assert after["stale"] is True

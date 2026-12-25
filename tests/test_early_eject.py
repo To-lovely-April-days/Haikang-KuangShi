@@ -62,6 +62,7 @@ def _run(
     overlap: int = 768,
     lazy: bool = False,
     split_touching: bool = False,
+    size_min: int = 0,
 ):
     """逐块喂给 拼接器 + 分选 sink，返回 ``(sink, [(块号, EjectItem)], 累计 blown, 全部 decisions)``。
 
@@ -79,7 +80,7 @@ def _run(
     sink = ClassifySink(
         clf,
         NozzleMap(0, W, 64),
-        blow=BlowParams(classes=["C"], min_confidence=100),
+        blow=BlowParams(classes=["C"], min_confidence=100, size_min=size_min),
         valve=lambda: valve,
         line_rate_hz=RATE,
         offset_x=0,

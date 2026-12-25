@@ -67,6 +67,7 @@ const SENT = computed(() => {
     ["主机已发", p.eject_sent ?? 0, false],
     ["来不及、晚开了阀", p.eject_shifted ?? 0, true],
     ["太晚、没发", p.eject_too_late ?? 0, true],
+    ...(V.value?.neighbor ? [["看邻居补发", p.neighbor_extended ?? 0, false]] : []),
   ] as [string, number, boolean][];
 });
 const COUNTERS = [
@@ -118,6 +119,27 @@ const TIMING = [
 ];
 // 每颗吹固定时长时，按石头长度算关阀时刻的两项用不上
 const unused = (key: string) => V.value?.fixed_blow > 0 && (key === "lag" || key === "min_blow");
+// 看邻居定宽窄：要同时开着按形状吹、维持吹气时长为 0 才起作用。起作用时提前量、滞后量各变成"挨着好料 ~ 空着"两个数
+const nbOn = computed(() => !!V.value?.neighbor && !!V.value?.by_shape && !(V.value?.fixed_blow > 0));
+type Row = { key: string; label: string; hint: string; decimal: boolean; key2?: string };
+const NEIGHBOR_ROWS: Row[] = [
+  { key: "delay", label: "延时", hint: "相机到喷嘴", decimal: false },
+  { key: "neighbor_lead_min", key2: "neighbor_lead_max", label: "提前量", hint: "挨着好料 ~ 前面空着", decimal: true },
+  { key: "neighbor_lag_min", key2: "neighbor_lag_max", label: "滞后量", hint: "挨着好料 ~ 后面空着", decimal: true },
+  { key: "neighbor_guard", label: "离好料留空", hint: "吹气离好料至少这么久", decimal: true },
+  { key: "neighbor_min_blow", label: "最短吹气", hint: "小石头至少吹这么久", decimal: true },
+  { key: "early_ms", label: "抢先吹", hint: "露出这么久先判断，0=关", decimal: true },
+  { key: "send_margin", label: "最小余量", hint: "来不及时晚这么久开阀", decimal: true },
+  { key: "max_blow", label: "时长上限", hint: "单次最长，下发下位机", decimal: true },
+];
+const rows = computed<Row[]>(() => (nbOn.value ? NEIGHBOR_ROWS : TIMING));
+async function setNeighbor(on: boolean) {
+  if (!V.value || !!V.value.neighbor === on) return;
+  if (!(await run(() => saveParams("valve", { neighbor: on })))) return;
+  if (!on) toast("已改回固定的提前量、滞后量");
+  else if (V.value?.fixed_blow > 0) toast("已打开；维持吹气时长要改成 0 才起作用");
+  else toast("已改为看邻居定宽窄");
+}
 async function setShape(on: boolean) {
   if (!V.value || !!V.value.by_shape === on) return;
   if (await run(() => saveParams("valve", { by_shape: on }))) toast(on ? "已改为按形状吹" : "已改回整颗一起吹");
@@ -204,7 +226,7 @@ const fmtTime = (t: number) => {
         <p v-else class="hint" style="margin: 8px 0 0; font-size: 13px">“吹一次”把这一段喷嘴各吹一次。“逐个轮吹”从起始到结束一个一个吹，循环进行，用来查哪个阀不动。只能在已停止时使用。</p>
       </section>
 
-      <section v-if="V" class="panel" style="flex: 1; min-height: 0">
+      <section v-if="V" class="panel" style="flex: 1; min-height: 0; overflow-y: auto">
         <h2 class="ptitle">
           吹气时序 <span class="hint">毫秒，改完即生效</span>
           <span style="display: flex; align-items: center; gap: 6px; margin-left: auto; font-size: 14px; font-weight: 400">
@@ -213,11 +235,26 @@ const fmtTime = (t: number) => {
             <button class="btn sm shape" :class="{ ghost: !!V.by_shape }" :aria-pressed="!V.by_shape" @click="setShape(false)">关</button>
           </span>
         </h2>
-        <div v-for="t in TIMING" :key="t.key" class="field timing" :style="{ opacity: unused(t.key) ? 0.5 : 1 }">
-          <span>{{ t.label }} <small>{{ unused(t.key) ? "固定时长时不起作用" : t.hint }}，{{ L.valve?.[t.key]?.[0] }}~{{ L.valve?.[t.key]?.[1] }}</small></span>
-          <NumField :title="t.label + '（毫秒）'" :decimal="t.decimal" :width="84" :value="V[t.key]" :min="L.valve?.[t.key]?.[0] ?? 0" :max="L.valve?.[t.key]?.[1] ?? 800" @commit="(v) => saveValve(t.key, v)" />
+        <div class="field timing" :style="{ opacity: V.by_shape ? 1 : 0.5 }">
+          <span>看邻居定宽窄 <small>{{ V.by_shape ? "空着多吹，挨着好料少吹" : "要先打开按形状吹" }}</small></span>
+          <span style="display: flex; gap: 6px">
+            <button class="btn sm shape" :class="{ ghost: !V.neighbor }" :aria-pressed="!!V.neighbor" :disabled="!V.by_shape" title="看邻居定宽窄：开" @click="setNeighbor(true)">开</button>
+            <button class="btn sm shape" :class="{ ghost: !!V.neighbor }" :aria-pressed="!V.neighbor" :disabled="!V.by_shape" title="看邻居定宽窄：关" @click="setNeighbor(false)">关</button>
+          </span>
         </div>
-        <p v-if="V.by_shape" class="hint" style="margin: 6px 0 0; font-size: 13px">每个喷嘴只在石头经过它时打开，沾一点边的不开。最短吹气建议 5~8。</p>
+        <div v-for="t in rows" :key="t.key" class="field timing" :style="{ opacity: unused(t.key) ? 0.5 : 1 }">
+          <span>{{ t.label }} <small>{{ unused(t.key) ? "固定时长时不起作用" : t.hint }}<template v-if="!t.key2">，{{ L.valve?.[t.key]?.[0] }}~{{ L.valve?.[t.key]?.[1] }}</template></small></span>
+          <span style="display: flex; align-items: center; gap: 4px">
+            <NumField :title="t.label + (t.key2 ? '：挨着好料时' : '') + '（毫秒）'" :decimal="t.decimal" :width="t.key2 ? 64 : 84" :value="V[t.key]" :min="L.valve?.[t.key]?.[0] ?? 0" :max="L.valve?.[t.key]?.[1] ?? 800" @commit="(v) => saveValve(t.key, v)" />
+            <template v-if="t.key2">
+              ~
+              <NumField :title="t.label + '：空着时（毫秒）'" :decimal="t.decimal" :width="64" :value="V[t.key2]" :min="L.valve?.[t.key2]?.[0] ?? 0" :max="L.valve?.[t.key2]?.[1] ?? 800" @commit="(v) => saveValve(t.key2!, v)" />
+            </template>
+          </span>
+        </div>
+        <p v-if="nbOn" class="hint" style="margin: 6px 0 0; font-size: 13px">后面那一段等看清了再补发，指令条数会多一些。</p>
+        <p v-else-if="V.neighbor && V.by_shape" class="hint" style="margin: 6px 0 0; font-size: 13px; color: #8c1d14">看邻居已打开，但维持吹气时长不是 0，没有起作用。</p>
+        <p v-else-if="V.by_shape" class="hint" style="margin: 6px 0 0; font-size: 13px">每个喷嘴只在石头经过它时打开，沾一点边的不开。最短吹气建议 5~8。</p>
         <p v-else class="hint" style="margin: 6px 0 0; font-size: 13px">开阀时刻 = 石头头部过相机 + 延时 − 提前量；{{ V.fixed_blow > 0 ? "关阀时刻 = 开阀时刻 + 维持吹气时长" : "关阀时刻 = 尾部过相机 + 延时 + 滞后量" }}。</p>
       </section>
     </div>
@@ -256,10 +293,10 @@ const fmtTime = (t: number) => {
 </template>
 
 <style scoped>
-/* 七行参数要在 800 高的屏幕上放得下 */
+/* 九行参数要在 800 高的屏幕上放得下；万一放不下，这一栏自己能滚动 */
 .timing {
   font-size: 15px;
-  min-height: 35px;
+  min-height: 32px;
   padding: 0;
 }
 .shape {
@@ -269,7 +306,7 @@ const fmtTime = (t: number) => {
 }
 .timing :deep(input),
 .timing :deep(button) {
-  height: 33px;
+  height: 30px;
   min-height: 0;
 }
 </style>

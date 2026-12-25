@@ -286,6 +286,48 @@ ShapeWindow = tuple[int, float, float]
 """``(全局喷头号, 开阀时刻, 关阀时刻)``，主机时钟，秒。"""
 
 
+Strip = tuple[int, float, int, int]
+"""``(本机喷头号, 占的比例, 第一行全局行号, 最后一行全局行号)``：矿石经过一个喷头的那一段。"""
+
+
+def shape_strips(
+    p: Particle, nozzle_map: NozzleMap, *, offset_x: int, head_line: int
+) -> list[Strip]:
+    """把矿石的掩码按喷头的像素范围竖着切成条：每个沾到的喷头一条，按喷头号升序。
+
+    ``head_line`` 是 bbox 顶行的全局行号。完全落在起始/结束像素之外时返回空列表。
+    """
+    ensure_crop(p)
+    off = int(offset_x)
+    x, _, w, h = p.bbox
+    span = nozzle_map.span(x + off, x + w - 1 + off, 0)
+    if span is None:
+        return []
+    alpha = p.crop_rgba[:, :, 3]
+    m = (alpha.shape[0] - h) // 2
+    mask = alpha[m : m + h, m : m + w] > 0
+    found: list[Strip] = []
+    for z in range(span[0], span[1] + 1):
+        pa, pb = nozzle_map.range_of(z)
+        a, b = max(pa - off - x, 0), min(pb - off - x, w - 1)
+        if b < a:
+            continue
+        strip = mask[:, a : b + 1]
+        rows = np.flatnonzero(strip.any(axis=1))
+        if rows.size == 0:
+            continue
+        cover = float(strip.any(axis=0).sum()) / (pb - pa + 1)
+        found.append((z, cover, int(head_line) + int(rows[0]), int(head_line) + int(rows[-1])))
+    return found
+
+
+def kept_strips(found: Sequence[Strip]) -> list[Strip]:
+    """要开的喷头：占的列数不到 ``SHAPE_MIN_COVER`` 的不开，至少留占得最多的那一个。"""
+    if not found:
+        return []
+    return [f for f in found if f[1] >= SHAPE_MIN_COVER] or [max(found, key=lambda f: f[1])]
+
+
 def shape_windows(
     p: Particle,
     nozzle_map: NozzleMap,
@@ -298,39 +340,18 @@ def shape_windows(
 ) -> list[ShapeWindow]:
     """按形状吹：矿石占到的每个喷头各自的开、关时刻，按喷头号升序。
 
-    把矿石的掩码按喷头的像素范围竖着切成条，每一条里矿石的第一行、最后一行就是它经过这个喷头的
-    头和尾，再由 :func:`blow_window` 换成时刻。这样斜着的、不规则的矿石不会让边上的喷头从头吹到尾。
-    占的列数不到喷头宽度 ``SHAPE_MIN_COVER`` 的喷头不开（至少留占得最多的那一个）；
+    把矿石的掩码按喷头的像素范围竖着切成条（:func:`shape_strips`），每一条里矿石的第一行、最后一行
+    就是它经过这个喷头的头和尾，再由 :func:`blow_window` 换成时刻。这样斜着的、不规则的矿石不会让
+    边上的喷头从头吹到尾。占的列数不到喷头宽度 ``SHAPE_MIN_COVER`` 的喷头不开（至少留占得最多的那一个）；
     ``expand`` 向两侧多开的喷头沿用最外侧那个喷头的时刻。``head_line`` 是 bbox 顶行的全局行号。
     完全落在起始/结束像素之外时返回空列表。
     """
-    ensure_crop(p)
-    off = int(offset_x)
-    x, _, w, h = p.bbox
-    span = nozzle_map.span(x + off, x + w - 1 + off, 0)
-    if span is None:
+    kept = kept_strips(shape_strips(p, nozzle_map, offset_x=offset_x, head_line=head_line))
+    if not kept:
         return []
-    alpha = p.crop_rgba[:, :, 3]
-    m = (alpha.shape[0] - h) // 2
-    mask = alpha[m : m + h, m : m + w] > 0
-    found: list[tuple[int, float, int, int]] = []  # (局部喷头号, 占的比例, 第一行, 最后一行)
-    for z in range(span[0], span[1] + 1):
-        pa, pb = nozzle_map.range_of(z)
-        a, b = max(pa - off - x, 0), min(pb - off - x, w - 1)
-        if b < a:
-            continue
-        strip = mask[:, a : b + 1]
-        rows = np.flatnonzero(strip.any(axis=1))
-        if rows.size == 0:
-            continue
-        cover = float(strip.any(axis=0).sum()) / (pb - pa + 1)
-        found.append((z, cover, int(rows[0]), int(rows[-1])))
-    if not found:
-        return []
-    kept = [f for f in found if f[1] >= SHAPE_MIN_COVER] or [max(found, key=lambda f: f[1])]
     out: dict[int, tuple[float, float]] = {}
-    for z, _, r0, r1 in kept:
-        t_open, dur = blow_window(line_time(head_line + r0), line_time(head_line + r1), valve)
+    for z, _, l0, l1 in kept:
+        t_open, dur = blow_window(line_time(l0), line_time(l1), valve)
         out[z] = (t_open, t_open + dur)
     lo, hi = min(out), max(out)
     for e in range(1, int(expand) + 1):

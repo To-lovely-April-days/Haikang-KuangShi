@@ -757,6 +757,7 @@ class RuntimeService:
                     "lead_ms_max",
                     "early_sent",
                     "early_extended",
+                    "neighbor_extended",
                     "busy_wait_ms",
                     "busy_segment_ms",
                     "busy_classify_ms",

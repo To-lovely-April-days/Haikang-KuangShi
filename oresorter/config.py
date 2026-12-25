@@ -63,7 +63,8 @@ class ValveParams(StrictModel):
     """喷阀参数（docs/04 v0.2）。
 
     ``open_time / hold / reblow / max_blow`` 下发下位机（前三项的硬件含义待下位机一方确认）；
-    ``delay / lead / lag / min_blow / fixed_blow / by_shape / early_ms / send_margin / test_blow`` 只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
+    ``delay / lead / lag / min_blow / fixed_blow / by_shape / neighbor* / early_ms / send_margin / test_blow``
+    只在算力盒上用：开阀时刻与时长由算力盒算好再下发。
     """
 
     open_time: int = Field(255, ge=0, le=255, description="开阀时间（下位机驱动参数）")
@@ -85,6 +86,27 @@ class ValveParams(StrictModel):
         description="按形状吹：每个喷头只在矿石经过它的那一段时间打开，只沾到一点边的喷头不开；"
         "关 = 占到的喷头一起从头吹到尾",
     )
+    neighbor: bool = Field(
+        False,
+        description="看邻居定宽窄（须同时打开按形状吹，维持吹气时长为 0）：要吹的矿石前后空着就多吹，"
+        "有好料的一侧收窄；打开后提前量、滞后量、最短吹气改用下面 neighbor_ 开头的几项",
+    )
+    neighbor_lead_max: float = Field(
+        12.0, ge=0, le=50, description="看邻居：前面空着时开阀最多提前多少（ms）"
+    )
+    neighbor_lag_max: float = Field(
+        10.0, ge=0, le=50, description="看邻居：后面空着时关阀最多滞后多少（ms）"
+    )
+    neighbor_lead_min: float = Field(
+        3.0, ge=0, le=50, description="看邻居：前面紧挨着好料时开阀提前多少（ms）"
+    )
+    neighbor_lag_min: float = Field(
+        2.0, ge=0, le=50, description="看邻居：后面紧挨着好料时关阀滞后多少（ms）"
+    )
+    neighbor_guard: float = Field(
+        3.0, ge=0, le=20, description="看邻居：吹气离好料至少留多少（ms）"
+    )
+    neighbor_min_blow: float = Field(8.0, ge=0.1, le=200, description="看邻居：最短吹气时间（ms）")
     early_ms: float = Field(
         0.0,
         ge=0,
@@ -111,6 +133,20 @@ class ValveParams(StrictModel):
             raise ValueError(f"fixed_blow({self.fixed_blow}) 不能大于 max_blow({self.max_blow})")
         if self.test_blow > self.max_blow:
             raise ValueError(f"test_blow({self.test_blow}) 不能大于 max_blow({self.max_blow})")
+        if self.neighbor_lead_min > self.neighbor_lead_max:
+            raise ValueError(
+                f"neighbor_lead_min({self.neighbor_lead_min}) 不能大于 "
+                f"neighbor_lead_max({self.neighbor_lead_max})"
+            )
+        if self.neighbor_lag_min > self.neighbor_lag_max:
+            raise ValueError(
+                f"neighbor_lag_min({self.neighbor_lag_min}) 不能大于 "
+                f"neighbor_lag_max({self.neighbor_lag_max})"
+            )
+        if self.neighbor_min_blow > self.max_blow:
+            raise ValueError(
+                f"neighbor_min_blow({self.neighbor_min_blow}) 不能大于 max_blow({self.max_blow})"
+            )
         return self
 
 
