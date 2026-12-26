@@ -74,6 +74,7 @@ def _predict(
         seed=cfg.seed,
         bg_color=cfg.bg_color,
         bg_threshold=cfg.bg_threshold,
+        proc_scale=cfg.proc_scale,
     )
     loader = DataLoader(ds, batch_size=int(cfg.batch_size), shuffle=False, num_workers=0)
     out: list[np.ndarray] = []
@@ -379,6 +380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             class_names = list(app_cfg.system.class_names)
             overrides["bg_color"] = tuple(int(c) for c in app_cfg.capture.bg_color)
             overrides["bg_threshold"] = float(app_cfg.capture.bg_threshold)
+            overrides["proc_scale"] = 2 if app_cfg.capture.half_res else 1
             cfg = TrainConfig.from_ml_config(app_cfg.ml, strict_image_size=strict_size, **overrides)
         else:
             cfg = TrainConfig.from_ml_config(MlConfig(), strict_image_size=strict_size, **overrides)

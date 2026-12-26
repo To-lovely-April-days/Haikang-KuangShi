@@ -67,6 +67,7 @@ PATCHABLE_META_FIELDS = frozenset(
         "trained_at",
         "algo",
         "image_size",
+        "proc_scale",
         "classes",
         "sample_counts",
         "sample_fingerprints",
@@ -112,6 +113,8 @@ class ModelMeta(BaseModel):
     trained_at: str | None = None
     algo: str | None = None
     image_size: int | None = None
+    proc_scale: int = 1
+    """训练时样本小图先横竖各缩小了几倍（1 = 原像素，2 = 降像素处理 ``capture.half_res``）。"""
     classes: list[str] = []
     """训练时的类别顺序（即模型输出维度顺序）。"""
     sample_counts: dict[str, int] = {}
@@ -338,6 +341,7 @@ class ModelStore:
             "deployed": False,
             "algo": None,
             "image_size": None,
+            "proc_scale": 1,
             "classes": [
                 {"name": c, "sample_count": 0, "enabled": False, "changed": False}
                 for c in self.class_names
@@ -386,6 +390,7 @@ class ModelStore:
             "deployed": deployed_id == model_id,
             "algo": meta.algo,
             "image_size": meta.image_size,
+            "proc_scale": meta.proc_scale,
             "classes": [
                 {
                     "name": c,

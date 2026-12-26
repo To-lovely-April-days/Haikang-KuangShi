@@ -57,7 +57,7 @@ from oresorter.runtime.decision import (
     shape_windows,
     windows_to_items,
 )
-from oresorter.runtime.density import ChunkSample, DensityRecorder
+from oresorter.runtime.density import WINDOW_LINES, ChunkSample, DensityRecorder
 from oresorter.runtime.neighbor import (
     NEIGHBOR_KEEP_S,
     PIECE_GAP_S,
@@ -69,8 +69,10 @@ from oresorter.runtime.neighbor import (
 )
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
-from oresorter.vision.preprocess import to_tensor, to_tensor_batch
+from oresorter.vision.preprocess import shrink, to_tensor, to_tensor_batch
 from oresorter.vision.segment import (
+    COARSE_MIN_PIXELS,
+    COARSE_SCALE,
     CoarseCache,
     Particle,
     ensure_crop,
@@ -120,6 +122,31 @@ CLASSIFIER_ERROR_FAULT = "CLASSIFIER_ERROR"
 """分类器连续推理失败的故障码（重新部署 / 替换分类器后清除）。"""
 PREDICT_ERROR_FAULT_THRESHOLD = 20
 """分类器连续多少块推理失败置 ``CLASSIFIER_ERROR`` 故障。"""
+HALF_RES_SCALE = 2
+"""降像素处理（``capture.half_res``）时，处理图比相机出的图横竖各缩小几倍。"""
+
+
+def proc_settings(settings: CaptureSettings, scale: int) -> CaptureSettings:
+    """把按相机原像素填的分割参数换成"图缩小 ``scale`` 倍之后"的：长度除以倍数（往上取整）、面积除以倍数的平方。
+
+    现场图核对过（默认腐蚀 1 / 膨胀 2 → 缩一半后 1 / 1）：找到的矿石一样，轮廓面积差约 2%。
+    """
+    scale = int(scale)
+    if scale == 1:
+        return settings
+
+    def length(v: int) -> int:
+        return -(-int(v) // scale)
+
+    return settings.model_copy(
+        update={
+            "erode_px": length(settings.erode_px),
+            "dilate_px": length(settings.dilate_px),
+            "margin_px": length(settings.margin_px),
+            "min_area_px": int(settings.min_area_px) // (scale * scale),
+            "max_area_px": max(1, int(settings.max_area_px) // (scale * scale)),
+        }
+    )
 
 
 class PipelineError(RuntimeError):
@@ -303,6 +330,8 @@ class ClassifySink:
         """其中整颗过完后又补发了一段尾巴的条数。"""
         self._neighbor = NeighborPlanner()
         self._neighbor_stale = False
+        self._line_div = 1
+        """处理图比相机出的图缩小了几倍（降像素处理）；按行数写的常数要除以它。"""
 
     # ---- 热更新 ----
     def set_classifier(self, classifier: Classifier | None) -> Classifier | None:
@@ -327,6 +356,23 @@ class ClassifySink:
             self._offset_x = int(offset_x)
             if expand is not None:
                 self._expand = int(expand)
+            self._neighbor_stale = True
+
+    def set_proc_scale(self, scale: int, line_rate_hz: float) -> None:
+        """处理图比相机出的图缩小了几倍（降像素处理时为 2）。只在没有运行时调用。
+
+        倍数变了，行号和行频就都不是原来的了：行时钟重新起步（``line_rate_hz`` 是相机的标称行频），
+        跨块留着的抢先吹记录、看邻居的记录都清掉。喷头映射和面积上限由调用方另外换成缩小后的。
+        """
+        scale = int(scale)
+        if scale < 1:
+            raise ValueError(f"缩小倍数必须 ≥ 1，得到 {scale}")
+        with self._lock:
+            if scale == self._line_div:
+                return
+            self._line_div = scale
+            self.line_clock = LineClock(float(line_rate_hz) / scale)
+            self._early = []
             self._neighbor_stale = True
 
     @property
@@ -381,9 +427,10 @@ class ClassifySink:
         """
         best: int | None = None
         best_key = (0, 0)
+        tol = -(-EARLY_HEAD_TOL_LINES // self._line_div)
         for k, rec in enumerate(self._early):
             overlap = min(rec.x1, x1) - max(rec.x0, x0) + 1
-            if overlap <= 0 or not head - EARLY_HEAD_TOL_LINES <= rec.head <= bottom:
+            if overlap <= 0 or not head - tol <= rec.head <= bottom:
                 continue
             key = (abs(rec.head - head), -overlap)
             if best is None or key < best_key:
@@ -436,7 +483,10 @@ class ClassifySink:
         owners: dict[int, list[Particle]] = {}  # 细算过的未过完矿石 → 细算出来的几颗
         cands: list[Particle] = []
         if enabled and clf is not None and valve.early_ms > 0:
-            early_lines = max(EARLY_MIN_LINES, int(valve.early_ms / 1000.0 * self.line_clock.rate))
+            early_lines = max(
+                max(1, EARLY_MIN_LINES // self._line_div),
+                int(valve.early_ms / 1000.0 * self.line_clock.rate),
+            )
             for p in pending:
                 head = int(p.extra.get("head_line", -1))
                 if head < 0 or p.height < early_lines:
@@ -915,6 +965,12 @@ class Pipeline:
         self.chunk_lines = int(self.cam_cfg.runtime_chunk_lines)
         # rolling：处理图放在滚动缓冲区里，不必每块整幅重拼；分类线程还拿着的不会被改写
         self.stitcher = ChunkStitcher(pcfg.overlap_lines, rolling=True)
+        # 降像素处理：处理图比相机出的图横竖各缩小几倍。每次 start() 时按 capture.half_res 定下来，
+        # 运行中不变；只有分选用，采样始终按原像素存。拼接、分割、分类、喷阀映射看到的都是缩小后的
+        # 图和行号，换算集中在 _to_proc / _require_background / _sync_sink 三处。
+        self._scale = 1
+        self._offset_x = int(self.cam_cfg.offset_x)
+        self._proc: tuple[CaptureSettings, Any] | None = None
 
         self._seg_lock = threading.RLock()
         self._settings: CaptureSettings = cfg.capture
@@ -987,9 +1043,81 @@ class Pipeline:
         self._timeout_fault = False
         self._error_fault = False
         self._classifier_fault = False
+        self._apply_scale(self._wanted_scale())
+
+    # ---- 降像素处理 ----
+    @property
+    def proc_scale(self) -> int:
+        """处理图比相机出的图横竖各缩小了几倍（1 = 没缩）。"""
+        return self._scale
+
+    def _wanted_scale(self) -> int:
+        """这次运行处理图该缩小几倍：分选且打开了降像素处理时是 2；做不了时告警并按原像素处理。"""
+        if self.mode != "sort" or not self._settings.half_res:
+            return 1
+        scale = HALF_RES_SCALE
+        reason: str | None = None
+        if self.chunk_lines % scale:
+            reason = f"每块行数 {self.chunk_lines} 不是 {scale} 的整数倍"
+        else:
+            try:
+                self.nozzle_map.scaled(scale, self._offset_x)
+            except ValueError as exc:
+                reason = str(exc)
+        if reason is not None:
+            log.warning(
+                "降像素处理已打开但用不了，按原像素处理",
+                extra={"camera": self.camera.id, "reason": reason},
+            )
+            return 1
+        return scale
+
+    def _apply_scale(self, scale: int) -> None:
+        """换处理图的缩小倍数（只在没有运行时调用）：拼接器、粗找缓存、缩小后的参数和背景、sink 的坐标都跟着换。"""
+        scale = int(scale)
+        if scale == self._scale:
+            return
+        self._scale = scale
+        self.stitcher = ChunkStitcher(
+            int(self.ctx.cfg.pipeline.overlap_lines) // scale, rolling=True
+        )
+        self._coarse_cache.reset()
+        with self._seg_lock:
+            self._proc = None
+        self._sync_sink()
+
+    def _sync_sink(self, expand: int | None = None) -> None:
+        """把喷头映射、面积上限、行频按当前的缩小倍数交给分选 sink。"""
+        if not isinstance(self.sink, ClassifySink):
+            return
+        s = self._scale
+        if s == 1:
+            self.sink.set_nozzle_map(self.nozzle_map, offset_x=self._offset_x, expand=expand)
+        else:
+            # 缩小后的映射表直接按处理图的列号查，offset_x 已经算在里面
+            self.sink.set_nozzle_map(
+                self.nozzle_map.scaled(s, self._offset_x), offset_x=0, expand=expand
+            )
+        self.sink.set_max_area_px(max(1, int(self._settings.max_area_px) // (s * s)))
+        self.sink.set_proc_scale(s, self.cam_cfg.line_rate_hz)
+
+    def _to_proc(self, frame: Frame) -> Frame:
+        """相机出的一块 → 处理用的一块：降像素处理时图横竖各缩小、行号跟着除，其余不变。"""
+        s = self._scale
+        if s == 1:
+            return frame
+        return Frame(
+            seq=frame.seq,
+            line_start=int(frame.line_start) // s,
+            image=shrink(frame.image, s),
+            ts=frame.ts,
+            camera_id=frame.camera_id,
+            chunks=frame.chunks,
+        )
 
     # ---- 背景 ----
     def _resolve_background(self, settings: CaptureSettings) -> None:
+        self._proc = None
         try:
             self._bg = make_background(settings, self.ctx.backgrounds.get(self.camera.id))
             self._bg_error = None
@@ -998,10 +1126,18 @@ class Pipeline:
             self._bg_error = f"{exc}（请先学习相机 {self.camera.id} 的背景，或改用固定颜色背景）"
 
     def _require_background(self) -> tuple[CaptureSettings, Any]:
+        """分割用的参数和背景。降像素处理时是换算成缩小后的那一份（算一次，参数或背景变了再重算）。"""
         with self._seg_lock:
             if self._bg is None:
                 raise BackgroundUnavailable(self._bg_error or "背景不可用")
-            return self._settings, self._bg
+            if self._scale == 1:
+                return self._settings, self._bg
+            if self._proc is None:
+                bg = self._bg
+                if isinstance(bg, ColumnBackground):
+                    bg = bg.shrunk(self._scale)
+                self._proc = (proc_settings(self._settings, self._scale), bg)
+            return self._proc
 
     def update_capture_settings(self, settings: CaptureSettings) -> None:
         """热更新分割参数（PUT /params/capture）。column 模式背景缺失时抛 :class:`BackgroundUnavailable`，旧参数保留。"""
@@ -1013,8 +1149,12 @@ class Pipeline:
             self._settings = settings
             self._bg = bg
             self._bg_error = None
+            self._proc = None
         if isinstance(self.sink, ClassifySink):
-            self.sink.set_max_area_px(settings.max_area_px)
+            # half_res 改了要到下次 start() 才换倍数；面积上限按当前倍数换算
+            self.sink.set_max_area_px(
+                max(1, int(settings.max_area_px) // (self._scale * self._scale))
+            )
 
     # ---- 热更新（sort）----
     def replace_classifier(
@@ -1048,9 +1188,19 @@ class Pipeline:
         self, nozzle_map: NozzleMap, *, offset_x: int, expand: int | None = None
     ) -> None:
         """起始/结束像素或 offset_x 变化后热更新喷头映射。"""
+        if self._scale > 1:
+            try:
+                nozzle_map.scaled(self._scale, int(offset_x))
+            except ValueError as exc:
+                # 缩小后分不开喷头：这次运行仍用旧的映射，下次 start() 会改回按原像素处理
+                log.error(
+                    "新的喷头映射在降像素处理下用不了，本次运行不更新",
+                    extra={"camera": self.camera.id, "err": str(exc)},
+                )
+                return
         self.nozzle_map = nozzle_map
-        if isinstance(self.sink, ClassifySink):
-            self.sink.set_nozzle_map(nozzle_map, offset_x=offset_x, expand=expand)
+        self._offset_x = int(offset_x)
+        self._sync_sink(expand)
 
     # ---- 生命周期 ----
     @property
@@ -1071,7 +1221,18 @@ class Pipeline:
         """
         if self._running:
             return
+        self._apply_scale(self._wanted_scale())
         self._require_background()
+        clf = self.sink.classifier if isinstance(self.sink, ClassifySink) else None
+        if clf is not None and int(getattr(clf, "proc_scale", 1)) != self._scale:
+            log.warning(
+                "模型训练时用的像素和现在处理用的不一样，识别可能变差，建议重新训练",
+                extra={
+                    "camera": self.camera.id,
+                    "model_proc_scale": int(getattr(clf, "proc_scale", 1)),
+                    "proc_scale": self._scale,
+                },
+            )
         try:
             if reset_lines:
                 self.camera.reset_line_counter()
@@ -1120,7 +1281,12 @@ class Pipeline:
             t.start()
         log.info(
             "流水线启动",
-            extra={"camera": self.camera.id, "mode": self.mode, "chunk_lines": self.chunk_lines},
+            extra={
+                "camera": self.camera.id,
+                "mode": self.mode,
+                "chunk_lines": self.chunk_lines,
+                "proc_scale": self._scale,
+            },
         )
 
     def stop(self, timeout: float = STOP_JOIN_S) -> bool:
@@ -1170,8 +1336,9 @@ class Pipeline:
             self._density = DensityRecorder(
                 self.ctx.data_dir / "density",
                 self.camera.id,
-                chunk_lines=self.chunk_lines,
-                line_rate_hz=self.cam_cfg.line_rate_hz,
+                chunk_lines=self.chunk_lines // self._scale,
+                line_rate_hz=self.cam_cfg.line_rate_hz / self._scale,
+                window_lines=WINDOW_LINES // self._scale,
                 min_free_mb=self.ctx.cfg.system.min_free_disk_mb,
             )
             self.ctx.density[self.camera.id] = self._density
@@ -1182,8 +1349,9 @@ class Pipeline:
     def _coverage(self, frame: Frame, particles: list[Particle]) -> float:
         """这一块里石头占皮带的比例（起止像素之间）。"""
         h, w = frame.image.shape[:2]
-        x0 = max(0, self.cam_cfg.start_px - self.cam_cfg.offset_x)
-        x1 = min(w, self.cam_cfg.end_px - self.cam_cfg.offset_x)
+        s = self._scale
+        x0 = max(0, (self.cam_cfg.start_px - self.cam_cfg.offset_x) // s)
+        x1 = min(w, -(-(self.cam_cfg.end_px - self.cam_cfg.offset_x) // s))
         cov = self._coarse_cache.coverage(h, x0, x1)
         if cov is None:  # 小图不走粗找：用这一块处理完的矿石面积估计
             cov = min(1.0, sum(p.area for p in particles) / max(1, h * (x1 - x0)))
@@ -1290,7 +1458,10 @@ class Pipeline:
         """前半步：拼接 + 分割 + 去重。后半步要用、而下一块会改掉的东西都在这里取好。
 
         ``arrived``：收到这一块的时刻，几块接成一块时是最早那块的（排队时间从它算起）；不给时用 ``frame.ts``。
+        降像素处理时先把这一块缩小，往后（包括返回值里的 ``frame``）都是缩小后的图和行号。
         """
+        frame = self._to_proc(frame)
+        scale = self._scale
         settings, bg = self._require_background()
         adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
 
@@ -1303,10 +1474,13 @@ class Pipeline:
             proc.append(image)
             if adapt:
                 self._coarse_cache.reset()
+            # 走不走"先粗后细"按相机原图的大小定：缩小后的图像素少了，但矿石照样只占一小部分
+            big = image.shape[0] * image.shape[1] * scale * scale >= COARSE_MIN_PIXELS
             parts = segment(
                 image,
                 bg,
                 settings,
+                coarse_scale=COARSE_SCALE if scale > 1 and big else None,
                 skip_above=used - 1 if used > 0 else None,
                 coarse_cache=self._coarse_cache,
                 origin_line=self.stitcher.y_offset,
@@ -1437,6 +1611,8 @@ class Pipeline:
             if self._warn.allow("adapt"):
                 log.warning("背景自适应失败", extra={"camera": self.camera.id, "err": str(exc)})
             return
+        if self._scale > 1:
+            return  # 降像素处理时改的是缩小后的那一份背景，只在本次运行里用，不存盘
         now = time.monotonic()
         if now - self._last_bg_save >= BG_ADAPT_SAVE_EVERY_S:
             self._last_bg_save = now
@@ -1766,6 +1942,7 @@ class Pipeline:
                 "last_latency_ms": round(self._last_latency_ms, 2),
                 "blow_enabled": self.blow_enabled,
                 "chunk_lines": self.chunk_lines,
+                "proc_scale": self._scale,
                 "coarse_cache_hits": self._coarse_cache.hits,
                 "coarse_cache_misses": self._coarse_cache.misses,
             }
@@ -1782,7 +1959,8 @@ class Pipeline:
                 d[name] = [round(vals[len(vals) // 2], 1), round(vals[-1], 1)] if vals else None
             clf = self.sink.classifier
             d["classifier_backend"] = str(getattr(clf, "backend", "")) if clf is not None else None
-            d["line_rate_est"] = round(self.sink.line_clock.rate, 1)
+            d["model_proc_scale"] = int(getattr(clf, "proc_scale", 1)) if clf is not None else None
+            d["line_rate_est"] = round(self.sink.line_clock.rate * self._scale, 1)
             d["consecutive_predict_errors"] = self.sink.consecutive_predict_errors
         if isinstance(self.sink, CaptureSink):
             d["samples"] = self.sink.count

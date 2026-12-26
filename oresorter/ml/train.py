@@ -117,6 +117,8 @@ class TrainConfig:
     seed: int = 0
     bg_color: tuple[int, int, int] = (0, 0, 255)
     bg_threshold: float = field(default=40.0)
+    proc_scale: int = 1
+    """样本小图进网络前先横竖各缩小几倍（降像素处理 ``capture.half_res`` 打开时为 2，与分选时一致）。"""
 
     @classmethod
     def from_ml_config(
@@ -163,6 +165,8 @@ class TrainConfig:
                 problems.append(f"image_size={self.image_size} 不在 {list(ALLOWED_IMAGE_SIZES)}")
         elif not (8 <= size <= 1024):
             problems.append(f"image_size={self.image_size} 超出范围 8~1024")
+        if int(self.proc_scale) not in (1, 2):
+            problems.append(f"proc_scale={self.proc_scale} 只能是 1 或 2")
         if int(self.min_samples_per_class) < 1:
             problems.append("min_samples_per_class 必须 ≥ 1")
         if not (float(self.max_train_minutes) > 0):
@@ -246,6 +250,7 @@ def _make_loaders(
         seed=cfg.seed,
         bg_color=cfg.bg_color,
         bg_threshold=cfg.bg_threshold,
+        proc_scale=cfg.proc_scale,
     )
     val_ds = SampleDataset(
         val_items,
@@ -253,6 +258,7 @@ def _make_loaders(
         train=False,
         bg_color=cfg.bg_color,
         bg_threshold=cfg.bg_threshold,
+        proc_scale=cfg.proc_scale,
     )
     sampler = make_weighted_sampler(train_ds.labels, seed=cfg.seed)
     pin = device.type == "cuda"
@@ -731,6 +737,7 @@ def _run_in_dir(
             "device": str(device),
             "backbone": cfg.backbone,
             "image_size": cfg.image_size,
+            "proc_scale": cfg.proc_scale,
             "pretrained": cfg.pretrained,
             "max_epochs": max_epochs,
             "budget_min": cfg.max_train_minutes,
@@ -758,6 +765,7 @@ def _run_in_dir(
             "backbone": cfg.backbone,
             "classes": class_list,
             "image_size": cfg.image_size,
+            "proc_scale": int(cfg.proc_scale),
             "algo": models.algo_name(cfg.backbone),
             "trained_at": _now_iso(),
             "sample_counts": sample_counts,
@@ -890,6 +898,7 @@ def _merge_meta(
             "trained_at": _now_iso(),
             "algo": models.algo_name(cfg.backbone),
             "image_size": int(cfg.image_size),
+            "proc_scale": int(cfg.proc_scale),
             "classes": list(class_list),
             "sample_counts": counts,
             "sample_fingerprints": dict(fingerprints) if fingerprints is not None else None,
@@ -1136,6 +1145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             class_names = list(app_cfg.system.class_names)
             overrides["bg_color"] = tuple(int(c) for c in app_cfg.capture.bg_color)
             overrides["bg_threshold"] = float(app_cfg.capture.bg_threshold)
+            overrides["proc_scale"] = 2 if app_cfg.capture.half_res else 1
             cfg = TrainConfig.from_ml_config(app_cfg.ml, strict_image_size=strict_size, **overrides)
         else:
             cfg = TrainConfig.from_ml_config(MlConfig(), strict_image_size=strict_size, **overrides)

@@ -72,7 +72,8 @@ def _load_checkpoint_for_meta(path: Path) -> Any:
 def read_model_meta(model_dir: Path) -> dict[str, Any]:
     """读取模型元信息：优先 ``train/best.pt`` 里的 meta，缺的字段再用 ``meta.json`` 补。
 
-    返回至少含 ``classes``（非空列表）与 ``image_size``（int），有则带 ``backbone`` / ``algo``。
+    返回至少含 ``classes``（非空列表）、``image_size``（int）与 ``proc_scale``（int，没有记录的老模型为 1），
+    有则带 ``backbone`` / ``algo``。
     两处都拿不到 → :class:`ClassifierUnavailable`。
     读 best.pt 走 mmap，只触碰 pickle 头与 meta，不把整份 state_dict 读进内存。
     """
@@ -89,7 +90,7 @@ def read_model_meta(model_dir: Path) -> dict[str, Any]:
             log.warning(
                 "读取 best.pt meta 失败，回退 meta.json", extra={"path": str(ckpt), "err": str(exc)}
             )
-    if not meta.get("classes") or not meta.get("image_size"):
+    if not meta.get("classes") or not meta.get("image_size") or "proc_scale" not in meta:
         try:
             mj = read_json(model_dir / META_FILE, default=None)
         except ValueError as exc:
@@ -101,6 +102,8 @@ def read_model_meta(model_dir: Path) -> dict[str, Any]:
             for key in ("classes", "image_size"):
                 if not meta.get(key) and mj.get(key):
                     meta[key] = mj[key]
+            if "proc_scale" not in meta and mj.get("proc_scale"):
+                meta["proc_scale"] = mj["proc_scale"]
             algo = mj.get("algo")
             if "backbone" not in meta and isinstance(algo, str) and algo.startswith("cnn-"):
                 meta["backbone"] = algo[len("cnn-") :]
@@ -116,6 +119,11 @@ def read_model_meta(model_dir: Path) -> dict[str, Any]:
         raise ClassifierUnavailable(f"模型目录 {model_dir} 缺少有效 image_size（得到 {size!r}）")
     meta["classes"] = list(classes)
     meta["image_size"] = int(size)
+    # 训练时小图先缩小了几倍（降像素处理）；老模型没有这一项，就是原像素
+    scale = meta.get("proc_scale")
+    meta["proc_scale"] = (
+        scale if isinstance(scale, int) and not isinstance(scale, bool) and scale >= 1 else 1
+    )
     return meta
 
 
@@ -157,6 +165,7 @@ class Classifier(ABC):
         self._lock = threading.RLock()
         self._classes: list[str] = []
         self._image_size: int = 0
+        self._proc_scale: int = 1
         self._model_dir: Path | None = None
         self._loaded = False
 
@@ -237,6 +246,11 @@ class Classifier(ABC):
         return self._image_size
 
     @property
+    def proc_scale(self) -> int:
+        """模型是按缩小几倍的小图训练的（1 = 原像素，2 = 降像素处理）。"""
+        return self._proc_scale
+
+    @property
     def num_classes(self) -> int:
         return len(self._classes)
 
@@ -262,6 +276,7 @@ class Classifier(ABC):
         self._model_dir = Path(model_dir)
         self._classes = list(meta["classes"])
         self._image_size = int(meta["image_size"])
+        self._proc_scale = int(meta.get("proc_scale") or 1)
         self._loaded = True
 
     def _require_loaded(self) -> None:

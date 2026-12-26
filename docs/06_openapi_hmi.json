@@ -2294,6 +2294,12 @@
             "description": "从模型包导入的模型的来源信息；本机训练的为 null",
             "title": "Origin"
           },
+          "proc_scale": {
+            "default": 1,
+            "description": "按缩小几倍的图训练的：1 = 原像素，2 = 降像素处理",
+            "title": "Proc Scale",
+            "type": "integer"
+          },
           "trained_at": {
             "anyOf": [
               {

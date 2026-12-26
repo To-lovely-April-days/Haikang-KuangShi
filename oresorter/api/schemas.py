@@ -442,6 +442,7 @@ class ModelOut(_Out):
     deployed: bool = False
     algo: str | None = None
     image_size: int | None = None
+    proc_scale: int = Field(1, description="按缩小几倍的图训练的：1 = 原像素，2 = 降像素处理")
     classes: list[ModelClassOut] = Field(default_factory=list)
     metrics_summary: dict[str, Any] | None = None
     needs_retrain: bool = Field(False, description="已训练且训练后样本有改动，需要重新训练")

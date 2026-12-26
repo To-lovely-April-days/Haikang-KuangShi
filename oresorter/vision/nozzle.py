@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import operator
 from bisect import bisect_right
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from oresorter.log import get_logger
@@ -133,6 +134,38 @@ class NozzleMap:
             camera_index=camera_index,
             reverse=cfg.nozzle_reverse,
         )
+
+    def scaled(self, factor: int, offset_x: int = 0) -> NozzleMap:
+        """换成"图像横向缩小 ``factor`` 倍之后"的坐标（降像素处理 ``capture.half_res`` 用）。
+
+        返回的映射表按 **缩小后图像的列号** 查（不再加 ``offset_x``）：缩小图第 ``c`` 列对应传感器的
+        ``offset_x + c·factor`` 起的 ``factor`` 个像素，每个喷头的分界取最近的那一列，误差不超过半列。
+        喷头数、方向、全局编号不变。``factor == 1`` 且 ``offset_x == 0`` 时返回自己。
+
+        Raises:
+            ValueError: ``factor < 1``，或缩小后有喷头分不到 1 个像素。
+        """
+        factor = _as_int(factor, "factor")
+        offset_x = _as_int(offset_x, "offset_x")
+        if factor < 1:
+            raise ValueError(f"缩小倍数必须 ≥ 1，收到 {factor}")
+        if factor == 1 and offset_x == 0:
+            return self
+        bounds = [(b - offset_x + factor // 2) // factor for b in self._bounds]
+        if any(b1 <= b0 for b0, b1 in pairwise(bounds)):
+            raise ValueError(
+                f"缩小 {factor} 倍后有喷头分不到 1 个像素"
+                f"（有效像素 {self._end_px - self._start_px}，喷头 {self._n} 个）"
+            )
+        out = object.__new__(NozzleMap)
+        out._start_px = bounds[0]
+        out._end_px = bounds[-1]
+        out._n = self._n
+        out._camera_index = self._camera_index
+        out._q, out._r = divmod(bounds[-1] - bounds[0], self._n)
+        out._bounds = bounds
+        out._reverse = self._reverse
+        return out
 
     # ------------------------------------------------------------------ 属性
     @property
@@ -275,16 +308,14 @@ class NozzleMap:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, NozzleMap):
             return NotImplemented
-        return (self._start_px, self._end_px, self._n, self._camera_index, self._reverse) == (
-            other._start_px,
-            other._end_px,
-            other._n,
+        return (self._bounds, self._camera_index, self._reverse) == (
+            other._bounds,
             other._camera_index,
             other._reverse,
         )
 
     def __hash__(self) -> int:
-        return hash((self._start_px, self._end_px, self._n, self._camera_index, self._reverse))
+        return hash((tuple(self._bounds), self._camera_index, self._reverse))
 
     def __repr__(self) -> str:
         return (

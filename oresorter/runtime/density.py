@@ -210,6 +210,7 @@ class DensityRecorder:
         root: 存放目录（不存在则创建）。
         camera_id: 相机编号。
         chunk_lines / line_rate_hz: 每块行数与行频，用来算"每块画面有多少时间可用"。
+        window_lines: 占用率按最近多少行平均、存下来的画面多高（降像素处理时行数减半，传一半）。
         min_free_mb: 磁盘剩余低于它时不再写文件（汇总仍在内存里更新）。
     """
 
@@ -220,6 +221,7 @@ class DensityRecorder:
         *,
         chunk_lines: int,
         line_rate_hz: float,
+        window_lines: int = WINDOW_LINES,
         min_free_mb: float = 0.0,
         tick_s: float = 1.0,
         image_every_s: float = IMAGE_EVERY_S,
@@ -227,6 +229,7 @@ class DensityRecorder:
         self.root = ensure_dir(root)
         self.camera_id = int(camera_id)
         self.period_s = chunk_lines / max(1.0, float(line_rate_hz))
+        self.window_lines = max(1, int(window_lines))
         self.min_free_mb = float(min_free_mb)
         self.tick_s = float(tick_s)
         self.image_every_s = float(image_every_s)
@@ -239,7 +242,7 @@ class DensityRecorder:
         # 处理线程写、后台线程取
         self._samples: deque[ChunkSample] = deque(maxlen=8192)
         self._recent: deque[tuple[Frame, float]] = deque(
-            maxlen=max(1, WINDOW_LINES // max(1, int(chunk_lines)))
+            maxlen=max(1, self.window_lines // max(1, int(chunk_lines)))
         )
         self._best_lock = threading.Lock()
         self._best: tuple[float, tuple[Frame, ...]] | None = None
@@ -387,8 +390,8 @@ class DensityRecorder:
         full = len(self._images) >= IMAGES_PER_RUN
         if full and occ <= min(self._images)[0]:
             return
-        # 合并处理过的块比平时高：只留最后 WINDOW_LINES 行，图的大小和平时一样
-        image = np.concatenate([f.image for f in frames], axis=0)[-WINDOW_LINES:]
+        # 合并处理过的块比平时高：只留最后 window_lines 行，图的大小和平时一样
+        image = np.concatenate([f.image for f in frames], axis=0)[-self.window_lines :]
         ok, buf = cv2.imencode(
             ".jpg",
             cv2.cvtColor(image, cv2.COLOR_RGB2BGR),

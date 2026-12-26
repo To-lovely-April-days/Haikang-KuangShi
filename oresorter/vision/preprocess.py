@@ -2,6 +2,9 @@
 
 步骤：RGBA 小图 → 背景像素置黑 → 按长边补成正方形 → 缩放到 ``image_size`` → RGB [0,1] → ImageNet 归一化 → ``float32 CHW``。
 训练增广（翻转/旋转/缩放、±10% 亮度对比度）必须在调用 ``to_tensor`` **之前** 对 RGBA 做；禁止色相/饱和度抖动。
+
+降像素处理（``capture.half_res``）时多一步 :func:`shrink`，在以上步骤之前：分选时对整块图做（小图直接从缩小后的图上切），
+训练时对每张样本小图做（样本库里存的始终是原像素）。模型是按哪种图训练的记在模型信息的 ``proc_scale`` 里。
 """
 
 from __future__ import annotations
@@ -15,6 +18,39 @@ IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], np.float32)
 BG_FILL = 0  # 背景与补边填充值（归一化前的 0~255 灰度）
 MASK_THRESHOLD = 128  # alpha ≥ 此值视为前景
+
+
+def shrink(image: np.ndarray, factor: int) -> np.ndarray:
+    """把图横竖各缩小 ``factor`` 倍（每 ``factor × factor`` 个像素取平均）。``factor == 1`` 原样返回。
+
+    "降像素处理"（``capture.half_res``）用：分选时整块图进来先过它，训练时每张样本小图也先过它，
+    两边看到的是同一种图。RGB / RGBA 都可以（alpha 也取平均，之后 ``apply_mask`` 照常按 128 分前景）。
+    宽、高不是 ``factor`` 的整数倍时，右边、下边按边缘像素补齐（alpha 补 0）再缩。
+    """
+    factor = int(factor)
+    if factor < 1:
+        raise ValueError(f"缩小倍数必须 ≥ 1，得到 {factor}")
+    if factor == 1:
+        return image
+    if image.ndim != 3 or image.shape[2] not in (3, 4):
+        raise ValueError(f"期望 (h, w, 3|4) 图像，得到 {image.shape}")
+    h, w = image.shape[:2]
+    if h == 0 or w == 0:
+        raise ValueError("空图像")
+    pad_h, pad_w = -h % factor, -w % factor
+    if pad_h or pad_w:
+        image = np.pad(image, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+        if image.shape[2] == 4:
+            if pad_h:
+                image[h:, :, 3] = 0
+            if pad_w:
+                image[:, w:, 3] = 0
+    image = np.ascontiguousarray(image)
+    return cv2.resize(
+        image,
+        (image.shape[1] // factor, image.shape[0] // factor),
+        interpolation=cv2.INTER_AREA,
+    )
 
 
 def apply_mask(crop_rgba: np.ndarray, fill: int = BG_FILL) -> np.ndarray:

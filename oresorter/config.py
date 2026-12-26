@@ -218,6 +218,11 @@ class CaptureSettings(StrictModel):
     split_concave: bool = Field(
         False, description="按轮廓凹口切开重叠的矿石（拆粘连切不开时再试；两者可同时开）"
     )
+    half_res: bool = Field(
+        False,
+        description="降像素处理：分选时把图横竖各缩一半再找矿石、识别（快约一倍）；"
+        "停止后再开始才生效，打开后要重新训练模型（样本不用重采）",
+    )
     bg_learn_frames: int = Field(20, ge=1, le=1000, description="学习背景用的空皮带帧数")
     bg_adapt_rate: float = Field(
         0.0, ge=0, le=0.1, description="运行时逐列背景缓慢自适应速率（EMA，仅无颗粒的列）；0 = 关闭"

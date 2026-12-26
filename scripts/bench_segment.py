@@ -22,6 +22,9 @@
 比第 1 种慢得多，说明几条线互相拖累严重，把找石头改写成 C++（或把界面拆成另一个程序）收益大；
 差不多，则改写只能省下"Python 自己"那一部分。
 
+量降像素处理（采集设置里的开关）能快多少：分别加 ``--half off`` 和 ``--half on`` 各跑一遍，比"有石头的块"那几行。
+画面要用原像素时存下的（宽度等于相机宽度）；开着降像素分选时存下的画面是缩小过的，脚本不会选它。
+
 没有现场设置 / 背景 / 画面的机器上也能跑（``--images`` 指定图片目录，背景按图片的底色估），
 那时的数字只说明脚本能跑通。
 """
@@ -53,14 +56,14 @@ if str(ROOT) not in sys.path:
 from oresorter.camera.base import Frame
 from oresorter.config import AppConfig, CaptureSettings, ConfigService, load
 from oresorter.fsutil import read_json
-from oresorter.runtime.pipeline import _prep_pool
+from oresorter.runtime.pipeline import HALF_RES_SCALE, _prep_pool, proc_settings
 from oresorter.vision import segment as sg
 from oresorter.vision.background import (
     ColumnBackground,
     background_path,
     make_background,
 )
-from oresorter.vision.preprocess import to_tensor, to_tensor_batch
+from oresorter.vision.preprocess import shrink, to_tensor, to_tensor_batch
 from oresorter.vision.stitch import ChunkStitcher
 
 OCC = re.compile(r"_occ(\d{3})_\d{4}\.jpg$")
@@ -157,7 +160,15 @@ class Replay:
         chunk: int,
         overlap: int,
         rate: float,
+        scale: int = 1,
     ) -> None:
+        # scale > 1：降像素处理，和 Pipeline 一样每块先缩小，参数、背景、重叠行数换成缩小后的
+        self.scale = int(scale)
+        if self.scale > 1:
+            settings = proc_settings(settings, self.scale)
+            if isinstance(bg, ColumnBackground):
+                bg = bg.shrunk(self.scale)
+            overlap //= self.scale
         self.belt, self.settings, self.bg = belt, settings, bg
         self.chunk, self.overlap, self.rate = chunk, overlap, rate
         self.adapt = isinstance(bg, ColumnBackground) and settings.bg_adapt_rate > 0
@@ -180,23 +191,22 @@ class Replay:
                 left = arrive - time.perf_counter()
                 if left > 0:
                     time.sleep(left)
-            frame = Frame(
-                seq=k,
-                line_start=k * self.chunk,
-                image=self.belt[k * self.chunk : (k + 1) * self.chunk],
-                ts=0.0,
-                camera_id=1,
-            )
+            raw = self.belt[k * self.chunk : (k + 1) * self.chunk]
+            scale = self.scale
 
-            def seg(image: np.ndarray, st: ChunkStitcher = st) -> list[sg.Particle]:
+            def seg(
+                image: np.ndarray, st: ChunkStitcher = st, scale: int = scale
+            ) -> list[sg.Particle]:
                 # 与 Pipeline._segment_frame 里的调用一致
                 used = st.overlap_used
                 if self.adapt:
                     cache.reset()
+                big = image.shape[0] * image.shape[1] * scale * scale >= sg.COARSE_MIN_PIXELS
                 parts = sg.segment(
                     image,
                     self.bg,
                     self.settings,
+                    coarse_scale=sg.COARSE_SCALE if scale > 1 and big else None,
                     skip_above=used - 1 if used > 0 else None,
                     coarse_cache=cache,
                     origin_line=st.y_offset,
@@ -209,6 +219,14 @@ class Replay:
                 return parts
 
             start = time.perf_counter()
+            # 缩小这一步也算在找石头的时间里（分选程序里它就在这一步的开头）
+            frame = Frame(
+                seq=k,
+                line_start=k * self.chunk // scale,
+                image=shrink(raw, scale),
+                ts=0.0,
+                camera_id=1,
+            )
             parts = st.process(frame, seg)
             ms = (time.perf_counter() - start) * 1e3
             wait = max(start - arrive, 0.0) * 1e3 if paced else 0.0
@@ -333,6 +351,11 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=20.0, help="每种情况跑多久，默认 20 秒")
     ap.add_argument("--chunk", type=int, help="每块多少行，默认用现场设置")
     ap.add_argument("--size", type=int, help="模型输入边长，默认用现场设置")
+    ap.add_argument(
+        "--half",
+        choices=("on", "off"),
+        help="降像素处理：on / off；不给则按现场设置（采集设置里的开关）",
+    )
     args = ap.parse_args()
 
     cfg_path = find_config(args.config)
@@ -352,7 +375,9 @@ def main() -> int:
     images = [im for _, im in named]
     settings, bg, bg_note = site_background(cfg, args.camera, images)
     belt = build_belt(images, chunk)
-    rp = Replay(belt, settings, bg, chunk=chunk, overlap=overlap, rate=rate)
+    half = settings.half_res if args.half is None else args.half == "on"
+    scale = HALF_RES_SCALE if half and chunk % HALF_RES_SCALE == 0 else 1
+    rp = Replay(belt, settings, bg, chunk=chunk, overlap=overlap, rate=rate, scale=scale)
 
     print(
         f"机器：{platform.machine()}，{os.cpu_count()} 核；OpenCV {cv2.__version__}，线程数 {cv2.getNumThreads()}"
@@ -369,7 +394,7 @@ def main() -> int:
         f"设置：每块 {chunk} 行（{chunk / rate * 1e3:.1f} ms 一块），重叠 {overlap} 行，行频 {rate:.0f}；"
         f"阈值 {settings.bg_threshold:g}，最小面积 {settings.min_area_px}，"
         f"拆分粘连 {'开' if settings.split_touching else '关'}，按凹口切 {'开' if settings.split_concave else '关'}，"
-        f"背景自适应 {'开' if rp.adapt else '关'}"
+        f"背景自适应 {'开' if rp.adapt else '关'}，降像素处理 {'开' if scale > 1 else '关'}"
     )
     print(f"背景：{bg_note}")
     print(f"画面：{len(named)} 张，来自 {folder}")

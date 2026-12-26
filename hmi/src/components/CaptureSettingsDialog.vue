@@ -2,7 +2,7 @@
 // 采集设置弹窗：分割背景（取背景色 / 学习背景）+ 分割参数 + 预览。参数先改草稿，预览满意再保存。
 import { computed, reactive, ref } from "vue";
 import { get, post } from "../api";
-import { S, busy, refreshBackgrounds, saveParams } from "../store";
+import { S, busy, currentModel, refreshBackgrounds, saveParams } from "../store";
 import { confirm, run, toast, toastWarnings } from "../ui";
 import NumField from "./NumField.vue";
 
@@ -13,6 +13,9 @@ const draft = reactive<any>(JSON.parse(JSON.stringify(S.params.capture)));
 const L = computed(() => S.params?.limits?.capture ?? {});
 const lim = (k: string, d: [number, number]): [number, number] => L.value[k] ?? d;
 const dirty = computed(() => JSON.stringify(draft) !== JSON.stringify(S.params.capture));
+// 降像素处理：当前调用的模型是按哪种图训练的，和这里的设置不一样就提示重新训练
+const modelScale = computed(() => (currentModel.value?.trained_at ? (currentModel.value.proc_scale ?? 1) : null));
+const scaleMismatch = computed(() => modelScale.value != null && modelScale.value !== (draft.half_res ? 2 : 1));
 
 const bg = ref<any>(S.backgrounds[props.cameraId] ?? null);
 async function loadBg() {
@@ -195,7 +198,9 @@ const fmtTime = (iso?: string | null) => (iso ? iso.slice(5, 16).replace("T", " 
             <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.split_touching" type="checkbox" class="check" /> 拆分粘连的矿石</label>
             <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.split_concave" type="checkbox" class="check" /> 切开重叠的矿石</label>
           </div>
-          <p class="hint" style="margin: 4px 0 0; font-size: 13px">矿石边缘被吃掉 → 阈值调小；皮带脏点被框出 → 阈值或最小面积调大。改完先预览，满意再保存。</p>
+          <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px"><input v-model="draft.half_res" type="checkbox" class="check" /> <span style="white-space: nowrap">降像素处理</span> <small class="hint" style="font-size: 13px">图缩一半再处理，分选快约一倍；下次开始运行时生效</small></label>
+          <p v-if="scaleMismatch" class="hint" style="margin: 4px 0 0; font-size: 13px; color: #8c1d14">当前调用的模型是按{{ modelScale === 2 ? "降像素" : "原像素" }}训练的，和这里不一样，识别可能变差。请重新训练再调用，样本不用重采。</p>
+          <p v-else class="hint" style="margin: 4px 0 0; font-size: 13px">矿石边缘被吃掉 → 阈值调小；皮带脏点被框出 → 阈值或最小面积调大。改完先预览，满意再保存。</p>
         </section>
       </div>
     </div>

@@ -164,6 +164,7 @@ def run(args: Any) -> int:
         return 2
 
     try:
+        overrides["proc_scale"] = 2 if cfg.capture.half_res else 1
         train_cfg = TrainConfig.from_ml_config(cfg.ml, **overrides)
     except (TrainError, ValueError, TypeError) as exc:
         log.error("训练参数无效", extra={"overrides": overrides, "err": str(exc)})

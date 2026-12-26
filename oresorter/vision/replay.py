@@ -385,7 +385,11 @@ def classify_particles(particles: Sequence[Particle], classifier: Any) -> None:
     """用分类器给每颗颗粒打 ``extra["cls_name"]`` / ``extra["conf"]``，并置 ``extra["cls"]`` 为 ``"A 0.97"`` 供 ``draw_overlay`` 显示。"""
     if not particles:
         return
-    x = preprocess.to_tensor_batch([p.crop_rgba for p in particles], int(classifier.image_size))
+    # 回放按原像素找矿石；模型若是按降像素训练的，小图先缩成它训练时看到的样子
+    scale = int(getattr(classifier, "proc_scale", 1))
+    x = preprocess.to_tensor_batch(
+        [preprocess.shrink(p.crop_rgba, scale) for p in particles], int(classifier.image_size)
+    )
     probs, classes = classifier.predict(x)
     idx = np.argmax(probs, axis=1)
     for i, p in enumerate(particles):

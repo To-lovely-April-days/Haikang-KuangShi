@@ -136,6 +136,7 @@ def export_bundle(
             "trained_at": meta.trained_at,
             "algo": meta.algo,
             "image_size": meta.image_size,
+            "proc_scale": meta.proc_scale,
             "classes": list(meta.classes),
             "metrics_summary": meta.metrics_summary,
         },

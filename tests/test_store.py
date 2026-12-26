@@ -134,6 +134,7 @@ def test_list_returns_all_ids_with_placeholders(store: ModelStore):
         "deployed",
         "algo",
         "image_size",
+        "proc_scale",
         "classes",
         "metrics_summary",
         "needs_retrain",

@@ -350,6 +350,26 @@ class ColumnBackground:
         self._set_rgb(rgb)
         return n
 
+    def shrunk(self, factor: int) -> ColumnBackground:
+        """横向每 ``factor`` 列取平均得到的新背景（降像素处理用；与 ``preprocess.shrink`` 对图像的做法一致，
+        列数不是整数倍时最后一列按边缘补齐）。``factor == 1`` 时返回自己。"""
+        self._require_ready()
+        assert self._rgb is not None
+        factor = int(factor)
+        if factor < 1:
+            raise ValueError(f"缩小倍数必须 ≥ 1，得到 {factor}")
+        if factor == 1:
+            return self
+        rgb = self._rgb
+        pad = -rgb.shape[0] % factor
+        if pad:
+            rgb = np.concatenate([rgb, np.repeat(rgb[-1:], pad, axis=0)], axis=0)
+        out = ColumnBackground()
+        out._set_rgb(rgb.reshape(-1, factor, 3).mean(axis=1))
+        out._learned_at = self._learned_at
+        out._frames_used = self._frames_used
+        return out
+
     # ---- 持久化 ----
     def save(self, path: str | Path) -> None:
         """原子保存为 npz（``version/width/learned_at/frames_used/rgb/lab``）。"""

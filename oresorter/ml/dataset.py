@@ -255,7 +255,8 @@ class SampleDataset(Dataset):
 
     - ``train=True`` 时做增广，随机源为 ``default_rng([seed, epoch, index])``，
       调用 ``set_epoch(e)`` 后每个 epoch 的增广不同且可复现（多 worker 下同样成立）；
-    - 张量只通过 ``preprocess.to_tensor`` 得到。
+    - 张量只通过 ``preprocess.to_tensor`` 得到；``proc_scale > 1`` 时每张小图先 ``preprocess.shrink``
+      （降像素处理，与分选时一致）。
     """
 
     def __init__(
@@ -267,9 +268,13 @@ class SampleDataset(Dataset):
         seed: int = 0,
         bg_color: Sequence[int] = (0, 0, 255),
         bg_threshold: float = 40.0,
+        proc_scale: int = 1,
     ):
         if image_size < 8:
             raise ValueError(f"image_size 过小: {image_size}")
+        if int(proc_scale) < 1:
+            raise ValueError(f"proc_scale 必须 ≥ 1，得到 {proc_scale}")
+        self.proc_scale = int(proc_scale)
         self.items: list[Item] = [(Path(p), int(y)) for p, y in items]
         self.image_size = int(image_size)
         self.train = bool(train)
@@ -292,6 +297,8 @@ class SampleDataset(Dataset):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
         path, label = self.items[index]
         rgba = load_rgba(path, self.bg_color, self.bg_threshold)
+        # 降像素处理：样本库存的是原像素，先缩成分选时看到的样子，再增广
+        rgba = preprocess.shrink(rgba, self.proc_scale)
         if self.train:
             rng = np.random.default_rng([self.seed, self.epoch, int(index)])
             rgba = augment(rgba, rng)
