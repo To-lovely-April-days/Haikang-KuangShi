@@ -53,5 +53,5 @@ python -m oresorter.cli replay --images /path/to/frames     # 回放大图走一
 
 - 海康 MVS SDK 安装在 `/opt/MVS`，Python 封装在 `/opt/MVS/Samples/aarch64/Python/MvImport`；运行前需要 `export MVCAM_COMMON_RUNENV=/opt/MVS/lib` 与 `LD_LIBRARY_PATH` 追加 `/opt/MVS/lib/aarch64`。
 - 相机走 5G 网口直连（MTU 9000，静态 IP），HMI 走 1G 网口经工业交换机；下位机走 USB 转 RS422 串口（`/dev/ttyUSB0`，921600 bps）。
-- 运行前 `sudo nvpmodel -m 0 && sudo jetson_clocks` 锁频；`trtexec` 在 `/usr/src/tensorrt/bin/`。
+- 运行前 `sudo bash deploy/tune_jetson.sh`：切到本机最高功率档（Orin Nano Super 上是 `nvpmodel -m 2` = MAXN_SUPER，`-m 0` 是 15W）再 `jetson_clocks` 锁频。**顺序不能反**：单独切档会把锁频冲掉，反而更慢。`trtexec` 在 `/usr/src/tensorrt/bin/`。
 - TensorRT 引擎文件（`model.plan`）绑定设备与 TensorRT 版本，必须在算力盒上生成，不要提交到仓库。
