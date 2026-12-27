@@ -265,6 +265,12 @@ class MlConfig(StrictModel):
         True,
         description="true：学满 max_epochs 轮、用最后一轮的模型；false：旧做法，取验证最好的一轮并早停",
     )
+    consistency_weight: float = Field(
+        10.0,
+        ge=0,
+        le=100,
+        description="换摆法分数要一样：每批图再随机转向 / 翻面送一次，两次概率之差的平方和乘这个数加进损失；0 = 关",
+    )
     val_ratio: float = Field(0.2, gt=0, lt=1)
     num_workers: int = Field(0, ge=0, le=16)
     device: Literal["auto", "cpu", "cuda", "mps"] = "auto"

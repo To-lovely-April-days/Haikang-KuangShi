@@ -89,6 +89,7 @@ ml:                        # 固定训练配方（docs/01 §6.2）
   batch_size: 32
   patience: 5              # 只在 use_last_epoch: false 时起作用
   use_last_epoch: true     # true：学满 max_epochs 轮、用最后一轮；false：旧做法，取验证最好的一轮、连续 patience 轮不升就停
+  consistency_weight: 10   # 0~100。训练时每批图再随机转个方向 / 翻个面送一次，要求两次分数一样；0 = 关。只影响训练
   val_ratio: 0.2
   num_workers: 0
   device: auto             # auto | cpu | cuda | mps

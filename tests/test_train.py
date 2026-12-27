@@ -370,6 +370,111 @@ def test_cancel_before_first_epoch_keeps_old_artifacts(tmp_path):
 # --------------------------------------------------------------------------------------
 
 
+def test_other_view_covers_the_seven_other_poses():
+    """7 种摆法两两不同、都不是原样，且与 numpy 的旋转 / 翻转一致；越界和非方图拒绝。"""
+    x = torch.arange(2 * 3 * 4 * 4, dtype=torch.float32).reshape(2, 3, 4, 4)
+    seen = [x.numpy().tobytes()]
+    for t in range(1, T.OTHER_VIEWS + 1):
+        got = T.other_view(x, t).numpy()
+        want = np.rot90(x.numpy(), t % 4, axes=(2, 3))
+        if t >= 4:
+            want = want[:, :, :, ::-1]
+        assert np.array_equal(got, want), t
+        assert got.shape == tuple(x.shape)
+        assert got.tobytes() not in seen, t
+        seen.append(got.tobytes())
+    for bad in (0, T.OTHER_VIEWS + 1):
+        with pytest.raises(ValueError):
+            T.other_view(x, bad)
+    with pytest.raises(ValueError):
+        T.other_view(torch.zeros(2, 3, 4, 6), 1)
+
+
+def test_train_one_epoch_consistency_term():
+    """开了"换摆法分数要一样"：每批多送一份换了摆法的图（批量翻倍），损失里多一项；关了与原来一样。"""
+
+    class Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(3 * 4 * 4, 2)
+            self.batches: list[int] = []
+
+        def forward(self, x):
+            self.batches.append(int(x.shape[0]))
+            return self.fc(x.flatten(1))
+
+    gen = torch.Generator().manual_seed(0)
+    xs = torch.rand(6, 3, 4, 4, generator=gen)
+    ys = torch.tensor([0, 1, 0, 1, 0, 1])
+    loader = [(xs[:3], ys[:3]), (xs[3:], ys[3:])]
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+
+    def one_epoch(weight: float, seed: int = 0) -> tuple[float, list[int], torch.Tensor]:
+        torch.manual_seed(1)
+        net = Net()
+        opt = torch.optim.SGD(net.parameters(), lr=0.1)
+        loss = T._train_one_epoch(
+            net,
+            loader,
+            torch.nn.CrossEntropyLoss(),
+            opt,
+            torch.device("cpu"),
+            scaler,
+            False,
+            None,
+            consistency_weight=weight,
+            view_rng=np.random.default_rng(seed),
+        )
+        return loss, net.batches, net.fc.weight.detach().clone()
+
+    off_loss, off_batches, off_w = one_epoch(0.0)
+    on_loss, on_batches, on_w = one_epoch(10.0)
+    assert off_batches == [3, 3] and on_batches == [6, 6]
+    assert np.isfinite(on_loss) and on_loss != off_loss
+    assert not torch.equal(on_w, off_w)
+    # 同一个随机源结果可复现
+    again_loss, _, again_w = one_epoch(10.0)
+    assert again_loss == on_loss and torch.equal(again_w, on_w)
+
+    # 网络本身对摆法不敏感（只看整张图的平均）时，一致性那一项为 0：权重再大损失也一样
+    class Flat(Net):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(3, 2)
+
+        def forward(self, x):
+            self.batches.append(int(x.shape[0]))
+            return self.fc(x.mean(dim=(2, 3)))
+
+    def flat_loss(weight: float) -> float:
+        torch.manual_seed(1)
+        net = Flat()
+        opt = torch.optim.SGD(net.parameters(), lr=0.0)
+        return T._train_one_epoch(
+            net,
+            loader,
+            torch.nn.CrossEntropyLoss(),
+            opt,
+            torch.device("cpu"),
+            scaler,
+            False,
+            None,
+            consistency_weight=weight,
+            view_rng=np.random.default_rng(0),
+        )
+
+    assert flat_loss(1.0) == pytest.approx(flat_loss(100.0), abs=1e-5)
+
+
+def test_consistency_weight_range_and_default():
+    assert TrainConfig().consistency_weight == 10.0
+    small_cfg(consistency_weight=0.0)
+    small_cfg(consistency_weight=100.0)
+    for bad in (-0.1, 100.1):
+        with pytest.raises(T.TrainError):
+            small_cfg(consistency_weight=bad)
+
+
 @pytest.mark.filterwarnings("ignore:Detected call of `lr_scheduler.step\\(\\)`:UserWarning")
 def test_default_runs_all_epochs_and_uses_last(tmp_path, monkeypatch):
     """默认做法：验证成绩一路变差也学满 ``max_epochs`` 轮，不提前停；用的是最后一轮，每轮都落盘。

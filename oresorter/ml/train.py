@@ -112,6 +112,10 @@ class TrainConfig:
 
     旧做法在现场样本上十几轮就停、取到第 9 轮：验证集只有两三百颗，各轮分数的起伏比真实差别大，
     "最好的一轮"多半是碰巧；那时学习率还高，模型没收敛，同一张图换个摆法分数差得更多。"""
+    consistency_weight: float = 10.0
+    """换摆法分数要一样：每批图再随机转个方向 / 翻个面送一次，两次给出的各类概率之差的平方和乘这个数
+    加进损失。0 = 关。只在全网微调的阶段加（只训分类头的前几轮不加）。只影响训练，分选时不多花时间。
+    见 :func:`_train_one_epoch`。"""
     val_ratio: float = 0.2
     num_workers: int = 0
     device: str = "auto"
@@ -185,6 +189,8 @@ class TrainConfig:
             problems.append(f"batch_size={self.batch_size} 超出范围 1~512")
         if not (1 <= int(self.patience) <= 100):
             problems.append(f"patience={self.patience} 超出范围 1~100")
+        if not (0.0 <= float(self.consistency_weight) <= 100.0):
+            problems.append(f"consistency_weight={self.consistency_weight} 超出范围 0~100")
         if not (0.0 < float(self.val_ratio) < 1.0):
             problems.append(f"val_ratio={self.val_ratio} 必须在 (0, 1) 内")
         if not (0 <= int(self.num_workers) <= 16):
@@ -295,6 +301,24 @@ def _make_loaders(
     return train_ds, train_loader, val_loader
 
 
+OTHER_VIEWS = 7
+"""一张方图除了原样以外的摆法数：转 90° / 180° / 270°，以及原样和这三种各再左右翻一次。"""
+
+
+def other_view(xb: torch.Tensor, t: int) -> torch.Tensor:
+    """把一批方图 ``(N,C,S,S)`` 换成第 ``t`` 种摆法（1 ~ :data:`OTHER_VIEWS`）：转 ``t % 4`` 个 90°，``t ≥ 4`` 再左右翻。
+
+    Raises:
+        ValueError: ``t`` 越界，或图不是方的（转 90° 会改变形状，拼不回同一批）。
+    """
+    if not (1 <= int(t) <= OTHER_VIEWS):
+        raise ValueError(f"t 必须在 1~{OTHER_VIEWS} 内，得到 {t}")
+    if xb.ndim != 4 or xb.shape[2] != xb.shape[3]:
+        raise ValueError(f"需要 (N,C,S,S) 的方图，得到 {tuple(xb.shape)}")
+    out = torch.rot90(xb, int(t) % 4, dims=(2, 3))
+    return out.flip(3) if int(t) >= 4 else out
+
+
 def _train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -304,10 +328,22 @@ def _train_one_epoch(
     scaler: torch.amp.GradScaler,
     use_amp: bool,
     stop_event: threading.Event | None,
+    *,
+    consistency_weight: float = 0.0,
+    view_rng: np.random.Generator | None = None,
 ) -> float:
+    """训练一轮，返回平均损失。
+
+    ``consistency_weight > 0`` 时，每批图再换一种摆法（整批同一种，由 ``view_rng`` 随机挑）送一次，两份
+    拼成一批过网络：分类损失取两份的平均，再加 ``consistency_weight × 两份各类概率之差的平方和``。只要求
+    每张图判对的话，同一颗石头转个方向分数能差几十分（现场样本：7%～10% 的石头会跨过吹气门槛）；
+    加上这一项降到 3%～4%，准确率不变（docs/01 §6.2）。
+    """
     model.train()
     total = 0.0
     count = 0
+    weight = float(consistency_weight)
+    rng = view_rng if view_rng is not None else np.random.default_rng(0)
     for xb, yb in loader:
         _check_stop(stop_event)
         xb = xb.to(device, non_blocking=True)
@@ -319,8 +355,18 @@ def _train_one_epoch(
             else contextlib.nullcontext()
         )
         with ctx:
-            logits = model(xb)
-            loss = criterion(logits, yb)
+            if weight > 0:
+                n = int(xb.shape[0])
+                x2 = other_view(xb, int(rng.integers(1, OTHER_VIEWS + 1)))
+                both = model(torch.cat([xb, x2], dim=0))
+                l1, l2 = both[:n], both[n:]
+                gap = torch.softmax(l1.float(), dim=1) - torch.softmax(l2.float(), dim=1)
+                loss = 0.5 * (criterion(l1, yb) + criterion(l2, yb)) + weight * (
+                    gap.pow(2).sum(dim=1).mean()
+                )
+            else:
+                logits = model(xb)
+                loss = criterion(logits, yb)
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
@@ -419,6 +465,8 @@ def _fit(
     last_pred: list[int] = []
     bad_epochs = 0
     stop_reason = "max_epochs"
+    # 换摆法用自己的随机源：同一个 seed 结果可复现，也不动 torch 的随机数
+    view_rng = np.random.default_rng([int(cfg.seed) % (2**32), 7])
     t_start = time.monotonic()
 
     for epoch in range(1, int(cfg.max_epochs) + 1):
@@ -437,7 +485,18 @@ def _fit(
         train_ds.set_epoch(epoch)
         lr_now = float(optimizer.param_groups[0]["lr"])
         train_loss = _train_one_epoch(
-            model, train_loader, criterion, optimizer, device, scaler, use_amp, stop_event
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            scaler,
+            use_amp,
+            stop_event,
+            # 只训分类头的那几轮不加：骨干冻着、本身对摆法敏感，分类头只能靠把各类概率压平来"一致"，
+            # 白白拖慢开头（现场样本前 3 轮验证准确率 0.75 对 0.83）
+            consistency_weight=float(cfg.consistency_weight) if stage == "B" else 0.0,
+            view_rng=view_rng,
         )
         val_loss, y_true, y_pred = _evaluate(model, val_loader, device, use_amp, stop_event)
         rep = metrics.report(y_true, y_pred, classes)
@@ -752,6 +811,7 @@ def _run_in_dir(
             "max_epochs": max_epochs,
             "budget_min": cfg.max_train_minutes,
             "use_last_epoch": bool(cfg.use_last_epoch),
+            "consistency_weight": float(cfg.consistency_weight),
         },
     )
 
