@@ -101,11 +101,17 @@ class TrainConfig:
     backbone: str = "resnet18"
     image_size: int = 160
     min_samples_per_class: int = 20
-    max_train_minutes: float = 10.0
+    max_train_minutes: float = 120.0
     max_epochs: int = 30
     head_epochs: int = 3
     batch_size: int = 32
     patience: int = 5
+    use_last_epoch: bool = True
+    """True：学满 ``max_epochs`` 轮、用最后一轮的模型（不提前停，``patience`` 不起作用）；
+    False：旧做法，按验证 macro-F1 取最好的一轮，连续 ``patience`` 轮不升就停。
+
+    旧做法在现场样本上十几轮就停、取到第 9 轮：验证集只有两三百颗，各轮分数的起伏比真实差别大，
+    "最好的一轮"多半是碰巧；那时学习率还高，模型没收敛，同一张图换个摆法分数差得更多。"""
     val_ratio: float = 0.2
     num_workers: int = 0
     device: str = "auto"
@@ -373,9 +379,10 @@ def _fit(
 
     Args:
         select_best: True 时按验证 macro-F1 选 best（相等取更低 val_loss）并启用早停；
-            False（交叉验证）时跑满 epoch，只受时间预算约束，结果取最后一轮。
+            False（学满用最后一轮、交叉验证）时跑满 epoch，只受时间预算约束，结果取最后一轮。
         on_epoch: ``(epoch, history_entry, is_best)``，每轮验证后回调。
-        on_best: ``(model, epoch, report)``，best 刷新时回调（用于落盘 checkpoint）。
+        on_best: ``(model, epoch, report)``，用于落盘 checkpoint：``select_best=True`` 时 best 刷新才回调；
+            ``select_best=False`` 时每轮都回调（取消 / 到时长上限时，留下的是最近学完的一轮）。
     """
     _check_stop(stop_event)
     train_ds, train_loader, val_loader = _make_loaders(train_items, val_items, cfg, device)
@@ -460,6 +467,9 @@ def _fit(
                     on_best(model, epoch, rep)
             else:
                 bad_epochs += 1
+        elif on_best is not None:
+            is_best = True
+            on_best(model, epoch, rep)
         log.info(
             "epoch 完成",
             extra={
@@ -741,6 +751,7 @@ def _run_in_dir(
             "pretrained": cfg.pretrained,
             "max_epochs": max_epochs,
             "budget_min": cfg.max_train_minutes,
+            "use_last_epoch": bool(cfg.use_last_epoch),
         },
     )
 
@@ -798,7 +809,7 @@ def _run_in_dir(
         device=device,
         time_budget_s=float(cfg.max_train_minutes) * 60.0,
         stop_event=stop_event,
-        select_best=True,
+        select_best=not cfg.use_last_epoch,
         on_epoch=on_epoch,
         on_best=on_best,
     )

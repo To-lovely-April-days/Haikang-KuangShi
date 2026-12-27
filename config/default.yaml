@@ -83,11 +83,12 @@ ml:                        # 固定训练配方（docs/01 §6.2）
   backbone: resnet18       # resnet18 | mobilenet_v3_large
   image_size: 160          # 128 | 160 | 224
   min_samples_per_class: 20
-  max_train_minutes: 10
+  max_train_minutes: 120   # 只是保险：到点就停，不管学了几轮。样本多时 10 分钟学不满 30 轮，模型会差
   max_epochs: 30
   head_epochs: 3
   batch_size: 32
-  patience: 5
+  patience: 5              # 只在 use_last_epoch: false 时起作用
+  use_last_epoch: true     # true：学满 max_epochs 轮、用最后一轮；false：旧做法，取验证最好的一轮、连续 patience 轮不升就停
   val_ratio: 0.2
   num_workers: 0
   device: auto             # auto | cpu | cuda | mps

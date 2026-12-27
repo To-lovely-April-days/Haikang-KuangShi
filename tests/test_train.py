@@ -371,10 +371,50 @@ def test_cancel_before_first_epoch_keeps_old_artifacts(tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore:Detected call of `lr_scheduler.step\\(\\)`:UserWarning")
+def test_default_runs_all_epochs_and_uses_last(tmp_path, monkeypatch):
+    """默认做法：验证成绩一路变差也学满 ``max_epochs`` 轮，不提前停；用的是最后一轮，每轮都落盘。
+
+    同样的指标序列在旧做法下会在第 3 轮停、取第 1 轮（见下一个测试）。
+    """
+    assert TrainConfig().use_last_epoch is True
+    mdir = make_model_dir(tmp_path, dict.fromkeys(CLASSES, 6))
+    losses = iter([0.1, 0.5, 0.6, 0.7, 0.8, 0.9])
+    saved_epochs: list[int] = []
+
+    def fake_eval(model, loader, *a, **k):
+        y = list(loader.dataset.labels)
+        return next(losses), y, list(y)
+
+    real_save = models.save_checkpoint
+
+    def spy_save(path, model, meta):
+        saved_epochs.append(int(meta["epoch"]))
+        return real_save(path, model, meta)
+
+    monkeypatch.setattr(T, "_train_one_epoch", lambda model, loader, *a, **k: 0.0)
+    monkeypatch.setattr(T, "_evaluate", fake_eval)
+    monkeypatch.setattr(T.models, "save_checkpoint", spy_save)
+    calls: list[dict] = []
+    result = run(
+        mdir, None, small_cfg(max_epochs=6, head_epochs=0, patience=2), progress_cb=calls.append
+    )
+    assert result["stop_reason"] == "max_epochs"
+    assert result["epochs"] == 6 and result["best_epoch"] == 6
+    assert saved_epochs == [1, 2, 3, 4, 5, 6]
+    metrics = read_json(mdir / "train" / "metrics.json")
+    assert metrics["best_epoch"] == 6 and metrics["config"]["use_last_epoch"] is True
+    assert [h["val_loss"] for h in metrics["history"]] == [0.1, 0.5, 0.6, 0.7, 0.8, 0.9]
+    _, meta = models.load_checkpoint(mdir / "train" / "best.pt")
+    assert meta["epoch"] == 6
+    assert all(c["is_best"] for c in calls if c["stage"].startswith("epoch "))
+
+
+@pytest.mark.filterwarnings("ignore:Detected call of `lr_scheduler.step\\(\\)`:UserWarning")
 def test_early_stop_and_best_tie_break_by_val_loss(tmp_path, monkeypatch):
     """用假的训练/验证函数给出确定的指标序列：F1 恒为 1，val_loss 1.0 → 0.5 → 0.5 → 0.5。
 
     期望：epoch 2 因 loss 更低成为 best（F1 相等取更低 val_loss）；之后连续 patience=2 轮不升 → 早停于 epoch 4。
+    这是旧做法（``use_last_epoch=False``）。
     """
     mdir = make_model_dir(tmp_path, dict.fromkeys(CLASSES, 6))
     losses = iter([1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5])
@@ -390,7 +430,10 @@ def test_early_stop_and_best_tie_break_by_val_loss(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "_evaluate", fake_eval)
     calls: list[dict] = []
     result = run(
-        mdir, None, small_cfg(max_epochs=10, head_epochs=0, patience=2), progress_cb=calls.append
+        mdir,
+        None,
+        small_cfg(max_epochs=10, head_epochs=0, patience=2, use_last_epoch=False),
+        progress_cb=calls.append,
     )
     assert result["stop_reason"] == "early stop"
     assert result["epochs"] == 4 and result["best_epoch"] == 2

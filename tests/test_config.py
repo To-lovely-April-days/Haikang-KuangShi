@@ -165,6 +165,40 @@ def test_from_yaml_overlays_persisted(tmp_path: Path, yaml_file):
     assert svc2.config.system.mcu_kind == "mock"
 
 
+def test_persisted_old_default_does_not_override_new_default(tmp_path: Path, yaml_file):
+    """盒子上原有的 config.json 里存着旧默认值（训练时长上限 10 分钟）：更新程序后不能把新默认值盖回去。"""
+    import json
+
+    data_dir = tmp_path / "data"
+    base = {"system": {"data_dir": str(data_dir), "mcu_kind": "mock"}}
+    y = yaml_file("x.yaml", base)
+    ConfigService.from_yaml(y)  # 生成 config.json
+    path = data_dir / "config.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["ml"]["max_train_minutes"] == 120
+
+    # 旧程序留下的文件：旧默认值 10，其余可编辑项照常保留
+    saved["ml"]["max_train_minutes"] = 10
+    saved["ml"]["max_epochs"] = 40
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    svc = ConfigService.from_yaml(y)
+    assert svc.config.ml.max_train_minutes == 120
+    assert svc.config.ml.max_epochs == 40
+    # 读入后写回的也是新值，下次重启不再依赖这条规则
+    assert json.loads(path.read_text(encoding="utf-8"))["ml"]["max_train_minutes"] == 120
+
+    # 存的不是旧默认值（有人特意改过）：照常保留
+    saved["ml"]["max_train_minutes"] = 45
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    assert ConfigService.from_yaml(y).config.ml.max_train_minutes == 45
+
+    # 确实要用 10 分钟的写进 yaml：以 yaml 为准
+    saved["ml"]["max_train_minutes"] = 10
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    y10 = yaml_file("y.yaml", {**base, "ml": {"max_train_minutes": 10}})
+    assert ConfigService.from_yaml(y10).config.ml.max_train_minutes == 10
+
+
 def test_from_yaml_ignores_corrupt_persisted(tmp_path: Path, yaml_file):
     data_dir = tmp_path / "data"
     data_dir.mkdir()

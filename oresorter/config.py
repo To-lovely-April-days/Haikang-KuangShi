@@ -247,11 +247,24 @@ class MlConfig(StrictModel):
     backbone: Literal["resnet18", "mobilenet_v3_large"] = "resnet18"
     image_size: Literal[128, 160, 224] = 160
     min_samples_per_class: int = Field(20, ge=1)
-    max_train_minutes: int = Field(10, ge=1)
+    max_train_minutes: int = Field(
+        120,
+        ge=1,
+        description="训练时长上限（分钟）。只是保险：到点就停，不管学了几轮，停早了模型会差",
+    )
     max_epochs: int = Field(30, ge=1, le=1000)
     head_epochs: int = Field(3, ge=0, le=100, description="先只训分类头的 epoch 数")
     batch_size: int = Field(32, ge=1, le=512)
-    patience: int = Field(5, ge=1, le=100, description="验证 macro-F1 连续多少轮不升则早停")
+    patience: int = Field(
+        5,
+        ge=1,
+        le=100,
+        description="验证 macro-F1 连续多少轮不升则早停（只在 use_last_epoch=false 时起作用）",
+    )
+    use_last_epoch: bool = Field(
+        True,
+        description="true：学满 max_epochs 轮、用最后一轮的模型；false：旧做法，取验证最好的一轮并早停",
+    )
     val_ratio: float = Field(0.2, gt=0, lt=1)
     num_workers: int = Field(0, ge=0, le=16)
     device: Literal["auto", "cpu", "cuda", "mps"] = "auto"
@@ -694,6 +707,13 @@ EDITABLE_SECTIONS: tuple[str, ...] = (
     "pipeline",
 )
 MCU_SECTIONS: tuple[str, ...] = ("valve", "clean", "feed", "outputs")
+SUPERSEDED_DEFAULTS: dict[tuple[str, str], tuple[Any, ...]] = {
+    ("ml", "max_train_minutes"): (10,),
+}
+"""默认值改过的固定配方项 → 它用过的旧默认值。
+
+``config.json`` 存的是整份配置，盒子上原有的文件里还留着旧默认值，重启时会把新默认值盖回去。这些项
+界面上改不了，存的值等于旧默认值就说明没人动过，读入时丢掉，改用 yaml / 新默认值。"""
 CAMERA_EDITABLE: tuple[str, ...] = (
     "awb_mode",
     "exposure_us",
@@ -746,7 +766,12 @@ class ConfigService:
         data = cfg.model_dump(mode="json")
         for sec in EDITABLE_SECTIONS:
             if isinstance(saved.get(sec), dict):
-                data[sec] = deep_merge(data[sec], saved[sec])
+                patch = {
+                    k: v
+                    for k, v in saved[sec].items()
+                    if v not in SUPERSEDED_DEFAULTS.get((sec, k), ())
+                }
+                data[sec] = deep_merge(data[sec], patch)
         saved_cams = {c.get("id"): c for c in saved.get("cameras", []) if isinstance(c, dict)}
         for cam in data["cameras"]:
             s = saved_cams.get(cam["id"])
