@@ -68,8 +68,8 @@ def blow_params(**over) -> BlowParams:
 
 def test_blow_when_all_conditions_hold():
     d = decide(make_particle(), probs_for("C", 0.9), CLASSES, blow_params(), max_area_px=MAX_AREA)
-    assert d == Decision(True, "C", pytest.approx(0.9), D.REASON_BLOW)
-    assert d.to_dict() == {"blow": True, "cls": "C", "conf": 0.9, "reason": "blow"}
+    assert d == Decision(True, "C", pytest.approx(0.9), D.REASON_BLOW, pytest.approx(0.9))
+    assert d.to_dict() == {"blow": True, "cls": "C", "conf": 0.9, "reason": "blow", "score": 0.9}
 
 
 def test_class_not_selected():
@@ -102,6 +102,68 @@ def test_low_confidence_threshold_is_min_confidence_over_255():
         ).reason
         == D.REASON_LOW_CONFIDENCE
     )
+
+
+def test_score_below_half_blows_stone_whose_top1_is_another_class():
+    """分数 = 要吹的类别的概率：top-1 是好料、但有四成像 B 的，门槛放到四成以下就吹。"""
+    two = ["A", "B"]
+    probs = np.array([0.6, 0.4], np.float32)
+
+    def at(conf: int) -> Decision:
+        blow = BlowParams(classes=["B"], min_confidence=conf, size_min=0, size_max=255)
+        return decide(make_particle(), probs, two, blow, max_area_px=MAX_AREA)
+
+    kept = at(128)
+    assert kept.blow is False and kept.reason == D.REASON_CLASS_NOT_SELECTED
+    assert kept.cls == "A" and kept.conf == pytest.approx(0.6) and kept.score == pytest.approx(0.4)
+    assert at(103).blow is False  # 103 / 255 = 0.404 > 0.4
+    blown = at(102)  # 102 / 255 = 0.4
+    assert blown.blow is True and blown.reason == D.REASON_BLOW
+    assert blown.cls == "A" and blown.score == pytest.approx(0.4)
+    assert at(0).blow is True
+
+
+@pytest.mark.parametrize("conf", [128, 150, 180, 204, 230, 255])
+def test_two_classes_at_128_and_above_same_as_top1_rule(conf):
+    """两类、只吹一类、门槛 ≥ 128：结果与原来"top-1 是它且置信度够"逐颗相同。"""
+    rng = np.random.default_rng(conf)
+    blow = BlowParams(classes=["B"], min_confidence=conf, size_min=0, size_max=255)
+    pb = np.concatenate([rng.random(400), np.arange(256) / 255.0, [0.5, 0.501, 0.502]])
+    for b in pb.astype(np.float32):
+        probs = np.array([np.float32(1.0) - b, b], np.float32)
+        old = bool(int(np.argmax(probs)) == 1 and float(probs[1]) >= conf / 255.0)
+        assert decide(make_particle(), probs, ["A", "B"], blow, max_area_px=MAX_AREA).blow is old
+
+
+def test_score_sums_selected_classes():
+    probs = np.array([0.3, 0.35, 0.35], np.float32)  # top-1 是 B（0.35），B + C = 0.7
+    blow = blow_params(classes=["B", "C"], min_confidence=170)  # 门槛 0.667
+    d = decide(make_particle(), probs, CLASSES, blow, max_area_px=MAX_AREA)
+    assert d.blow is True and d.cls == "B" and d.score == pytest.approx(0.7)
+    assert D.blow_score(probs, CLASSES, ["A", "B", "C"]) == pytest.approx(1.0)
+    assert D.blow_score(probs, CLASSES, ["C"]) == float(probs[2])
+
+
+@pytest.mark.parametrize("classes", [[], ["Z"]])
+def test_nothing_selected_never_blows_even_at_zero_threshold(classes):
+    blow = blow_params(classes=classes, min_confidence=0)
+    d = decide(make_particle(), probs_for("C", 0.9), CLASSES, blow, max_area_px=MAX_AREA)
+    assert d.blow is False and d.reason == D.REASON_CLASS_NOT_SELECTED and d.score == 0.0
+    assert D.blow_score(probs_for("C", 0.9), CLASSES, classes) is None
+
+
+def test_score_bin_agrees_with_threshold_comparison():
+    """分布图按 score_bin 分格；"格号 ≥ 门槛"必须和实际的"分数 ≥ 门槛 / 255"逐个一致。"""
+    rng = np.random.default_rng(7)
+    scores = np.concatenate([rng.random(2000), np.arange(256) / 255.0, [0.0, 1.0]]).astype(
+        np.float32
+    )
+    for s in scores:
+        t = D.score_bin(float(s))
+        assert 0 <= t <= 255
+        for conf in (0, 1, t - 1, t, t + 1, 128, 255):
+            if 0 <= conf <= 255:
+                assert (t >= conf) is (float(s) >= conf / 255.0)
 
 
 def test_size_norm_is_sqrt_of_area_ratio():

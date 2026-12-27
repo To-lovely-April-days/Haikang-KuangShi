@@ -2801,6 +2801,119 @@
         "title": "SavedOut",
         "type": "object"
       },
+      "ScoreThumbOut": {
+        "additionalProperties": true,
+        "properties": {
+          "blown": {
+            "title": "Blown",
+            "type": "boolean"
+          },
+          "cls": {
+            "title": "Cls",
+            "type": "string"
+          },
+          "conf": {
+            "title": "Conf",
+            "type": "number"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "score": {
+            "description": "分数，0~255 的刻度（与 blow.min_confidence 同一把尺子）",
+            "title": "Score",
+            "type": "integer"
+          },
+          "score_pct": {
+            "title": "Score Pct",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "score",
+          "score_pct",
+          "cls",
+          "conf",
+          "blown"
+        ],
+        "title": "ScoreThumbOut",
+        "type": "object"
+      },
+      "ScoresOut": {
+        "additionalProperties": true,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "blown": {
+            "title": "Blown",
+            "type": "integer"
+          },
+          "camera_id": {
+            "title": "Camera Id",
+            "type": "integer"
+          },
+          "classes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Classes",
+            "type": "array"
+          },
+          "excluded": {
+            "title": "Excluded",
+            "type": "integer"
+          },
+          "hist": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Hist",
+            "type": "array"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "threshold": {
+            "title": "Threshold",
+            "type": "integer"
+          },
+          "thumbs": {
+            "items": {
+              "$ref": "#/components/schemas/ScoreThumbOut"
+            },
+            "title": "Thumbs",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "would_blow": {
+            "title": "Would Blow",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "camera_id",
+          "available",
+          "running",
+          "classes",
+          "total",
+          "blown",
+          "excluded",
+          "hist",
+          "thumbs",
+          "threshold",
+          "would_blow"
+        ],
+        "title": "ScoresOut",
+        "type": "object"
+      },
       "SnapshotIn": {
         "additionalProperties": false,
         "properties": {
@@ -5306,6 +5419,90 @@
           }
         },
         "summary": "Run Pause",
+        "tags": [
+          "run"
+        ]
+      }
+    },
+    "/api/v1/run/scores": {
+      "get": {
+        "operationId": "run_scores_api_v1_run_scores_get",
+        "parameters": [
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoresOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Run Scores",
+        "tags": [
+          "run"
+        ]
+      }
+    },
+    "/api/v1/run/scores/thumbs/{thumb_id}": {
+      "get": {
+        "operationId": "run_score_thumb_api_v1_run_scores_thumbs__thumb_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thumb_id",
+            "required": true,
+            "schema": {
+              "title": "Thumb Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "相机编号；缺省取第一台",
+            "in": "query",
+            "name": "camera_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "相机编号；缺省取第一台",
+              "title": "Camera Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Run Score Thumb",
         "tags": [
           "run"
         ]

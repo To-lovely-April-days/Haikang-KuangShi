@@ -41,6 +41,7 @@ from oresorter.runtime.events import EventBus
 from oresorter.runtime.fleet import FleetService
 from oresorter.runtime.jobs import JobManager
 from oresorter.runtime.pipeline import CLASSIFIER_ERROR_FAULT, camera_fault_code
+from oresorter.runtime.scores import ScoreRecorder
 from oresorter.runtime.service import RuntimeService
 from oresorter.runtime.state import Event, IllegalTransition, RunState, StateMachine
 from oresorter.runtime.state import check_start_preconditions as _check_start
@@ -182,6 +183,8 @@ class AppContext:
         self.state_store = StateStore(self.data_dir / "state.json")
         self.density: dict[int, DensityRecorder] = {}
         """各相机最近一次分选的密度记录（停止后仍保留，供查询）。"""
+        self.scores: dict[int, ScoreRecorder] = {}
+        """各相机最近一次分选的分数记录（停止后仍保留到下一次开始；只在内存里）。"""
         self.faults = FaultRegistry()
         self.events = EventBus()
         self.cameras: dict[int, Camera] = {c.id: build_camera(c) for c in cfg.cameras}

@@ -74,6 +74,7 @@ from oresorter.runtime.pipeline import (
     PipelineError,
     camera_fault_code,
 )
+from oresorter.runtime.scores import empty_summary as empty_scores
 from oresorter.runtime.state import Event, IllegalTransition, RunState
 from oresorter.runtime.tasks import (
     backup_task,
@@ -317,6 +318,31 @@ class RuntimeService:
         if rec is not None:
             return rec.summary()
         return latest_summary(self.ctx.data_dir / "density", cam) or empty_summary(cam)
+
+    def scores(self, camera_id: int | None = None) -> dict[str, Any]:
+        """``GET /run/scores``：本次（停止后为最近一次）分选里每颗矿石的分数分布和留下的小图清单。
+
+        分数 = 模型给"要吹的类别"的概率之和，按 0~255 的刻度分格，与 ``blow.min_confidence`` 同一把尺子。
+        只在内存里：还没分选过、或服务重启后 ``available=false``。
+        """
+        cam = self._density_camera(camera_id)
+        threshold = int(self.cfg.blow.min_confidence)
+        rec = self.ctx.scores.get(cam)
+        out = rec.summary(threshold) if rec is not None else empty_scores(cam, threshold)
+        pipe = self.ctx.pipelines.get(cam)
+        out["running"] = bool(
+            rec is not None and pipe is not None and pipe.mode == "sort" and pipe.running
+        )
+        return out
+
+    def score_thumb(self, thumb_id: int, camera_id: int | None = None) -> bytes:
+        """``GET /run/scores/thumbs/{id}``：一张小图（JPEG）；已被后来的矿石换掉 → 404。"""
+        cam = self._density_camera(camera_id)
+        rec = self.ctx.scores.get(cam)
+        data = rec.thumb_jpeg(thumb_id) if rec is not None else None
+        if data is None:
+            raise ApiError("NOT_FOUND", "这张小图已经不在了", {"camera_id": cam, "id": thumb_id})
+        return data
 
     def export_density(self, camera_id: int | None = None) -> Path:
         """``GET /run/density/export``：最近一次分选的记录和画面打成 zip；分选中 409（读盘会抢资源）。"""

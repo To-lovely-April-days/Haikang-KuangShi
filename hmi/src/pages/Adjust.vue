@@ -1,9 +1,12 @@
 <script setup lang="ts">
 // 调整页：吹出哪些类别、最低置信度、粒度范围。改动立即保存并对运行中的识别生效（不经过下位机）。
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { get } from "../api";
 import { S, currentModel, saveParams } from "../store";
 import { run, toastWarnings } from "../ui";
 import NumField from "../components/NumField.vue";
+import ScoreDialog from "../components/ScoreDialog.vue";
+import ScoreHist from "../components/ScoreHist.vue";
 
 const B = computed(() => S.params?.blow);
 const lim = (k: string): [number, number] => S.params?.limits?.blow?.[k] ?? [0, 255];
@@ -44,6 +47,23 @@ function commitSize() {
   save({ size_min: smin.value, size_max: smax.value });
 }
 
+// ---- 分数分布（后端分选时顺带记的，这里只显示）----
+const scores = ref<any>(null);
+const showScores = ref(false);
+async function loadScores() {
+  try {
+    scores.value = await get("/run/scores");
+  } catch {
+    /* 保留上次结果 */
+  }
+}
+loadScores();
+const scoresTimer = window.setInterval(loadScores, 3000);
+onBeforeUnmount(() => clearInterval(scoresTimer));
+const hasScores = computed(() => !!scores.value?.available && scores.value.total > 0);
+const wouldBlow = computed(() => (hasScores.value ? (scores.value.hist as number[]).slice(conf.value).reduce((a, b) => a + b, 0) : 0));
+const blowNames = computed(() => (B.value?.classes ?? []).join("、"));
+
 const stats = computed(() => S.state?.stats ?? {});
 const ratio = computed(() => {
   const p = stats.value.particles_per_min ?? 0;
@@ -78,12 +98,17 @@ const perClass = computed(() => {
       </section>
 
       <section class="panel">
-        <h2 class="ptitle">最低置信度 <span class="hint">{{ lim("min_confidence")[0] }}~{{ lim("min_confidence")[1] }}，越大越“有把握才吹”</span></h2>
-        <div style="display: flex; align-items: center; gap: 16px">
+        <h2 class="ptitle">最低置信度 <span class="hint">{{ lim("min_confidence")[0] }}~{{ lim("min_confidence")[1] }}，石头的分数达到它才吹</span></h2>
+        <div style="display: grid; grid-template-columns: minmax(0, 1fr) 104px; align-items: center; column-gap: 16px">
+          <ScoreHist v-if="hasScores" :hist="scores.hist" :threshold="conf" :height="52" />
+          <div v-else class="hint" style="height: 52px; display: flex; align-items: center; justify-content: center; font-size: 13px; border-bottom: 1px solid #9aa1ad; margin: 0 14px">分选一遍后，这里画出每颗石头的分数分布</div>
+          <button class="btn ghost sm" style="padding: 0; align-self: end" :disabled="!hasScores" @click="showScores = true">看石头</button>
           <input v-model.number="conf" class="slider" type="range" aria-label="最低置信度" :min="lim('min_confidence')[0]" :max="lim('min_confidence')[1]" step="1" @change="save({ min_confidence: conf })" />
           <NumField title="最低置信度" :value="conf" :min="lim('min_confidence')[0]" :max="lim('min_confidence')[1]" @commit="(v) => save({ min_confidence: v })" />
         </div>
-        <p class="hint" style="margin: 8px 0 0; font-size: 13px">当前 {{ conf }} ≈ {{ Math.round((conf / 255) * 100) }}%。调大：误吹减少，但漏吹增多；调小则相反。</p>
+        <p class="hint" style="margin: 8px 0 0; font-size: 13px">
+          当前 {{ conf }} ≈ {{ Math.round((conf / 255) * 100) }}%：像“{{ blowNames || "要吹的类别" }}”的程度到这个数就吹。<template v-if="hasScores">{{ scores.running ? "这一遍" : "最近一遍" }} {{ scores.total }} 颗，按这个门槛吹 {{ wouldBlow }} 颗。</template>调大：误吹减少，漏吹增多；调小则相反。
+        </p>
       </section>
 
       <section class="panel" style="flex: 1">
@@ -114,5 +139,6 @@ const perClass = computed(() => {
       </div>
       <p class="hint" style="margin: auto 0 0; font-size: 13px">本页改动立即保存、运行中立即生效。边调边看这里的数字变化。</p>
     </section>
+    <ScoreDialog v-if="showScores && scores" :scores="scores" :conf="conf" :min="lim('min_confidence')[0]" :max="lim('min_confidence')[1]" :blow-names="blowNames || '要吹的类别'" @update:conf="(v) => (conf = v)" @commit="(v) => save({ min_confidence: v })" @close="showScores = false" />
   </main>
 </template>

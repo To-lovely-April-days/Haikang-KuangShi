@@ -47,6 +47,8 @@ from oresorter.runtime.decision import (
     REASON_CLASS_NOT_SELECTED,
     REASON_EARLY,
     REASON_LOW_CONFIDENCE,
+    REASON_NO_CLASSIFIER,
+    REASON_SIZE_OUT_OF_RANGE,
     REASON_TRUNCATED,
     Decision,
     LineClock,
@@ -67,6 +69,7 @@ from oresorter.runtime.neighbor import (
     blow_lanes,
     good_lanes,
 )
+from oresorter.runtime.scores import ScoreRecorder
 from oresorter.vision.background import ColumnBackground, background_path, make_background
 from oresorter.vision.nozzle import NozzleMap
 from oresorter.vision.preprocess import shrink, to_tensor, to_tensor_batch
@@ -109,6 +112,8 @@ EARLY_EXTEND_GAP_S = 0.001
 EARLY_EXTEND_MIN_S = 0.002
 """尾巴短于它就不补发了。"""
 NEIGHBOR_PROTECT = frozenset({REASON_CLASS_NOT_SELECTED, REASON_LOW_CONFIDENCE, REASON_TRUNCATED})
+SCORE_EXCLUDED = frozenset({REASON_TRUNCATED, REASON_SIZE_OUT_OF_RANGE})
+"""分数记录：因为这些原因不吹的矿石，门槛怎么调都不吹，不进分数分布、只计数。"""
 """看邻居定宽窄：因为这些原因不吹的矿石算好料，吹气要让着它（粒度不在范围内的不算，见 ``runtime.neighbor``）。"""
 LEAD_WINDOW = 200
 """喷阀指令提前量统计的滑动窗口（最近多少条指令）。"""
@@ -252,6 +257,8 @@ class _EarlyRec:
     conf: float = 0.0
     sent: dict[int, float] | None = None
     """按形状吹时：已下发的每个喷头（全局号）到什么时刻关阀。"""
+    score: float = 0.0
+    """抢先判断时的分数（整颗过完后不再分类，分数记录用它）。"""
 
 
 PREP_WORKERS = 4
@@ -332,6 +339,7 @@ class ClassifySink:
         self._neighbor_stale = False
         self._line_div = 1
         """处理图比相机出的图缩小了几倍（降像素处理）；按行数写的常数要除以它。"""
+        self._scores: ScoreRecorder | None = None
 
     # ---- 热更新 ----
     def set_classifier(self, classifier: Classifier | None) -> Classifier | None:
@@ -349,6 +357,15 @@ class ClassifySink:
     def set_blow(self, blow: BlowParams) -> None:
         with self._lock:
             self._blow = blow
+            scores = self._scores
+        if scores is not None and scores.classes != tuple(blow.classes):
+            scores.reset(blow.classes)  # 换了要吹的类别，之前的分数不再可比
+
+    def start_scores(self, camera_id: int) -> ScoreRecorder:
+        """新开一次分数记录（每次开始分选调一次），返回它供界面查询。"""
+        with self._lock:
+            self._scores = ScoreRecorder(camera_id, self._blow.classes)
+            return self._scores
 
     def set_nozzle_map(self, nozzle_map: NozzleMap, *, offset_x: int, expand: int | None = None):
         with self._lock:
@@ -419,6 +436,33 @@ class ClassifySink:
         self.predict_ms.append((prep_s * 1000.0, infer_s * 1000.0, float(len(particles))))
         return (np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]), classes
 
+    @staticmethod
+    def _record_scores(
+        scores: ScoreRecorder,
+        particles: Sequence[Particle],
+        decisions: Sequence[Decision],
+        enabled: bool,
+    ) -> None:
+        """把这一块每颗矿石的分数记下来（调整页的分数分布和门槛附近的小图用）。"""
+
+        def crop_of(p: Particle) -> np.ndarray | None:
+            ensure_crop(p)  # 抢先吹过的矿石整颗过完时没有再切图
+            return p.crop_rgba
+
+        for p, d in zip(particles, decisions, strict=True):
+            if d.reason == REASON_NO_CLASSIFIER:
+                continue
+            if d.reason in SCORE_EXCLUDED:
+                scores.add_excluded()
+                continue
+            scores.add(
+                d.score,
+                cls=d.cls,
+                conf=d.conf,
+                blown=bool(d.blow and enabled),
+                crop=lambda p=p: crop_of(p),
+            )
+
     def _find_early(self, x0: int, x1: int, head: int, bottom: int) -> int | None:
         """在抢先吹记录里找与 ``[x0, x1]`` 列区间重叠、且头部行落在 ``[head − 容差, bottom]`` 内的那条。
 
@@ -466,6 +510,7 @@ class ClassifySink:
             max_area_px = self._max_area_px
             enabled = self._blow_enabled
             blow_truncated = self._blow_truncated
+            scores = self._scores
         self.line_clock.update(frame)  # 每块都喂，哪怕这一块没有颗粒
         valve = self._valve()
         line_time = self.line_clock.time_of
@@ -614,7 +659,7 @@ class ClassifySink:
             if rec is None:
                 decisions.append(next(rest_iter))
                 continue
-            decisions.append(Decision(True, rec.cls, rec.conf, REASON_EARLY))
+            decisions.append(Decision(True, rec.cls, rec.conf, REASON_EARLY, rec.score))
             if nb is not None and rec.sent is not None:
                 # 看邻居：没发过的喷头整段发，发过的只补更晚的那一段；后面那一侧留到下一块再看
                 more = []
@@ -693,6 +738,7 @@ class ClassifySink:
                             d.cls,
                             d.conf,
                             {nozzle_map.to_global(w[0]): w[4] for w in planned},
+                            d.score,
                         )
                     )
                     early_sent += 1
@@ -724,6 +770,7 @@ class ClassifySink:
                         d.cls,
                         d.conf,
                         {w[0]: w[2] for w in wins},
+                        d.score,
                     )
                 )
                 early_sent += 1
@@ -732,7 +779,16 @@ class ClassifySink:
             items.append(EjectItem(t_open, duration, int(span[0]), int(span[1])))
             self._early.append(
                 _EarlyRec(
-                    x0, x1, head, True, t_open + duration, int(span[0]), int(span[1]), d.cls, d.conf
+                    x0,
+                    x1,
+                    head,
+                    True,
+                    t_open + duration,
+                    int(span[0]),
+                    int(span[1]),
+                    d.cls,
+                    d.conf,
+                    score=d.score,
                 )
             )
             early_sent += 1
@@ -746,6 +802,15 @@ class ClassifySink:
             p.extra["conf"] = round(float(d.conf), 4)
             p.extra["blow"] = bool(d.blow and enabled)
             p.extra["reason"] = d.reason
+            p.extra["score"] = round(float(d.score), 4)
+        if scores is not None:
+            try:
+                self._record_scores(scores, particles, decisions, enabled)
+            except Exception:
+                with self._lock:
+                    if self._scores is scores:
+                        self._scores = None
+                log.warning("分数记录出错，本次运行不再记录", exc_info=True)
         if not enabled:
             return SinkResult(n_particles=n, per_class=dict(per_class), decisions=decisions)
         if nb is not None:
@@ -1264,6 +1329,8 @@ class Pipeline:
         self._consecutive_errors = 0
         if self.mode == "sort":
             self._start_density()
+            if isinstance(self.sink, ClassifySink):
+                self.ctx.scores[self.camera.id] = self.sink.start_scores(self.camera.id)
         prefix = f"pipe{self.camera.id}"
         self._threads = [
             threading.Thread(target=self._acquire_loop, name=f"{prefix}-acquire", daemon=True),

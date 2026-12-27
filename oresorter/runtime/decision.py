@@ -1,12 +1,12 @@
 """吹气决策（docs/01 §4.2、§9 blow 分组）：分类概率 → ``Decision``，再映射为下位机 ``EjectItem``。
 
-规则（``decide``）：取 top-1 类别与置信度；**吹气** 当且仅当
+规则（``decide``）：每颗矿石有一个 **分数** ``score`` = 模型给"要吹的类别"（``blow.classes``）的概率之和
+（0~1，"像要吹的类别的程度"）；**吹气** 当且仅当
 
 1. 颗粒未被截断（``particle.truncated`` 为真时半颗矿石的颜色/粒度都不可信，默认不吹，
    可用 ``blow_truncated=True`` 放开）；
-2. ``cls ∈ blow.classes``；
-3. ``conf ≥ blow.min_confidence / 255``；
-4. ``blow.size_min ≤ size_norm ≤ blow.size_max``，其中
+2. ``score ≥ blow.min_confidence / 255``（一个要吹的类别都没选、或选的类别模型里没有 → 不吹）；
+3. ``blow.size_min ≤ size_norm ≤ blow.size_max``，其中
 
    ``size_norm = round(255 · sqrt(min(area, max_area_px) / max_area_px))``
 
@@ -14,7 +14,15 @@
    颗粒的线尺度近似线性对应（面积是尺度的平方，直接按面积映射时滑块前半段几乎全是小颗粒）。
    ``max_area_px`` 取采集设置的 ``capture.max_area_px``。**滑块的确切含义待客户确认**（docs/01 §11 #5）。
 
+不要求 top-1 就是要吹的类别：模型说"六成像好料、四成像 B"的矿石，门槛调到 102（40%）以下就会吹。
+只选了一个要吹的类别、模型一共两类时，门槛 ≥ 128 的结果与"top-1 是它且置信度够"完全相同；门槛低于 128
+才是新放开的范围，门槛为 0 = 粒度范围内的全吹。
+
+``cls`` / ``conf`` 仍是 top-1 类别与置信度（统计、显示用），所以会有"``cls`` 不在 ``blow.classes`` 里却吹了"的
+矿石——它的 ``score`` 过了门槛。
+
 ``reason`` 取值：``blow / class_not_selected / low_confidence / size_out_of_range / truncated / no_classifier``。
+分数不够时：top-1 是要吹的类别 → ``low_confidence``，否则 → ``class_not_selected``。
 """
 
 from __future__ import annotations
@@ -68,6 +76,8 @@ class Decision:
     cls: str
     conf: float
     reason: str
+    score: float = 0.0
+    """要吹的类别的概率之和（0~1）；吹不吹看它够不够门槛。没有分类器时为 0。"""
 
     @classmethod
     def no_classifier(cls) -> Decision:
@@ -77,6 +87,7 @@ class Decision:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["conf"] = round(float(self.conf), 4)
+        d["score"] = round(float(self.score), 4)
         return d
 
 
@@ -99,6 +110,21 @@ def confidence_threshold(blow: BlowParams) -> float:
     return float(blow.min_confidence) / 255.0
 
 
+def score_bin(score: float) -> int:
+    """分数（0~1）→ 0~255 的整数刻度：最大的 ``t`` 使 ``t / 255 ≤ score``。
+
+    与门槛的比较完全一致：``score ≥ min_confidence / 255`` 当且仅当 ``score_bin(score) ≥ min_confidence``。
+    画分数分布、数"按这个门槛会吹几颗"都用它，免得和实际吹的差一两颗。
+    """
+    t = int(float(score) * SIZE_SCALE)
+    t = max(0, min(SIZE_SCALE, t))
+    if t < SIZE_SCALE and (t + 1) / float(SIZE_SCALE) <= score:
+        t += 1
+    elif t > 0 and t / float(SIZE_SCALE) > score:
+        t -= 1
+    return t
+
+
 def _top1(probs: np.ndarray, classes: Sequence[str]) -> tuple[int, float]:
     p = np.asarray(probs, dtype=np.float32).reshape(-1)
     if len(classes) == 0:
@@ -107,6 +133,20 @@ def _top1(probs: np.ndarray, classes: Sequence[str]) -> tuple[int, float]:
         raise ValueError(f"probs 长度 {p.shape[0]} 与 classes 数量 {len(classes)} 不一致")
     idx = int(np.argmax(p))
     return idx, float(p[idx])
+
+
+def blow_score(
+    probs: np.ndarray, classes: Sequence[str], blow_classes: Sequence[str]
+) -> float | None:
+    """要吹的类别的概率之和（0~1）；``blow_classes`` 里没有一个是模型认识的类别时返回 ``None``。"""
+    p = np.asarray(probs, dtype=np.float32).reshape(-1)
+    wanted = set(blow_classes)
+    picked = [i for i, c in enumerate(classes) if c in wanted]
+    if not picked:
+        return None
+    if len(picked) == 1:
+        return float(p[picked[0]])  # 单个类别不做求和，保持与模型输出逐位相同
+    return min(1.0, float(p[picked].sum(dtype=np.float64)))
 
 
 def decide(
@@ -124,7 +164,7 @@ def decide(
         particle: 分割得到的颗粒。
         probs: ``(C,)`` 概率。
         classes: 长度 C 的类别名（模型输出顺序）。
-        blow: 吹气参数（类别集合、置信度阈值、粒度范围）。
+        blow: 吹气参数（要吹的类别、分数门槛、粒度范围）。
         max_area_px: 粒度归一化的面积上限（``capture.max_area_px``）。
         blow_truncated: 截断颗粒是否允许吹（默认不吹）。
 
@@ -133,16 +173,19 @@ def decide(
     """
     idx, conf = _top1(probs, classes)
     cls = str(classes[idx])
+    found = blow_score(probs, classes, blow.classes)
+    score = 0.0 if found is None else found
     if particle.truncated and not blow_truncated:
-        return Decision(False, cls, conf, REASON_TRUNCATED)
-    if cls not in blow.classes:
-        return Decision(False, cls, conf, REASON_CLASS_NOT_SELECTED)
-    if conf < confidence_threshold(blow):
-        return Decision(False, cls, conf, REASON_LOW_CONFIDENCE)
+        return Decision(False, cls, conf, REASON_TRUNCATED, score)
+    if found is None:
+        return Decision(False, cls, conf, REASON_CLASS_NOT_SELECTED, score)
+    if score < confidence_threshold(blow):
+        reason = REASON_LOW_CONFIDENCE if cls in blow.classes else REASON_CLASS_NOT_SELECTED
+        return Decision(False, cls, conf, reason, score)
     s = size_norm(particle.area, max_area_px)
     if not (int(blow.size_min) <= s <= int(blow.size_max)):
-        return Decision(False, cls, conf, REASON_SIZE_OUT_OF_RANGE)
-    return Decision(True, cls, conf, REASON_BLOW)
+        return Decision(False, cls, conf, REASON_SIZE_OUT_OF_RANGE, score)
+    return Decision(True, cls, conf, REASON_BLOW, score)
 
 
 def decide_batch(

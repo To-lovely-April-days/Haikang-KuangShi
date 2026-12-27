@@ -188,6 +188,33 @@ class DensityOut(_Out):
     buckets: list[DensityBucketOut]
 
 
+class ScoreThumbOut(_Out):
+    """分数记录里留下的一颗矿石。"""
+
+    id: int
+    score: int = Field(description="分数，0~255 的刻度（与 blow.min_confidence 同一把尺子）")
+    score_pct: float
+    cls: str
+    conf: float
+    blown: bool
+
+
+class ScoresOut(_Out):
+    """``GET /run/scores``：一次分选里每颗矿石的分数分布。"""
+
+    camera_id: int
+    available: bool
+    running: bool
+    classes: list[str]
+    total: int
+    blown: int
+    excluded: int
+    hist: list[int]
+    thumbs: list[ScoreThumbOut]
+    threshold: int
+    would_blow: int
+
+
 class StatsOut(_Out):
     """``state.stats`` / ``GET /run/stats``：速率为 int，延迟分位数为 float，累计值自本次 start 起。"""
 

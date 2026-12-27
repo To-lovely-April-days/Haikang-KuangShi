@@ -190,7 +190,9 @@ class BlowParams(StrictModel):
     """吹气决策（后端执行）。"""
 
     classes: list[str] = Field(default_factory=list, description="需要吹气的类别名")
-    min_confidence: int = Field(128, ge=0, le=255, description="置信度阈值（映射 0~1）")
+    min_confidence: int = Field(
+        128, ge=0, le=255, description="分数门槛（映射 0~1）：要吹的类别的概率之和达到它才吹"
+    )
     size_min: int = Field(0, ge=0, le=255, description="粒度下限（映射到面积）")
     size_max: int = Field(255, ge=0, le=255, description="粒度上限（映射到面积）")
 
