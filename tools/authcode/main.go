@@ -40,6 +40,7 @@ type app struct {
 	mu     sync.Mutex
 	last   time.Time
 	seen   bool
+	quit   bool // 界面上点了“关闭”
 }
 
 func (a *app) touch() {
@@ -237,6 +238,16 @@ func main() {
 		revealFile(a.record)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
+	mux.HandleFunc("/api/quit", a.guard(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			fail(w, http.StatusMethodNotAllowed, "只能用 POST")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		a.mu.Lock()
+		a.quit = true
+		a.mu.Unlock()
+	}))
 	mux.HandleFunc("/api/ping", a.guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
@@ -248,11 +259,11 @@ func main() {
 		fmt.Println(url)
 	}
 	for {
-		time.Sleep(time.Second)
+		time.Sleep(300 * time.Millisecond)
 		a.mu.Lock()
-		idle, seen := time.Since(a.last), a.seen
+		idle, seen, quit := time.Since(a.last), a.seen, a.quit
 		a.mu.Unlock()
-		if (seen && idle > closeGrace) || (!seen && idle > startGrace) {
+		if quit || (seen && idle > closeGrace) || (!seen && idle > startGrace) {
 			break
 		}
 	}

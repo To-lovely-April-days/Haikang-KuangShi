@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>发码工具 · 设计方案</title>
+<style>
+/* ================= 方案展示的外壳（不属于工具本身） ================= */
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:#dfe1e5;color:#16181d;font:14px/1.6 "PingFang SC","Microsoft YaHei",sans-serif}
+.rv{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.rv-list{background:#20242b;color:#fff;padding:20px 12px;position:sticky;top:0;height:100vh;overflow:auto}
+.rv-list h1{font-size:16px;margin:0 8px 2px;font-weight:600}
+.rv-list p{font-size:12px;color:#a6adb9;margin:0 8px 16px;line-height:1.6}
+.rv-g{font-size:12px;font-weight:500;color:#a6adb9;margin:14px 8px 6px;letter-spacing:1px}
+.rv-item{display:block;width:100%;text-align:left;border:0;border-radius:6px;background:transparent;color:#e6e9ee;padding:10px 10px;cursor:pointer;font:inherit;margin-bottom:2px}
+.rv-item b{display:block;font-size:14px;font-weight:600}
+.rv-item span{display:block;font-size:12px;color:#a6adb9;margin-top:1px}
+.rv-item:hover{background:#2d323b}
+.rv-item.on{background:#fff;color:#16181d}
+.rv-item.on span{color:#5b6472}
+.rv-main{padding:22px 28px 48px;min-width:0}
+.rv-title{font-size:20px;font-weight:600;margin:0 0 4px}
+.rv-lead{color:#4b5260;margin:0 0 16px}
+.rv-stage{position:relative}
+.rv-stage>.win{position:absolute;left:0;top:0;transform-origin:0 0}
+.rv-notes{margin-top:18px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;max-width:1180px}
+.rv-notes div{background:#fff;border-radius:8px;padding:14px 16px}
+.rv-notes h3{margin:0 0 6px;font-size:13px;color:#5b6472;font-weight:500}
+.rv-notes ul{margin:0;padding-left:18px}
+.rv-notes li{margin-bottom:3px}
+
+/* 窗口外框：Windows 11 的样子，四个方案共用 */
+.win{background:#fff;border:1px solid #b9bec7;border-radius:8px;overflow:hidden;box-shadow:0 18px 48px -18px rgba(16,24,40,.45)}
+.win-bar{height:32px;background:#f3f3f3;display:flex;align-items:center;justify-content:space-between;font:12px "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;color:#1b1b1b}
+.win-bar .t{display:flex;align-items:center;gap:8px;padding-left:10px}
+.win-bar .ico{width:16px;height:16px;border-radius:3px;background:#2f6fd6;color:#fff;font:700 10px/16px "Segoe UI",sans-serif;text-align:center}
+.win-bar .c{display:flex;height:100%}
+.win-bar .c i{width:46px;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:10px;color:#333}
+.mono{font-family:"JetBrains Mono","Cascadia Mono","Consolas","SF Mono",monospace;font-variant-numeric:tabular-nums}
+
+/* ================= 方案 A：仪器软件 ================= */
+.va{width:1120px;height:728px;background:#ECEDF1;font:13px/1.5 Poppins,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;color:#16181D;display:flex;flex-direction:column}
+.va-top{height:60px;background:#fff;border-bottom:1px solid #E2E4E9;display:flex;align-items:center;justify-content:space-between;padding:0 24px}
+.va-brand b{font-size:19px;font-weight:700;color:#2f6fd6;letter-spacing:1px}
+.va-brand span{font-size:19px;font-weight:500;margin-left:10px;letter-spacing:-.2px}
+.va-meta{font-size:12px;color:#6B7280}
+.va-meta .mono{color:#16181D;font-weight:600;margin-left:4px}
+.va-body{flex:1;min-height:0;display:grid;grid-template-columns:372px minmax(0,1fr);gap:14px;padding:16px 24px 20px}
+.va-panel{background:#fff;border:1px solid #E2E4E9;border-radius:18px;padding:18px 20px}
+.va-panel h2{margin:0;font-size:18px;font-weight:600}
+.va-panel .sub{margin:2px 0 0;font-size:12px;color:#6B7280}
+.va-f{margin-top:18px}
+.va-l{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;font-size:12px;color:#3F4450}
+.va-l em{font-style:normal;font-size:11px;color:#9AA1AC}
+.va-in{height:40px;border-radius:10px;box-shadow:inset 0 0 0 1px #DADDE3;display:flex;align-items:center;justify-content:space-between;padding:0 12px;font-size:15px;font-weight:600}
+.va-in.focus{box-shadow:inset 0 0 0 1.5px #2f6fd6,0 0 0 3px rgba(47,111,214,.14)}
+.va-in u{text-decoration:none;font:400 12px Poppins,"PingFang SC",sans-serif;color:#6B7280}
+.va-in .dot{width:8px;height:8px;border-radius:50%;background:#087A45}
+.va-h{font-size:11px;color:#6B7280;margin-top:6px}
+.va-seg{height:40px;border-radius:10px;background:#F2F3F6;padding:3px;display:grid;grid-template-columns:1fr 1fr}
+.va-seg b,.va-seg span{display:flex;align-items:center;justify-content:center;border-radius:8px;font-size:13px;color:#4B5160;font-weight:400}
+.va-seg b{background:#fff;color:#16181D;font-weight:600;box-shadow:0 1px 2px rgba(16,24,40,.12)}
+.va-links{margin-top:7px;font-size:12px;color:#9AA1AC}
+.va-links a{color:#2f6fd6;margin-right:2px}
+.va-links a.on{color:#16181D;font-weight:600}
+.va-act{margin-top:26px;display:flex;align-items:center;gap:14px;padding-top:18px;border-top:1px solid #F0F1F4}
+.va-round{width:44px;height:44px;border-radius:50%;background:#2f6fd6;box-shadow:0 0 0 4px rgba(47,111,214,.16);color:#fff;display:flex;align-items:center;justify-content:center}
+.va-act b{font-size:14px;font-weight:600}
+.va-act span{display:block;font-size:11px;color:#6B7280;font-weight:400}
+.va-right{display:flex;flex-direction:column;gap:14px;min-height:0}
+.va-code{display:flex;align-items:center;justify-content:space-between;margin-top:14px}
+.va-code .mono{font-size:32px;font-weight:600;letter-spacing:1px;word-spacing:6px}
+.va-line{height:36px;padding:0 14px;border-radius:99px;box-shadow:inset 0 0 0 1.5px #DADDE3;display:inline-flex;align-items:center;font-size:12px;color:#3F4450;background:#fff}
+.va-kv{margin-top:14px;display:grid;grid-template-columns:1fr 1fr;column-gap:36px}
+.va-kv div{display:flex;justify-content:space-between;padding:7px 0;border-top:1px solid #F0F1F4;font-size:13px}
+.va-kv dt{color:#6B7280}
+.va-kv dd{margin:0;font-weight:600}
+.va-hist{flex:1;min-height:0;display:flex;flex-direction:column;padding-bottom:8px}
+.va-hh{display:flex;justify-content:space-between;align-items:flex-end;padding-bottom:12px;border-bottom:1px solid #F0F1F4}
+.va-search{width:200px;height:34px;border-radius:10px;background:#F7F8FA;display:flex;align-items:center;padding:0 12px;font-size:12px;color:#9AA1AC}
+.va-row{display:grid;grid-template-columns:150px 150px 110px 1fr auto;align-items:center;padding:8px 10px;border-radius:10px;font-size:13px}
+.va-row + .va-row{margin-top:2px}
+.va-row.new{background:#EEF3FC}
+.va-row .mono{font-size:12.5px}
+.va-row .g{color:#6B7280}
+.va-row a{font-size:12px;color:#2f6fd6}
+
+/* ================= 方案 B：授权单 ================= */
+.vb{width:1000px;height:708px;display:grid;grid-template-columns:316px minmax(0,1fr);font:13.5px/1.6 "Microsoft YaHei","PingFang SC",sans-serif;color:#1c1c1c;background:#fff}
+.vb-side{border-right:1px solid #d6d3cb;padding:26px 26px 20px;display:flex;flex-direction:column;background:#fbfaf7}
+.vb-side h2{margin:0 0 20px;font:600 15px "Microsoft YaHei","PingFang SC",sans-serif;letter-spacing:2px}
+.vb-f{margin-bottom:20px}
+.vb-f label{display:block;font-size:12px;color:#77726a;margin-bottom:2px}
+.vb-line{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid #bdb9b0;padding:4px 0 6px;font-size:18px}
+.vb-line.on{border-bottom:1.5px solid #1c1c1c}
+.vb-line small{font:12px "Microsoft YaHei","PingFang SC",sans-serif;color:#77726a}
+.vb-opt{display:flex;gap:22px;padding:6px 0;font-size:14px}
+.vb-opt span{display:flex;align-items:center;gap:8px;color:#77726a}
+.vb-opt i{width:12px;height:12px;border:1.5px solid #77726a;display:block}
+.vb-opt .on{color:#1c1c1c;font-weight:600}
+.vb-opt .on i{border-color:#1c1c1c;background:#1c1c1c;box-shadow:inset 0 0 0 2px #fbfaf7}
+.vb-quick{font-size:12px;color:#77726a;margin-top:6px}
+.vb-quick b{color:#1c1c1c;text-decoration:underline;text-underline-offset:3px}
+.vb-btn{height:44px;background:#1c1c1c;color:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;letter-spacing:4px;margin-top:6px}
+.vb-recent{margin-top:auto;font-size:12px;color:#77726a}
+.vb-recent h3{font:600 12px "Microsoft YaHei",sans-serif;color:#1c1c1c;margin:0 0 6px;letter-spacing:1px;display:flex;justify-content:space-between}
+.vb-recent h3 a{font-weight:400;color:#77726a;text-decoration:underline;text-underline-offset:3px}
+.vb-recent div{display:flex;justify-content:space-between;padding:4px 0;border-top:1px solid #e6e3dc}
+.vb-desk{background:#e7e5e0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px}
+.vb-paper{width:560px;background:#fff;border:1px solid #cfccc4;padding:34px 44px 28px;box-shadow:0 1px 0 #cfccc4,0 10px 24px -14px rgba(60,50,30,.35)}
+.vb-ph{display:flex;justify-content:space-between;font-size:12px;color:#77726a;letter-spacing:1px}
+.vb-paper h1{font:700 27px "Songti SC","SimSun","Noto Serif SC",serif;letter-spacing:8px;margin:16px 0 12px}
+.vb-rule{border-top:2px solid #1c1c1c;border-bottom:1px solid #1c1c1c;height:5px}
+.vb-t{width:100%;border-collapse:collapse;margin-top:6px}
+.vb-t td{padding:11px 0;border-bottom:1px solid #e6e3dc;vertical-align:baseline}
+.vb-t td:first-child{width:92px;color:#77726a;font-size:13px}
+.vb-t .big{font-size:28px;font-weight:700;letter-spacing:1px;word-spacing:4px}
+.vb-t .mid{font-size:17px;font-weight:600}
+.vb-t small{color:#77726a;font-size:12.5px;margin-left:6px}
+.vb-small{font-size:12px;color:#77726a;margin:14px 0 0;line-height:1.75}
+.vb-pf{display:flex;justify-content:space-between;margin-top:22px;font-size:13px}
+.vb-pf b{font:700 15px "Songti SC","SimSun",serif;letter-spacing:3px}
+.vb-acts{display:flex;gap:26px;font-size:13px}
+.vb-acts a{color:#1c1c1c;text-decoration:underline;text-underline-offset:4px}
+
+/* ================= 方案 C：台账 ================= */
+.vc{width:1180px;height:708px;display:flex;flex-direction:column;font:13px/1.45 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;color:#1f2329;background:#fff}
+.vc-tool{flex:none;display:flex;align-items:flex-end;gap:12px;padding:12px 16px;background:#f5f6f7;border-bottom:1px solid #d5d8dd}
+.vc-tool label{display:block;font-size:12px;color:#5b6472;margin-bottom:3px}
+.vc-in{height:30px;border:1px solid #aeb4bd;border-radius:3px;background:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 8px;font-size:13.5px}
+.vc-in.focus{border-color:#1f5fbf;box-shadow:0 0 0 2px rgba(31,95,191,.2)}
+.vc-in i{font-style:normal;font-size:9px;color:#5b6472;margin-left:10px}
+.vc-in.ph{color:#9aa1ac}
+.vc-go{height:30px;padding:0 18px;border:1px solid #17499a;border-radius:3px;background:#1f5fbf;color:#fff;display:flex;align-items:center;font-size:13.5px;font-weight:600}
+.vc-new{flex:none;display:flex;align-items:center;gap:16px;padding:9px 16px;background:#fffbe6;border-bottom:1px solid #eadf9f;font-size:13px}
+.vc-new .mono{font-size:19px;font-weight:700;letter-spacing:.5px;word-spacing:3px}
+.vc-new a,.vc td a{color:#1f5fbf}
+.vc-new span{color:#6b5d1e}
+.vc-wrap{flex:1;min-height:0;overflow:hidden}
+.vc table{width:100%;border-collapse:collapse}
+.vc th{background:#eef0f2;text-align:left;font-weight:600;font-size:12.5px;color:#394150;padding:6px 10px;border-bottom:1px solid #c9cdd4;border-right:1px solid #dcdfe4;white-space:nowrap}
+.vc td{padding:6px 10px;border-bottom:1px solid #e8eaed;border-right:1px solid #f0f1f3;white-space:nowrap}
+.vc td.mono{font-size:12.5px}
+.vc td.n{color:#8a94a3;text-align:right;width:44px}
+.vc tr.new td{background:#fffbe6}
+.vc tr.sel td{background:#e8f0fc}
+.vc .perm{font-weight:600}
+.vc-stat{flex:none;height:26px;background:#f5f6f7;border-top:1px solid #d5d8dd;display:flex;align-items:center;justify-content:space-between;padding:0 12px;font-size:12px;color:#5b6472}
+
+/* ================= 方案 D：小对话框 ================= */
+.vd{width:560px;height:544px;background:#f3f3f3;font:14px/1.5 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;color:#1b1b1b;display:flex;flex-direction:column}
+.vd-body{flex:1;padding:22px 26px 0}
+.vd h2{font-size:20px;font-weight:600;margin:0 0 2px}
+.vd .lead{color:#5f5f5f;font-size:13px;margin:0 0 18px}
+.vd-g{background:#fff;border:1px solid #e5e5e5;border-radius:6px;margin-bottom:10px}
+.vd-r{display:grid;grid-template-columns:120px minmax(0,1fr);align-items:center;padding:12px 16px;min-height:56px}
+.vd-r + .vd-r{border-top:1px solid #ededed}
+.vd-r>span small{display:block;color:#5f5f5f;font-size:12px}
+.vd-in{height:32px;border:1px solid #d1d1d1;border-bottom-color:#868686;border-radius:4px;background:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 10px;font-size:15px}
+.vd-in.focus{border-bottom:2px solid #0067c0}
+.vd-in small{font:12px "Segoe UI","Microsoft YaHei",sans-serif;color:#5f5f5f}
+.vd-radio{display:flex;flex-direction:column;gap:8px}
+.vd-radio span{display:flex;align-items:center;gap:9px}
+.vd-radio i{width:18px;height:18px;border-radius:50%;border:1px solid #868686;background:#fff;display:block}
+.vd-radio .on i{border:5px solid #0067c0}
+.vd-out{padding:14px 16px 16px}
+.vd-out .cap{font-size:12px;color:#5f5f5f;display:flex;justify-content:space-between}
+.vd-out .codeline{display:flex;align-items:center;justify-content:space-between;margin-top:4px}
+.vd-out .mono{font-size:26px;font-weight:600;letter-spacing:.5px;word-spacing:4px}
+.vd-btn{height:32px;min-width:84px;padding:0 14px;border:1px solid #d1d1d1;border-bottom-color:#bdbdbd;border-radius:4px;background:#fbfbfb;display:inline-flex;align-items:center;justify-content:center;font-size:14px}
+.vd-btn.accent{background:#0067c0;border-color:#0067c0;color:#fff}
+.vd-foot{flex:none;height:76px;background:#f3f3f3;border-top:1px solid #e5e5e5;display:flex;align-items:center;justify-content:space-between;padding:0 26px}
+.vd-foot div{display:flex;gap:8px}
+
+/* ================= 方案 E：深色 ================= */
+.win.dark{border-color:#0c0d0f}
+.win.dark .win-bar{background:#1c1e22;color:#c9cdd3}
+.win.dark .win-bar .c i{color:#c9cdd3}
+.win.dark .win-bar .ico{background:#e9a23b;color:#1c1e22}
+.ve{width:1100px;height:708px;background:#141518;color:#e4e6ea;font:13.5px/1.5 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;display:grid;grid-template-columns:340px minmax(0,1fr)}
+.ve-left{background:#1c1e22;border-right:1px solid #2b2e34;padding:22px 24px;display:flex;flex-direction:column}
+.ve-brand{font-size:15px;font-weight:600;letter-spacing:3px;color:#fff}
+.ve-brand span{display:block;font-size:11px;font-weight:400;letter-spacing:1px;color:#7d848f;margin-top:2px}
+.ve-h{font-size:11px;letter-spacing:2px;color:#7d848f;margin:26px 0 8px}
+.ve-in{height:42px;background:#141518;border:1px solid #33373e;border-radius:3px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;font-size:17px;color:#fff}
+.ve-in.focus{border-color:#e9a23b}
+.ve-in small{font:12px "Segoe UI","Microsoft YaHei",sans-serif;color:#7d848f}
+.ve-hint{font-size:12px;color:#7d848f;margin-top:6px}
+.ve-tabs{display:flex;gap:22px;border-bottom:1px solid #2b2e34;margin-bottom:12px}
+.ve-tabs span{padding:6px 0 8px;color:#7d848f;font-size:14px}
+.ve-tabs .on{color:#fff;font-weight:600;box-shadow:inset 0 -2px 0 #e9a23b}
+.ve-quick{display:flex;gap:16px;margin-top:8px;font-size:12.5px;color:#7d848f}
+.ve-quick .on{color:#e9a23b}
+.ve-go{margin-top:auto;height:46px;border-radius:3px;background:#e9a23b;color:#191a1d;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;letter-spacing:3px}
+.ve-main{display:flex;flex-direction:column;min-width:0}
+.ve-read{padding:30px 34px 24px;border-bottom:1px solid #2b2e34}
+.ve-read .cap{display:flex;justify-content:space-between;font-size:11px;letter-spacing:2px;color:#7d848f}
+.ve-read .num{font-size:50px;font-weight:600;color:#f3c26b;letter-spacing:1px;word-spacing:10px;margin:10px 0 14px;line-height:1.1}
+.ve-kv{display:flex;gap:40px;font-size:13px;color:#7d848f}
+.ve-kv b{display:block;color:#e4e6ea;font-weight:500;font-size:15px;margin-top:2px}
+.ve-acts{display:flex;gap:10px;margin-top:20px}
+.ve-btn{height:34px;padding:0 16px;border:1px solid #3b4048;border-radius:3px;display:flex;align-items:center;font-size:13px;color:#e4e6ea}
+.ve-list{flex:1;min-height:0;padding:16px 34px}
+.ve-list h4{margin:0 0 6px;font-size:11px;letter-spacing:2px;color:#7d848f;font-weight:400;display:flex;justify-content:space-between}
+.ve-row{display:grid;grid-template-columns:160px 170px 120px 1fr 40px;padding:9px 0;border-bottom:1px solid #24272c;font-size:13px;color:#c2c6cd}
+.ve-row.new{color:#fff}
+.ve-row .g{color:#7d848f}
+.ve-row a{color:#e9a23b;text-align:right}
+
+/* ================= 方案 F：和设备界面同款 ================= */
+.vf{width:1120px;height:708px;display:grid;grid-template-columns:96px 1fr;grid-template-rows:64px 1fr 44px;font:15px/1.4 "Microsoft YaHei","PingFang SC",sans-serif;color:#1f2329;background:#fff}
+.vf-top{grid-column:1 / 3;background:#4d4d4d;color:#fff;display:flex;align-items:stretch;justify-content:space-between}
+.vf-brand{display:flex;align-items:center;gap:12px;padding:0 24px}
+.vf-mark{width:40px;height:40px;border-radius:50%;border:3px solid #fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px}
+.vf-brand b{display:block;font-size:19px;font-weight:800;letter-spacing:2px}
+.vf-brand small{display:block;font-size:9px;letter-spacing:2.5px;color:#d6d6d6}
+.vf-state{min-width:230px;padding:0 26px;background:#30343b;display:flex;flex-direction:column;justify-content:center}
+.vf-state b{font-size:21px;font-weight:800;letter-spacing:4px;line-height:1.25}
+.vf-state span{font-size:12px;color:#f1f1f1}
+.vf-date{display:flex;align-items:center;padding:0 24px;font-size:13px;margin-left:auto}
+.vf-side{grid-row:2 / 4;background:#5c5c5c}
+.vf-nav{height:72px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#fff;font-size:13px;border-bottom:1px solid #4a4a4a}
+.vf-nav.on{background:#2f6fd6}
+.vf-main{padding:16px 20px;display:grid;grid-template-columns:400px minmax(0,1fr);gap:16px;min-height:0}
+.vf-panel{background:#f0f1f3;border-radius:6px;padding:14px 16px}
+.vf-pt{margin:0 0 10px;font-size:15px;font-weight:600;color:#30343b;display:flex;justify-content:space-between;align-items:center}
+.vf-pt small{font-size:12px;font-weight:400;color:#4a5260}
+.vf-field{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:54px;font-size:17px;color:#30343b}
+.vf-field small{font-size:12px;color:#4a5260}
+.vf-inp{height:44px;border:1px solid #7b818c;border-radius:4px;background:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;padding:0 12px}
+.vf-tabs{display:flex;gap:6px}
+.vf-tab{height:44px;min-width:104px;padding:0 12px;border:1px solid #8a8f98;border-radius:4px;background:#fff;display:flex;align-items:center;justify-content:center;font-size:15px}
+.vf-tab.on{background:#2f6fd6;border-color:#2f6fd6;color:#fff}
+.vf-big{height:84px;border-radius:6px;background:#2f6fd6;color:#fff;font-size:30px;letter-spacing:10px;display:flex;align-items:center;justify-content:center;margin-top:14px}
+.vf-code{display:flex;gap:10px}
+.vf-code span{flex:1;height:64px;border:1px solid #7b818c;border-radius:4px;background:#fff;display:flex;align-items:center;justify-content:center;font-size:30px;letter-spacing:3px;font-weight:600}
+.vf-btn{white-space:nowrap;height:44px;padding:0 18px;border-radius:4px;background:#2f6fd6;color:#fff;font-size:16px;display:inline-flex;align-items:center}
+.vf-btn.ghost{background:#fff;color:#1f2329;border:1px solid #8a8f98}
+.vf-tbl{width:100%;border-collapse:collapse;font-size:14px}
+.vf-tbl th{text-align:left;font-weight:600;color:#394150;padding:6px 8px;border-bottom:2px solid #c5c9d0;font-size:13px}
+.vf-tbl td{padding:0 8px;height:40px;border-bottom:1px solid #e1e4e8}
+.vf-foot{background:#4d4d4d;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 24px;font-size:13px}
+
+/* ================= 方案 G：一步一屏 ================= */
+.vg{width:900px;height:668px;background:#fff;color:#111;font:15px/1.6 "Microsoft YaHei","PingFang SC",sans-serif;display:flex;flex-direction:column}
+.vg-top{height:60px;display:flex;align-items:center;justify-content:space-between;padding:0 44px;border-bottom:1px solid #e6e6e6;font-size:13px}
+.vg-top b{font-size:15px;letter-spacing:3px}
+.vg-steps{color:#9a9a9a;display:flex;gap:14px;align-items:center}
+.vg-steps i{width:28px;height:1px;background:#cfcfcf;display:block}
+.vg-steps .done{color:#111}
+.vg-steps .now{color:#111;font-weight:700}
+.vg-top a{color:#111;text-decoration:underline;text-underline-offset:4px}
+.vg-main{flex:1;padding:54px 44px 0}
+.vg-k{font-size:14px;color:#6f6f6f;margin:0}
+.vg-k b{color:#111;font-weight:600}
+.vg-code{font-size:76px;font-weight:700;line-height:1.12;letter-spacing:1px;word-spacing:18px;margin:18px 0 26px}
+.vg-acts{display:flex;align-items:center;gap:26px}
+.vg-btn{height:48px;padding:0 28px;background:#111;color:#fff;display:flex;align-items:center;font-size:16px;letter-spacing:1px}
+.vg-acts a{color:#111;text-decoration:underline;text-underline-offset:5px;font-size:15px}
+.vg-note{margin:34px 0 0;max-width:560px;font-size:13.5px;color:#6f6f6f;line-height:1.8}
+.vg-foot{height:60px;border-top:1px solid #e6e6e6;display:flex;align-items:center;justify-content:space-between;padding:0 44px;font-size:13px;color:#6f6f6f}
+.vg-foot a{color:#111}
+
+/* ================= 方案 H：铭牌 ================= */
+.vh{width:1060px;height:708px;background:#e4e1da;color:#151515;font:13.5px/1.5 "Microsoft YaHei","PingFang SC",sans-serif;display:grid;grid-template-columns:330px minmax(0,1fr);gap:26px;padding:26px 30px}
+.vh-cap{font-size:11px;letter-spacing:2px;color:#5d5a53;display:flex;justify-content:space-between;margin-bottom:6px}
+.vh-cell{border:1.5px solid #151515;background:#f6f4ef;padding:7px 12px 9px;margin-bottom:-1.5px}
+.vh-cell label{display:flex;justify-content:space-between;font-size:10.5px;letter-spacing:1.5px;color:#5d5a53}
+.vh-cell .v{font-size:19px;font-weight:600;margin-top:1px;display:flex;justify-content:space-between;align-items:baseline}
+.vh-cell .v small{font:12px "Microsoft YaHei",sans-serif;font-weight:400;color:#5d5a53}
+.vh-two{display:grid;grid-template-columns:1fr 1fr}
+.vh-two div{border:1.5px solid #151515;margin:0 -1.5px -1.5px 0;height:42px;display:flex;align-items:center;justify-content:center;background:#f6f4ef;font-size:14px}
+.vh-two .on{background:#151515;color:#fff;font-weight:600}
+.vh-go{height:52px;background:#d9480f;color:#fff;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:700;letter-spacing:6px;margin-top:18px}
+.vh-plate{border:2px solid #151515;background:#f6f4ef;position:relative}
+.vh-plate i{position:absolute;width:9px;height:9px;border-radius:50%;border:1.5px solid #151515;background:#e4e1da}
+.vh-ph{display:flex;justify-content:space-between;align-items:baseline;padding:12px 30px 10px;border-bottom:2px solid #151515}
+.vh-ph b{font-size:18px;letter-spacing:6px}
+.vh-ph span{font-size:10.5px;letter-spacing:3px;color:#5d5a53}
+.vh-grid{display:grid;grid-template-columns:1.25fr 1fr .6fr 1fr}
+.vh-grid div{padding:8px 14px 10px;border-right:1.5px solid #151515;border-bottom:1.5px solid #151515}
+.vh-grid div:first-child{padding-left:30px}
+.vh-grid div:last-child{border-right:0}
+.vh-grid label,.vh-codecell label{display:block;font-size:10.5px;letter-spacing:1.5px;color:#5d5a53}
+.vh-grid b{font-size:17px;font-weight:600}
+.vh-codecell{padding:10px 30px 14px;border-bottom:2px solid #151515}
+.vh-codecell .mono{font-size:41px;font-weight:700;letter-spacing:.5px;word-spacing:8px;line-height:1.15;white-space:nowrap}
+.vh-pf{display:flex;justify-content:space-between;padding:7px 30px;font-size:11px;letter-spacing:2px;background:#151515;color:#f6f4ef}
+.vh-acts{display:flex;gap:10px;margin:14px 0 18px}
+.vh-btn{height:36px;padding:0 16px;border:1.5px solid #151515;background:#f6f4ef;display:flex;align-items:center;font-size:13px}
+.vh-t{width:100%;border-collapse:collapse;font-size:13px}
+.vh-t th{text-align:left;font-size:10.5px;letter-spacing:1.5px;color:#5d5a53;font-weight:400;padding:5px 0;border-bottom:1.5px solid #151515}
+.vh-t td{padding:7px 0;border-bottom:1px solid #c9c5bc}
+</style>
+</head>
+<body>
+<div class="rv">
+  <aside class="rv-list">
+    <h1>发码工具 · 设计方案</h1>
+    <p>八个不同的方向，内容相同，都是“刚生成一个码”时的样子。点名字切换。</p>
+    <div id="list"></div>
+  </aside>
+  <div class="rv-main">
+    <h2 class="rv-title" id="title"></h2>
+    <p class="rv-lead" id="lead"></p>
+    <div class="rv-stage" id="stage"></div>
+    <div class="rv-notes" id="notes"></div>
+  </div>
+</div>
+
+<!-- ================= 方案 A ================= -->
+<template id="tpl-a">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="va">
+  <div class="va-top">
+    <div class="va-brand"><b>矿源科技</b><span>授权码</span></div>
+    <div class="va-meta">今天<span class="mono">2026-12-29</span>　·　不联网</div>
+  </div>
+  <div class="va-body">
+    <section class="va-panel">
+      <h2>发一个码</h2>
+      <p class="sub">按机器码生成 · 只对这一台设备有效</p>
+      <div class="va-f">
+        <div class="va-l"><span>机器码</span><em>客户屏幕上的 12 位数字</em></div>
+        <div class="va-in mono">4835 9490 1167<span class="dot"></span></div>
+        <div class="va-h">这台设备发过 3 次 · 上一次可用到 2026-12-31</div>
+      </div>
+      <div class="va-f">
+        <div class="va-l"><span>授权到什么时候</span></div>
+        <div class="va-seg"><b>用到某一天</b><span>永久</span></div>
+      </div>
+      <div class="va-f">
+        <div class="va-l"><span>可以用到</span><em>这一天还能用</em></div>
+        <div class="va-in focus mono">2027-01-29<u>共 31 天</u></div>
+        <div class="va-links"><a class="on">1 个月</a> · <a>3 个月</a> · <a>6 个月</a> · <a>1 年</a></div>
+      </div>
+      <div class="va-act">
+        <div class="va-round"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>
+        <b>生成授权码<span>生成后自动记入发码记录</span></b>
+      </div>
+    </section>
+    <div class="va-right">
+      <section class="va-panel">
+        <h2>授权码</h2>
+        <p class="sub">2026-12-29 00:46 生成 · 已记入记录</p>
+        <div class="va-code"><span class="mono">7341 4923 5722 2202</span><span style="display:flex;gap:8px"><span class="va-line">复制</span><span class="va-line">复制发给客户的话</span></span></div>
+        <dl class="va-kv">
+          <div><dt>机器码</dt><dd class="mono">4835 9490 1167</dd></div>
+          <div><dt>可用到</dt><dd class="mono">2027-01-29</dd></div>
+          <div><dt>一共</dt><dd class="mono">31 天</dd></div>
+          <div><dt>以前的码</dt><dd>已作废</dd></div>
+        </dl>
+      </section>
+      <section class="va-panel va-hist">
+        <div class="va-hh">
+          <div><h2>发码记录</h2><p class="sub">5 条 · 存在 授权码记录.csv</p></div>
+          <div class="va-search">按机器码或授权码查找</div>
+        </div>
+        <div style="margin-top:8px">
+          <div class="va-row new"><span class="mono g">2026-12-29 00:46</span><span class="mono">4835 9490 1167</span><span class="mono">2027-01-29</span><span class="mono">7341 4923 5722 2202</span><a>复制</a></div>
+          <div class="va-row"><span class="mono g">2026-12-12 09:20</span><span class="mono">1002 0030 0400</span><span>永久</span><span class="mono">0926 0145 8686 3171</span><a>复制</a></div>
+          <div class="va-row"><span class="mono g">2026-11-28 15:03</span><span class="mono">4835 9490 1167</span><span class="mono">2026-12-31</span><span class="mono">5771 9157 0664 6397</span><a>复制</a></div>
+          <div class="va-row"><span class="mono g">2026-11-02 10:41</span><span class="mono">4827 1936 5501</span><span class="mono">2027-02-02</span><span class="mono">6993 8353 0343 0075</span><a>复制</a></div>
+          <div class="va-row"><span class="mono g">2026-10-30 16:12</span><span class="mono">4835 9490 1167</span><span class="mono">2026-11-30</span><span class="mono">0521 5252 9377 0322</span><a>复制</a></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div></div>
+</template>
+
+<!-- ================= 方案 B ================= -->
+<template id="tpl-b">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vb">
+  <div class="vb-side">
+    <h2>出具授权单</h2>
+    <div class="vb-f"><label>机器码</label><div class="vb-line mono">4835 9490 1167<small>12 位</small></div></div>
+    <div class="vb-f"><label>授权方式</label><div class="vb-opt"><span class="on"><i></i>用到某一天</span><span><i></i>永久</span></div></div>
+    <div class="vb-f">
+      <label>有效期至</label>
+      <div class="vb-line on mono">2027-01-29<small>共 31 天</small></div>
+      <div class="vb-quick"><b>1 个月</b>　3 个月　6 个月　1 年</div>
+    </div>
+    <div class="vb-btn">出具</div>
+    <div class="vb-recent">
+      <h3>最近出具 <a>全部记录（5）</a></h3>
+      <div><span class="mono">4835 9490 1167</span><span>至 2027-01-29</span></div>
+      <div><span class="mono">1002 0030 0400</span><span>永久</span></div>
+      <div><span class="mono">4835 9490 1167</span><span>至 2026-12-31</span></div>
+      <div><span class="mono">4827 1936 5501</span><span>至 2027-02-02</span></div>
+    </div>
+  </div>
+  <div class="vb-desk">
+    <div class="vb-paper">
+      <div class="vb-ph"><span>矿源科技 · 矿石智能分选机</span><span class="mono">No. 20261229-01</span></div>
+      <h1>设备使用授权单</h1>
+      <div class="vb-rule"></div>
+      <table class="vb-t">
+        <tr><td>机器码</td><td class="mono mid">4835 9490 1167</td></tr>
+        <tr><td>授权码</td><td class="mono big">7341 4923 5722 2202</td></tr>
+        <tr><td>有效期至</td><td class="mid">2027 年 1 月 29 日<small>含当日，共 31 天</small></td></tr>
+        <tr><td>出具日期</td><td>2026 年 12 月 29 日</td></tr>
+      </table>
+      <p class="vb-small">在设备屏幕的授权码窗口中输入上面 16 位数字，设备即可使用至有效期。本授权码只对上述机器码的设备有效；出具新的授权单后，本单的授权码作废。</p>
+      <div class="vb-pf"><span>出具单位</span><b>矿源科技</b></div>
+    </div>
+    <div class="vb-acts"><a>复制授权码</a><a>复制整段文字</a><a>存成图片</a><a>打印</a></div>
+  </div>
+</div></div>
+</template>
+
+<!-- ================= 方案 C ================= -->
+<template id="tpl-c">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具 — 矿源科技</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vc">
+  <div class="vc-tool">
+    <div><label>机器码</label><div class="vc-in mono" style="width:176px">4835 9490 1167</div></div>
+    <div><label>授权方式</label><div class="vc-in" style="width:136px">用到某一天<i>▼</i></div></div>
+    <div><label>可用到（共 31 天）</label><div class="vc-in mono focus" style="width:150px">2027-01-29<i>▼</i></div></div>
+    <div><label>客户 / 备注（可不填）</label><div class="vc-in" style="width:230px">宏达矿业 2 号线</div></div>
+    <div class="vc-go">生成授权码</div>
+  </div>
+  <div class="vc-new">
+    <span>刚生成</span><span class="mono">7341 4923 5722 2202</span>
+    <span>机器码 4835 9490 1167，可用到 2027-01-29</span>
+    <span style="margin-left:auto;display:flex;gap:16px"><a>复制授权码</a><a>复制发给客户的话</a></span>
+  </div>
+  <div class="vc-wrap">
+    <table>
+      <thead><tr><th style="width:44px"></th><th>发码时间</th><th>机器码</th><th>客户 / 备注</th><th>可用到</th><th>天数</th><th>授权码</th><th>状态</th><th></th></tr></thead>
+      <tbody>
+        <tr class="new"><td class="n">12</td><td class="mono">2026-12-29 00:46</td><td class="mono">4835 9490 1167</td><td>宏达矿业 2 号线</td><td class="mono">2027-01-29</td><td class="mono">31</td><td class="mono"><b>7341 4923 5722 2202</b></td><td>现在有效</td><td><a>复制</a></td></tr>
+        <tr><td class="n">11</td><td class="mono">2026-12-12 09:20</td><td class="mono">1002 0030 0400</td><td>鑫源选矿厂</td><td class="perm">永久</td><td class="mono">—</td><td class="mono">0926 0145 8686 3171</td><td>现在有效</td><td><a>复制</a></td></tr>
+        <tr><td class="n">10</td><td class="mono">2026-12-05 14:02</td><td class="mono">7720 4418 0932</td><td>北山铁矿</td><td class="mono">2027-03-05</td><td class="mono">90</td><td class="mono">2884 1073 9920 4516</td><td>现在有效</td><td><a>复制</a></td></tr>
+        <tr><td class="n">9</td><td class="mono">2026-11-28 15:03</td><td class="mono">4835 9490 1167</td><td>宏达矿业 2 号线</td><td class="mono">2026-12-31</td><td class="mono">33</td><td class="mono">5771 9157 0664 6397</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">8</td><td class="mono">2026-11-20 11:30</td><td class="mono">3306 5521 7784</td><td>—</td><td class="mono">2026-12-20</td><td class="mono">30</td><td class="mono">1450 6632 0871 9954</td><td style="color:#a3231b">已到期</td><td><a>复制</a></td></tr>
+        <tr><td class="n">7</td><td class="mono">2026-11-02 10:41</td><td class="mono">4827 1936 5501</td><td>宏达矿业 1 号线</td><td class="mono">2027-02-02</td><td class="mono">92</td><td class="mono">6993 8353 0343 0075</td><td>现在有效</td><td><a>复制</a></td></tr>
+        <tr><td class="n">6</td><td class="mono">2026-10-30 16:12</td><td class="mono">4835 9490 1167</td><td>宏达矿业 2 号线</td><td class="mono">2026-11-30</td><td class="mono">31</td><td class="mono">0521 5252 9377 0322</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">5</td><td class="mono">2026-10-18 09:05</td><td class="mono">7720 4418 0932</td><td>北山铁矿</td><td class="mono">2026-12-05</td><td class="mono">48</td><td class="mono">9015 2247 3368 1102</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">4</td><td class="mono">2026-10-08 13:47</td><td class="mono">1002 0030 0400</td><td>鑫源选矿厂</td><td class="mono">2026-12-08</td><td class="mono">61</td><td class="mono">3379 8040 1265 7781</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">3</td><td class="mono">2026-09-30 10:10</td><td class="mono">4835 9490 1167</td><td>宏达矿业 2 号线</td><td class="mono">2026-10-30</td><td class="mono">30</td><td class="mono">6102 4459 8873 0246</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">2</td><td class="mono">2026-09-30 10:02</td><td class="mono">4827 1936 5501</td><td>宏达矿业 1 号线</td><td class="mono">2026-11-02</td><td class="mono">33</td><td class="mono">7248 0915 3360 5527</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+        <tr><td class="n">1</td><td class="mono">2026-09-18 16:26</td><td class="mono">3306 5521 7784</td><td>—</td><td class="mono">2026-11-20</td><td class="mono">63</td><td class="mono">8456 1190 2734 6608</td><td style="color:#8a94a3">已被新码取代</td><td><a>复制</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="vc-stat"><span>共 12 条 · 5 台设备 · 查找：<u>按机器码、客户或授权码</u></span><span>记录文件 D:\矿源工具\授权码记录.csv　|　今天 2026-12-29　|　不联网</span></div>
+</div></div>
+</template>
+
+<!-- ================= 方案 D ================= -->
+<template id="tpl-d">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vd">
+  <div class="vd-body">
+    <h2>生成授权码</h2>
+    <p class="lead">矿源科技 · 矿石智能分选机　　今天 2026-12-29</p>
+    <div class="vd-g">
+      <div class="vd-r"><span>机器码<small>12 位数字</small></span><div class="vd-in mono">4835 9490 1167<small>发过 3 次，上次到 2026-12-31</small></div></div>
+      <div class="vd-r">
+        <span>授权方式</span>
+        <div class="vd-radio">
+          <span class="on"><i></i>用到某一天</span>
+          <span><i></i>永久（已付清）</span>
+        </div>
+      </div>
+      <div class="vd-r"><span>可用到<small>当天还能用</small></span><div class="vd-in focus mono">2027-01-29<small>共 31 天</small></div></div>
+    </div>
+    <div class="vd-g vd-out">
+      <div class="cap"><span>授权码</span><span>2026-12-29 00:46 生成，已记入记录</span></div>
+      <div class="codeline"><span class="mono">7341 4923 5722 2202</span><span class="vd-btn">复制</span></div>
+    </div>
+  </div>
+  <div class="vd-foot">
+    <span class="vd-btn">发码记录…</span>
+    <div><span class="vd-btn accent">生成</span><span class="vd-btn">关闭</span></div>
+  </div>
+</div></div>
+</template>
+
+<!-- ================= 方案 E ================= -->
+<template id="tpl-e">
+<div class="win dark"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="ve">
+  <div class="ve-left">
+    <div class="ve-brand">矿源科技<span>授权码生成工具 · 离线</span></div>
+    <div class="ve-h">设备</div>
+    <div class="ve-in mono">4835 9490 1167<small>12 位</small></div>
+    <div class="ve-hint">发过 3 次 · 上一次可用到 2026-12-31</div>
+    <div class="ve-h">授权</div>
+    <div class="ve-tabs"><span class="on">用到某一天</span><span>永久</span></div>
+    <div class="ve-in focus mono">2027-01-29<small>共 31 天</small></div>
+    <div class="ve-quick"><span class="on">1 个月</span><span>3 个月</span><span>6 个月</span><span>1 年</span></div>
+    <div class="ve-go">生成</div>
+  </div>
+  <div class="ve-main">
+    <div class="ve-read">
+      <div class="cap"><span>授权码</span><span>2026-12-29 00:46 · 已记入记录</span></div>
+      <div class="num mono">7341 4923 5722 2202</div>
+      <div class="ve-kv">
+        <span>机器码<b class="mono">4835 9490 1167</b></span>
+        <span>可用到<b class="mono">2027-01-29</b></span>
+        <span>一共<b class="mono">31 天</b></span>
+        <span>这台设备以前的码<b>已作废</b></span>
+      </div>
+      <div class="ve-acts"><span class="ve-btn">复制授权码</span><span class="ve-btn">复制发给客户的话</span></div>
+    </div>
+    <div class="ve-list">
+      <h4><span>发码记录 · 5 条</span><span>按机器码查找</span></h4>
+      <div class="ve-row new"><span class="mono g">2026-12-29 00:46</span><span class="mono">4835 9490 1167</span><span class="mono">2027-01-29</span><span class="mono">7341 4923 5722 2202</span><a>复制</a></div>
+      <div class="ve-row"><span class="mono g">2026-12-12 09:20</span><span class="mono">1002 0030 0400</span><span>永久</span><span class="mono">0926 0145 8686 3171</span><a>复制</a></div>
+      <div class="ve-row"><span class="mono g">2026-11-28 15:03</span><span class="mono">4835 9490 1167</span><span class="mono">2026-12-31</span><span class="mono">5771 9157 0664 6397</span><a>复制</a></div>
+      <div class="ve-row"><span class="mono g">2026-11-02 10:41</span><span class="mono">4827 1936 5501</span><span class="mono">2027-02-02</span><span class="mono">6993 8353 0343 0075</span><a>复制</a></div>
+      <div class="ve-row"><span class="mono g">2026-10-30 16:12</span><span class="mono">4835 9490 1167</span><span class="mono">2026-11-30</span><span class="mono">0521 5252 9377 0322</span><a>复制</a></div>
+    </div>
+  </div>
+</div></div>
+</template>
+
+<!-- ================= 方案 F ================= -->
+<template id="tpl-f">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vf">
+  <div class="vf-top">
+    <div class="vf-brand"><div class="vf-mark">K</div><div><b>矿源科技</b><small>KUANGYUANKEJI</small></div></div>
+    <div class="vf-state"><b>发码工具</b><span>不联网，本机计算</span></div>
+    <div class="vf-date">当前时间　2026/12/29 00:46</div>
+  </div>
+  <nav class="vf-side">
+    <div class="vf-nav on"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v16M12 4v16M18 4v16M4 9h4M10 15h4M16 8h4"/></svg>发码</div>
+    <div class="vf-nav"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>记录</div>
+    <div class="vf-nav"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>说明</div>
+  </nav>
+  <div class="vf-main">
+    <section class="vf-panel" style="display:flex;flex-direction:column">
+      <h3 class="vf-pt">填写 <small>三项都填好才能生成</small></h3>
+      <div class="vf-field"><span>机器码 <small>12 位</small></span><div class="vf-inp mono" style="width:216px">4835 9490 1167</div></div>
+      <div class="vf-field"><span>授权方式</span><div class="vf-tabs"><div class="vf-tab on">用到某一天</div><div class="vf-tab">永久</div></div></div>
+      <div class="vf-field"><span>可用到 <small>共 31 天</small></span><div class="vf-inp mono" style="width:216px">2027-01-29</div></div>
+      <div class="vf-field" style="min-height:44px"><span></span><div class="vf-tabs"><div class="vf-tab on" style="min-width:0;height:36px;font-size:13px">1 个月</div><div class="vf-tab" style="min-width:0;height:36px;font-size:13px">3 个月</div><div class="vf-tab" style="min-width:0;height:36px;font-size:13px">6 个月</div><div class="vf-tab" style="min-width:0;height:36px;font-size:13px">1 年</div></div></div>
+      <div style="font-size:12px;color:#4a5260;margin-top:auto">这台设备发过 3 次码，上一次可用到 2026-12-31。</div>
+      <div class="vf-big">生成</div>
+    </section>
+    <div style="display:flex;flex-direction:column;gap:16px;min-height:0">
+      <section class="vf-panel">
+        <h3 class="vf-pt">授权码 <small>和设备上输入的地方一样，四位一组</small></h3>
+        <div class="vf-code mono"><span>7341</span><span>4923</span><span>5722</span><span>2202</span></div>
+        <div style="font-size:14px;color:#30343b;margin-top:10px">机器码 <b class="mono">4835 9490 1167</b>　可用到 <b class="mono">2027-01-29</b>　共 31 天</div>
+        <div style="display:flex;gap:8px;margin-top:10px"><span class="vf-btn">复制授权码</span><span class="vf-btn ghost">复制发给客户的话</span></div>
+      </section>
+      <section class="vf-panel" style="flex:1;min-height:0">
+        <h3 class="vf-pt">最近发码 <small>全部记录在“记录”页</small></h3>
+        <table class="vf-tbl">
+          <thead><tr><th>发码时间</th><th>机器码</th><th>可用到</th><th>授权码</th></tr></thead>
+          <tbody>
+            <tr><td>12-29 00:46</td><td class="mono">4835 9490 1167</td><td class="mono">2027-01-29</td><td class="mono">7341 4923 5722 2202</td></tr>
+            <tr><td>12-12 09:20</td><td class="mono">1002 0030 0400</td><td>永久</td><td class="mono">0926 0145 8686 3171</td></tr>
+            <tr><td>11-28 15:03</td><td class="mono">4835 9490 1167</td><td class="mono">2026-12-31</td><td class="mono">5771 9157 0664 6397</td></tr>
+            <tr><td>11-02 10:41</td><td class="mono">4827 1936 5501</td><td class="mono">2027-02-02</td><td class="mono">6993 8353 0343 0075</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+  </div>
+  <div class="vf-foot"><span>授权码生成工具　v1.0</span><span>记录文件　D:\矿源工具\授权码记录.csv</span></div>
+</div></div>
+</template>
+
+<!-- ================= 方案 G ================= -->
+<template id="tpl-g">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vg">
+  <div class="vg-top">
+    <b>矿源科技</b>
+    <div class="vg-steps"><span class="done">机器码</span><i></i><span class="done">期限</span><i></i><span class="now">授权码</span></div>
+    <a>发码记录</a>
+  </div>
+  <div class="vg-main">
+    <p class="vg-k">机器码 <b class="mono">4835 9490 1167</b>　·　可以用到 <b class="mono">2027-01-29</b>，共 31 天</p>
+    <div class="vg-code mono">7341 4923<br />5722 2202</div>
+    <div class="vg-acts"><span class="vg-btn">复制授权码</span><a>复制发给客户的话</a><a>再发一个</a></div>
+    <p class="vg-note">把这 16 位数字发给客户，在设备屏幕的授权码窗口里输入。这个码只对这一台设备有效；这台设备以前发的码已经作废。</p>
+  </div>
+  <div class="vg-foot"><a>← 改期限</a><span>2026-12-29 00:46 生成 · 已记入发码记录</span></div>
+</div></div>
+</template>
+
+<!-- ================= 方案 H ================= -->
+<template id="tpl-h">
+<div class="win"><div class="win-bar"><div class="t"><span class="ico">K</span>授权码生成工具</div><div class="c"><i>—</i><i>☐</i><i>✕</i></div></div>
+<div class="vh">
+  <div>
+    <div class="vh-cap"><span>填写</span><span>2026-12-29</span></div>
+    <div class="vh-cell"><label><span>机器码</span><span>MACHINE NO.</span></label><div class="v mono">4835 9490 1167</div></div>
+    <div style="margin-top:14px">
+      <div class="vh-cap" style="margin-bottom:6px"><span>授权方式</span></div>
+      <div class="vh-two"><div class="on">用到某一天</div><div>永久</div></div>
+    </div>
+    <div class="vh-cell" style="margin-top:14px"><label><span>有效期至</span><span>VALID UNTIL</span></label><div class="v mono">2027-01-29<small>共 31 天</small></div></div>
+    <div class="vh-two" style="grid-template-columns:repeat(4,1fr);margin-top:0"><div class="on" style="height:34px;font-size:12.5px">1 个月</div><div style="height:34px;font-size:12.5px">3 个月</div><div style="height:34px;font-size:12.5px">6 个月</div><div style="height:34px;font-size:12.5px">1 年</div></div>
+    <div class="vh-go">生成</div>
+    <p style="font-size:12px;color:#5d5a53;margin:14px 0 0;line-height:1.7">这台设备发过 3 次码，上一次可用到 2026-12-31。生成新码后，以前的码作废。</p>
+  </div>
+  <div>
+    <div class="vh-cap"><span>授权</span><span>No. 20261229-01</span></div>
+    <div class="vh-plate">
+      <i style="left:9px;top:9px"></i><i style="right:9px;top:9px"></i><i style="left:9px;bottom:8px;background:#151515;border-color:#f6f4ef"></i><i style="right:9px;bottom:8px;background:#151515;border-color:#f6f4ef"></i>
+      <div class="vh-ph"><b>设备使用授权</b><span>AUTHORIZATION</span></div>
+      <div class="vh-grid">
+        <div><label>机器码 MACHINE NO.</label><b class="mono">4835 9490 1167</b></div>
+        <div><label>有效期至 VALID UNTIL</label><b class="mono">2027-01-29</b></div>
+        <div><label>天数 DAYS</label><b class="mono">31</b></div>
+        <div><label>发码日期 ISSUED</label><b class="mono">2026-12-29</b></div>
+      </div>
+      <div class="vh-codecell"><label>授权码 AUTH CODE</label><div class="mono">7341 4923 5722 2202</div></div>
+      <div class="vh-pf"><span>矿源科技　矿石智能分选机</span><span>KUANGYUAN TECHNOLOGY</span></div>
+    </div>
+    <div class="vh-acts"><span class="vh-btn">复制授权码</span><span class="vh-btn">复制发给客户的话</span><span class="vh-btn">存成图片</span></div>
+    <div class="vh-cap"><span>发码记录 · 5 条</span><span>查找</span></div>
+    <table class="vh-t">
+      <thead><tr><th>发码时间</th><th>机器码</th><th>有效期至</th><th>授权码</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">2026-12-12 09:20</td><td class="mono">1002 0030 0400</td><td>永久</td><td class="mono">0926 0145 8686 3171</td></tr>
+        <tr><td class="mono">2026-11-28 15:03</td><td class="mono">4835 9490 1167</td><td class="mono">2026-12-31</td><td class="mono">5771 9157 0664 6397</td></tr>
+        <tr><td class="mono">2026-11-02 10:41</td><td class="mono">4827 1936 5501</td><td class="mono">2027-02-02</td><td class="mono">6993 8353 0343 0075</td></tr>
+        <tr><td class="mono">2026-10-30 16:12</td><td class="mono">4835 9490 1167</td><td class="mono">2026-11-30</td><td class="mono">0521 5252 9377 0322</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div></div>
+</template>
+
+<script>
+const V = [
+  {
+    id: "a", w: 1122, h: 762, name: "方案 A · 仪器软件", sub: "灰底白面板，和我们做设备软件是一个路子",
+    lead: "灰色工作区上几块白面板，只有一种蓝。数字全部用等宽字，授权码是一行大字，不放进格子里。",
+    notes: {
+      "看点": ["主要动作是一个圆按钮，其余都是细线和字", "机器码输满后只亮一个小绿点，不出现大勾大色块", "快捷期限是一行文字，不是一排按钮"],
+      "适合": ["希望它和设备上的界面、我们其它软件看起来是一家的", "发码的人每次只发一两个，想看得清楚"],
+      "要知道的": ["正式做时换成和设备软件同一套字体，要把字体打进程序里，exe 会大一点", "窗口较大（1120×760），小屏笔记本上占满屏"],
+    },
+  },
+  {
+    id: "b", w: 1002, h: 742, name: "方案 B · 授权单", sub: "生成的结果是一张单据",
+    lead: "左边填，右边直接出一张“设备使用授权单”。可以存成图片或打印，发给客户的是一张正式的单子，而不是一串数字。",
+    notes: {
+      "看点": ["黑白为主，标题用宋体，像盖章前的单据", "输入框只有一条底线，没有圆角卡片", "每张单有编号，方便和客户对账"],
+      "适合": ["发码要走手续：财务确认付款后出单，发给客户留底", "希望客户收到的东西看起来正式"],
+      "要知道的": ["“存成图片”“打印”“单号”是新功能，要多做", "记录列表收在“全部记录”里，不常驻在画面上"],
+    },
+  },
+  {
+    id: "c", w: 1182, h: 742, name: "方案 C · 台账", sub: "表格是主角，像财务软件",
+    lead: "整个窗口就是一本发码台账。上面一行填完直接生成，新的一条插在最上面。能看出每台设备现在有效的是哪个码。",
+    notes: {
+      "看点": ["信息最密，一屏能看十几条", "多一列“客户 / 备注”，知道机器码是谁家的", "“状态”一列：现在有效、已被新码取代、已到期"],
+      "适合": ["设备多、要经常回头查“这台上次发到哪天”", "发码的人习惯 Excel 和财务软件"],
+      "要知道的": ["“客户 / 备注”和“状态”是新功能，要多做", "样子最朴素，没有什么设计感"],
+    },
+  },
+  {
+    id: "d", w: 562, h: 578, name: "方案 D · 小对话框", sub: "像 Windows 自带的小工具",
+    lead: "一个小窗口，样子跟 Windows 11 的设置页一样。填三项、点生成、复制，完事。",
+    notes: {
+      "看点": ["用的是系统本来的控件样子：单选圆点、标准按钮", "窗口小，不挡别的东西", "没有任何装饰"],
+      "适合": ["只想要一个顺手的小工具，不在意好不好看", "发码的人电脑屏幕小"],
+      "要知道的": ["发码记录要点“发码记录…”另开一个窗口看", "做起来最快，现在的程序改动最小"],
+    },
+  },
+  {
+    group: "第二批", id: "e", w: 1102, h: 742, name: "方案 E · 深色", sub: "深底，授权码像仪表读数",
+    lead: "整个窗口是深色的，只有一种琥珀色。授权码是画面上最大的一行字，像仪表上的读数。",
+    notes: {
+      "看点": ["没有卡片，区域之间只靠一条细线分开", "颜色只有黑、灰、琥珀三种", "按钮和输入框都是直角"],
+      "适合": ["想要一眼看上去“专业、像工控软件”", "发码的人长时间开着它"],
+      "要知道的": ["深色在投影和打印出来的说明书里不好看清", "和设备上浅色的界面不是一个样子"],
+    },
+  },
+  {
+    group: "第二批", id: "f", w: 1122, h: 742, name: "方案 F · 和设备同款", sub: "就是设备触摸屏上的那套样子",
+    lead: "顶栏、侧栏、灰色面板、大按钮，全部照设备界面来。客户一看就知道这是同一个产品的配套工具。",
+    notes: {
+      "看点": ["顶栏有矿源科技的标志，和设备屏幕一模一样", "授权码分四格显示，和设备上输入授权码的地方对应", "按钮大，鼠标和触摸屏都好点"],
+      "适合": ["希望工具和设备是成套的", "客户已经认可了设备界面的样子"],
+      "要知道的": ["设备界面是为触摸屏设计的，放在电脑上显得粗大", "左边的“记录”“说明”要各做一页"],
+    },
+  },
+  {
+    group: "第二批", id: "g", w: 902, h: 702, name: "方案 G · 一步一屏", sub: "每次只做一件事，字很大",
+    lead: "分三步走：填机器码、选期限、看授权码，每一步占一整屏。图上是最后一步。只有黑白两色。",
+    notes: {
+      "看点": ["一屏只有一件事，不会填错地方", "授权码占了半个窗口，隔着桌子都看得清", "没有任何框和底色"],
+      "适合": ["发码的人不常用电脑，要越简单越好", "想要干净、有分量的感觉"],
+      "要知道的": ["发一个码要点三次“下一步”，比一屏填完慢", "发码记录要点右上角另外看"],
+    },
+  },
+  {
+    group: "第二批", id: "h", w: 1062, h: 742, name: "方案 H · 铭牌", sub: "像设备上的那块铭牌",
+    lead: "生成的结果是一块“铭牌”：粗黑线框、分格、中英文小标签。黑、米白，加一个橙色的生成按钮。",
+    notes: {
+      "看点": ["样子来自设备机身上的铭牌，有工业设备的味道", "所有东西都是直角、粗线，没有圆角和阴影", "铭牌可以存成图片发给客户"],
+      "适合": ["想要有辨识度、一看就是做设备的厂家出的", "客户收到的东西要有点正式感"],
+      "要知道的": ["风格比较强，不是人人都喜欢", "“存成图片”是新功能，要多做"],
+    },
+  },
+];
+const list = document.getElementById("list");
+list.innerHTML = V.map((v, i) => (i === 0 || v.group !== V[i - 1].group ? `<h2 class="rv-g">${v.group || "第一批"}</h2>` : "") + `<button class="rv-item" data-i="${i}"><b>${v.name}</b><span>${v.sub}</span></button>`).join("");
+let cur = 0;
+function show(i) {
+  cur = i;
+  const v = V[i];
+  document.getElementById("title").textContent = v.name;
+  document.getElementById("lead").textContent = v.lead;
+  const stage = document.getElementById("stage");
+  stage.innerHTML = "";
+  stage.appendChild(document.getElementById("tpl-" + v.id).content.cloneNode(true));
+  document.getElementById("notes").innerHTML = Object.entries(v.notes)
+    .map(([k, items]) => `<div><h3>${k}</h3><ul>${items.map((t) => `<li>${t}</li>`).join("")}</ul></div>`)
+    .join("");
+  list.querySelectorAll(".rv-item").forEach((b, n) => b.classList.toggle("on", n === i));
+  fit();
+  if (location.hash !== "#" + v.id) history.replaceState(null, "", "#" + v.id);
+}
+function fit() {
+  const v = V[cur];
+  const stage = document.getElementById("stage");
+  const s = Math.min(1, stage.clientWidth / v.w);
+  stage.firstElementChild.style.transform = `scale(${s})`;
+  stage.style.height = v.h * s + "px";
+}
+list.addEventListener("click", (e) => {
+  const b = e.target.closest(".rv-item");
+  if (b) show(Number(b.dataset.i));
+});
+window.addEventListener("resize", fit);
+show(location.hash ? Math.max(0, V.findIndex((v) => "#" + v.id === location.hash)) : 4);
+</script>
+</body>
+</html>

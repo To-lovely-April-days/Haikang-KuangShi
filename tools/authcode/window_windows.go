@@ -33,7 +33,7 @@ func openWindow(url string) func() {
 		// 单独的临时资料目录：不动用户自己的浏览器，窗口也不会并进已经开着的浏览器里
 		profile, _ := os.MkdirTemp("", "authcode-")
 		cmd := exec.Command(exe,
-			"--app="+url, "--user-data-dir="+profile, "--window-size=1120,800",
+			"--app="+url, "--user-data-dir="+profile, "--window-size=576,600",
 			"--no-first-run", "--no-default-browser-check", "--disable-extensions",
 			"--disable-sync", "--disable-background-mode", "--disable-features=Translate")
 		if err := cmd.Start(); err == nil {
