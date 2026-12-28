@@ -33,7 +33,7 @@ func openWindow(url string) func() {
 		// 单独的临时资料目录：不动用户自己的浏览器，窗口也不会并进已经开着的浏览器里
 		profile, _ := os.MkdirTemp("", "authcode-")
 		cmd := exec.Command(exe,
-			"--app="+url, "--user-data-dir="+profile, "--window-size=780,920",
+			"--app="+url, "--user-data-dir="+profile, "--window-size=1120,800",
 			"--no-first-run", "--no-default-browser-check", "--disable-extensions",
 			"--disable-sync", "--disable-background-mode", "--disable-features=Translate")
 		if err := cmd.Start(); err == nil {
@@ -50,6 +50,15 @@ func openWindow(url string) func() {
 	// 没找到 Edge / Chrome：用默认浏览器开
 	exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	return func() {}
+}
+
+// revealFile 在资源管理器里打开记录文件所在的文件夹并选中它；文件还没有时只打开文件夹。
+func revealFile(path string) {
+	if _, err := os.Stat(path); err != nil {
+		exec.Command("explorer", filepath.Dir(path)).Start()
+		return
+	}
+	exec.Command("explorer", "/select,"+path).Start()
 }
 
 // fatal 弹一个错误框（本程序没有命令行窗口，打印出来没人看得到）。

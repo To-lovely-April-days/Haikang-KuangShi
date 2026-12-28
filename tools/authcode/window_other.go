@@ -21,6 +21,15 @@ func openWindow(url string) func() {
 	return func() {}
 }
 
+func revealFile(path string) {
+	if os.Getenv("AUTHCODE_PRINT_URL") != "" {
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		exec.Command("open", "-R", path).Start()
+	}
+}
+
 func fatal(msg string) {
 	fmt.Fprintln(os.Stderr, msg)
 	os.Exit(1)

@@ -167,7 +167,7 @@ func (a *app) handleCode(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code": group(code), "machine": group(machine), "until": until,
-		"days": days, "permanent": in.Permanent, "saved": saved,
+		"days": days, "permanent": in.Permanent, "saved": saved, "at": row[0],
 	})
 }
 
@@ -229,6 +229,14 @@ func main() {
 	})
 	mux.HandleFunc("/api/code", a.guard(a.handleCode))
 	mux.HandleFunc("/api/history", a.guard(a.handleHistory))
+	mux.HandleFunc("/api/reveal", a.guard(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			fail(w, http.StatusMethodNotAllowed, "只能用 POST")
+			return
+		}
+		revealFile(a.record)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
 	mux.HandleFunc("/api/ping", a.guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))

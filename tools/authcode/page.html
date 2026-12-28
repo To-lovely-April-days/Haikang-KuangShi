@@ -4,73 +4,254 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>授权码生成工具</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232b5fc7'/%3E%3Cpath d='M11 8v16M11 16l9-8M13.5 14l7 10' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <style>
-  html,body{margin:0;background:#e9ebee;font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1f2329;font-size:16px;line-height:1.6}
-  .wrap{max-width:720px;margin:0 auto;padding:22px 20px 40px}
-  h1{font-size:22px;margin:0 0 2px}
-  .sub{color:#4a5260;font-size:13px;margin:0 0 16px}
-  .card{background:#fff;border-radius:8px;padding:18px 22px;margin-bottom:14px}
-  label{display:block;font-weight:600;margin:14px 0 6px}
-  label:first-child{margin-top:0}
-  #dated label{margin-top:14px}
-  input[type=text],input[type=date]{width:100%;box-sizing:border-box;height:48px;border:1px solid #7b818c;border-radius:4px;padding:0 12px;font-size:20px;font-family:inherit}
-  .row{display:flex;gap:10px}
-  .pick{flex:1;height:48px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:17px;font-family:inherit;cursor:pointer}
-  .pick.on{background:#2f6fd6;border-color:#2f6fd6;color:#fff}
-  .go{width:100%;height:52px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font-size:19px;font-family:inherit;margin-top:18px;cursor:pointer}
-  .go:disabled{background:#d5d9df;color:#4a5260;cursor:default}
-  .hint{color:#4a5260;font-size:13px;margin:4px 0 0}
-  .bad{color:#a3231b;font-weight:600;margin:10px 0 0}
-  .code{font-size:34px;font-weight:700;letter-spacing:3px;margin:6px 0;user-select:all}
-  .copy{height:40px;padding:0 18px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:15px;font-family:inherit;cursor:pointer}
-  table{width:100%;border-collapse:collapse;font-size:14px}
-  th{text-align:left;color:#394150;padding:6px 8px;border-bottom:2px solid #c5c9d0}
-  td{padding:6px 8px;border-bottom:1px solid #e1e4e8;white-space:nowrap}
-  .file{word-break:break-all}
+  :root{
+    --bg:#f2f3f5; --surface:#fff; --line:#dde1e6; --line-strong:#c3c9d2;
+    --text:#1c2128; --muted:#5f6b7a; --faint:#8a94a3;
+    --primary:#2b5fc7; --primary-dark:#234fa6; --primary-soft:#eaf0fb;
+    --ok:#1c6b35; --ok-soft:#e7f3ea; --warn:#7a5200; --warn-soft:#fbf4e4; --warn-line:#e3c98a; --bad:#a3231b;
+    --mono:"Cascadia Mono","Consolas","SF Mono","Menlo",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{background:var(--bg);color:var(--text);font:14px/1.55 "Microsoft YaHei UI","Microsoft YaHei","Segoe UI","PingFang SC",sans-serif;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+  button,input{font:inherit;color:inherit}
+  button{cursor:pointer}
+  :focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+
+  /* ---- 顶栏 ---- */
+  header{flex:none;height:56px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 24px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .mark{width:30px;height:30px;border-radius:50%;border:2px solid var(--text);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px}
+  .brand b{font-size:16px;font-weight:600;letter-spacing:.5px}
+  .brand span{color:var(--muted);font-size:13px;padding-left:12px;margin-left:2px;border-left:1px solid var(--line)}
+  .meta{display:flex;align-items:center;gap:18px;color:var(--muted);font-size:13px}
+  .meta b{color:var(--text);font-weight:500;font-variant-numeric:tabular-nums}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px}
+
+  /* ---- 主体：左边填，右边看 ---- */
+  main{flex:1;min-height:0;display:grid;grid-template-columns:388px minmax(0,1fr);gap:16px;padding:16px 24px 18px}
+  .col{display:flex;flex-direction:column;gap:16px;min-height:0}
+  .col:first-child{overflow:auto;gap:12px}
+  .panel{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+  .panel-h{height:44px;padding:0 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:600}
+  .panel-h small{font-weight:400;color:var(--muted);font-size:12.5px}
+  .panel-b{padding:18px}
+
+  .step{display:flex;gap:12px}
+  .step + .step{margin-top:20px}
+  .num{flex:none;width:22px;height:22px;border-radius:50%;border:1px solid var(--line-strong);color:var(--muted);font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:1px;font-variant-numeric:tabular-nums}
+  .step.done .num{border-color:var(--ok);background:var(--ok);color:#fff}
+  .step-main{flex:1;min-width:0}
+  .label{font-weight:600;margin-bottom:8px;display:flex;justify-content:space-between;align-items:baseline}
+  .label small{font-weight:400;color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
+  .label small.ok{color:var(--ok)}
+
+  .field{width:100%;height:44px;border:1px solid var(--line-strong);border-radius:6px;background:#fff;padding:0 12px;transition:border-color .12s,box-shadow .12s}
+  .field:hover{border-color:#9aa3b0}
+  .field:focus{outline:0;border-color:var(--primary);box-shadow:0 0 0 3px rgba(43,95,199,.16)}
+  #machine{font-family:var(--mono);font-size:21px;letter-spacing:1.5px}
+  #machine::placeholder{color:#b6bdc8;letter-spacing:1.5px}
+  .note{color:var(--muted);font-size:12.5px;margin-top:7px;min-height:19px}
+  .note b{color:var(--text);font-weight:500}
+
+  .seg{display:grid;grid-template-columns:1fr 1fr;padding:3px;border-radius:7px;background:#e9ecf0}
+  .seg button{height:36px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--muted)}
+  .seg button.on{background:#fff;border-color:var(--line);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(20,30,50,.08)}
+
+  .presets{display:flex;gap:6px;margin-bottom:8px}
+  .presets button{flex:1;height:30px;border:1px solid var(--line-strong);border-radius:5px;background:#fff;font-size:13px;color:var(--text)}
+  .presets button:hover{border-color:var(--primary);color:var(--primary)}
+  .presets button.on{border-color:var(--primary);background:var(--primary-soft);color:var(--primary-dark);font-weight:600}
+  #until{font-size:16px;font-variant-numeric:tabular-nums}
+
+  .warnbox{border:1px solid var(--warn-line);background:var(--warn-soft);border-radius:6px;padding:11px 13px;color:var(--warn);font-size:13px}
+  .warnbox label{display:flex;align-items:center;gap:8px;margin-top:9px;color:var(--text);font-weight:600;cursor:pointer}
+  .warnbox input{width:17px;height:17px;accent-color:var(--primary)}
+
+  .primary{width:100%;height:46px;margin-top:22px;border:0;border-radius:6px;background:var(--primary);color:#fff;font-size:15.5px;font-weight:600;letter-spacing:1px;transition:background .12s}
+  .primary:hover{background:var(--primary-dark)}
+  .primary:disabled{background:#d3d8df;color:#7b8594;cursor:default}
+  .error{color:var(--bad);font-size:13px;font-weight:600;margin-top:10px}
+
+  .tips{margin:0;padding:0 6px 0 24px;color:var(--muted);font-size:12.5px;line-height:1.75}
+  .tips li::marker{color:var(--line-strong)}
+
+  /* ---- 结果 ---- */
+  .empty{color:var(--faint);padding:34px 0;text-align:center;font-size:13.5px}
+  .codeline{display:flex;align-items:center;gap:10px}
+  .digits{display:flex;gap:8px}
+  .digits span{min-width:104px;height:58px;padding:0 10px;border:1px solid var(--line-strong);border-radius:6px;background:#fafbfc;display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:29px;font-weight:600;letter-spacing:3px}
+  .facts{display:grid;grid-template-columns:repeat(4,auto);justify-content:start;gap:4px 36px;margin-top:16px}
+  .facts dt{color:var(--muted);font-size:12.5px}
+  .facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
+  .actions{display:flex;gap:10px;margin-top:16px}
+  .btn{height:36px;padding:0 14px;border:1px solid var(--line-strong);border-radius:6px;background:#fff;display:inline-flex;align-items:center;gap:7px;font-size:13.5px}
+  .btn:hover{border-color:var(--primary);color:var(--primary)}
+  .btn.main{border-color:var(--primary);background:var(--primary);color:#fff}
+  .btn.main:hover{background:var(--primary-dark);color:#fff}
+  .btn svg{flex:none}
+  .msg{margin-top:12px;padding:10px 12px;border-radius:6px;background:#f5f6f8;color:var(--muted);font-size:13px;user-select:text}
+
+  /* ---- 记录 ---- */
+  .hist{flex:1;min-height:0;display:flex;flex-direction:column}
+  .search{width:210px;height:30px;border:1px solid var(--line-strong);border-radius:5px;padding:0 10px;font-size:13px;font-weight:400;background:#fff}
+  .search:focus{outline:0;border-color:var(--primary);box-shadow:0 0 0 3px rgba(43,95,199,.16)}
+  .scroll{flex:1;min-height:0;overflow:auto}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  th{position:sticky;top:0;background:#f7f8fa;text-align:left;font-weight:500;color:var(--muted);font-size:12.5px;padding:8px 10px;border-bottom:1px solid var(--line)}
+  td{padding:9px 10px;border-bottom:1px solid #edeff2;white-space:nowrap}
+  th:first-child,td:first-child{padding-left:18px}
+  th:last-child,td:last-child{padding:0 12px 0 0;text-align:right}
+  td.code,td.mc{font-family:var(--mono);font-size:13px}
+  tr.new td{background:var(--primary-soft)}
+  tbody tr:hover td{background:#f7f9fc}
+  tr.new:hover td{background:var(--primary-soft)}
+  .tag{display:inline-block;padding:0 8px;border-radius:10px;background:var(--ok-soft);color:var(--ok);font-size:12.5px;font-weight:600;line-height:20px}
+  .icon{width:28px;height:28px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center}
+  .icon:hover{border-color:var(--line-strong);color:var(--primary);background:#fff}
+  .foot{flex:none;padding:9px 18px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--muted);font-size:12.5px}
+  .foot span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .link{border:0;background:none;color:var(--primary);padding:0;font-size:12.5px;white-space:nowrap}
+  .link:hover{text-decoration:underline}
+
+  .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,12px);background:#1c2128;color:#fff;padding:9px 16px;border-radius:6px;font-size:13.5px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+
+  @media (max-width:920px){
+    body{height:auto}
+    main{grid-template-columns:1fr}
+    .hist{min-height:340px}
+    .digits span{min-width:0;flex:1;font-size:24px}
+    .digits{flex:1}
+    .facts{grid-template-columns:repeat(2,auto)}
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>授权码生成工具</h1>
-  <p class="sub">矿石分选机 · 分期锁机。不需要联网。这个程序请妥善保管，不要发给客户。</p>
+<header>
+  <div class="brand">
+    <div class="mark" aria-hidden="true">K</div>
+    <b>矿源科技</b><span>授权码生成工具</span>
+  </div>
+  <div class="meta">
+    <span>今天 <b>{{TODAY}}</b></span>
+    <span><i class="dot"></i>不联网，本机计算</span>
+  </div>
+</header>
 
-  <div class="card">
-    <label for="machine">机器码（客户屏幕上显示的 12 位数字）</label>
-    <input id="machine" type="text" inputmode="numeric" placeholder="例如 4827 1936 5501" autocomplete="off" autofocus />
+<main>
+  <div class="col">
+    <section class="panel">
+      <div class="panel-h">生成授权码</div>
+      <div class="panel-b">
+        <div class="step" id="s1">
+          <div class="num">1</div>
+          <div class="step-main">
+            <div class="label"><label for="machine">机器码</label><small id="count">0 / 12</small></div>
+            <input class="field" id="machine" type="text" inputmode="numeric" placeholder="0000 0000 0000" autocomplete="off" spellcheck="false" autofocus />
+            <div class="note" id="machine-note">客户屏幕上显示的 12 位数字。</div>
+          </div>
+        </div>
 
-    <label>授权类型</label>
-    <div class="row">
-      <button class="pick on" id="t-dated" type="button">用到某一天</button>
-      <button class="pick" id="t-perm" type="button">永久（已付清）</button>
-    </div>
+        <div class="step done" id="s2">
+          <div class="num">2</div>
+          <div class="step-main">
+            <div class="label">授权类型</div>
+            <div class="seg" role="tablist">
+              <button id="t-dated" class="on" type="button" role="tab">用到某一天</button>
+              <button id="t-perm" type="button" role="tab">永久</button>
+            </div>
+          </div>
+        </div>
 
-    <div id="dated">
-      <label for="until">可以用到哪一天（这一天还能用）</label>
-      <input id="until" type="date" value="{{DEFAULT_UNTIL}}" min="{{TOMORROW}}" />
-      <p class="hint">出厂加密、每期续期都选这一项，填下一期的到期日期。最长 2047 天。今天是 {{TODAY}}，如果不对请先把电脑的日期改对。</p>
-    </div>
+        <div class="step done" id="s3">
+          <div class="num">3</div>
+          <div class="step-main">
+            <div id="dated">
+              <div class="label"><label for="until">可以用到哪一天</label><small id="days"></small></div>
+              <div class="presets" id="presets">
+                <button type="button" data-m="1">1 个月</button>
+                <button type="button" data-m="3">3 个月</button>
+                <button type="button" data-m="6">6 个月</button>
+                <button type="button" data-m="12">1 年</button>
+              </div>
+              <input class="field" id="until" type="date" value="{{DEFAULT_UNTIL}}" min="{{TOMORROW}}" />
+              <div class="note">这一天还能用，第二天开始锁机。出厂加密和每期续期都选这一项。</div>
+            </div>
+            <div id="perm" hidden>
+              <div class="label">永久解锁</div>
+              <div class="warnbox">
+                输入后这台设备不再到期，码发出去就收不回来。
+                <label><input type="checkbox" id="paid" /> 已确认这台设备的货款付清</label>
+              </div>
+            </div>
+          </div>
+        </div>
 
-    <button class="go" id="go" type="button">生成授权码</button>
-    <p class="bad" id="err" hidden></p>
+        <button class="primary" id="go" type="button" disabled>生成授权码</button>
+        <div class="error" id="err" hidden></div>
+        </section>
+    <ul class="tips">
+      <li>授权码只对填的这一台设备有效。</li>
+      <li>发了新码，这台设备以前的码就作废。</li>
+      <li>设备上连续输错 5 次，要等 10 分钟才能再输。</li>
+      <li>到期按设备自己记的日期算，改时间绕不过去。</li>
+    </ul>
   </div>
 
-  <div class="card" id="out" hidden>
-    <div class="hint" id="out-title"></div>
-    <div class="code" id="code"></div>
-    <button class="copy" id="copy" type="button">复制</button>
-    <p class="hint" id="out-note"></p>
-  </div>
+  <div class="col">
+    <section class="panel">
+      <div class="panel-h">授权码<small id="out-sub"></small></div>
+      <div class="panel-b">
+        <div class="empty" id="empty">填好左边三项，点“生成授权码”，结果显示在这里。</div>
+        <div id="out" hidden>
+          <div class="codeline"><div class="digits" id="digits"></div></div>
+          <dl class="facts">
+            <div><dt>机器码</dt><dd id="f-machine"></dd></div>
+            <div><dt>可用到</dt><dd id="f-until"></dd></div>
+            <div><dt>天数</dt><dd id="f-days"></dd></div>
+            <div><dt>发码时间</dt><dd id="f-at"></dd></div>
+          </dl>
+          <div class="actions">
+            <button class="btn main" id="copy" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+              复制授权码
+            </button>
+            <button class="btn" id="copy-msg" type="button">复制发给客户的话</button>
+          </div>
+          <div class="msg" id="msg"></div>
+        </div>
+      </div>
+    </section>
 
-  <div class="card">
-    <b>发过的码</b>
-    <p class="hint file" id="file"></p>
-    <table><thead><tr><th>发码时间</th><th>机器码</th><th>可用到</th><th>授权码</th></tr></thead><tbody id="hist"></tbody></table>
+    <section class="panel hist">
+      <div class="panel-h">
+        <span>发码记录 <small id="hist-count"></small></span>
+        <input class="search" id="q" type="text" placeholder="按机器码或授权码查找" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>发码时间</th><th>机器码</th><th>可用到</th><th>授权码</th><th style="width:1%"></th></tr></thead>
+          <tbody id="hist"></tbody>
+        </table>
+      </div>
+      <div class="foot">
+        <span id="file" title=""></span>
+        <button class="link" id="reveal" type="button">打开所在文件夹</button>
+      </div>
+    </section>
   </div>
-</div>
+</main>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 const TOKEN = "{{TOKEN}}";
+const TODAY = "{{TODAY}}";
+const MAX_DAYS = 2047;
 const $ = (id) => document.getElementById(id);
+
 async function call(path, body) {
   const r = await fetch(path, {
     method: body ? "POST" : "GET",
@@ -83,55 +264,173 @@ async function call(path, body) {
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const group = (s) => s.replace(/(\d{4})(?=\d)/g, "$1 ");
+const digitsOf = (s) => s.replace(/\D/g, "");
 
+let toastTimer;
+function toast(text) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 1600);
+}
+async function copy(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = Object.assign(document.createElement("textarea"), { value: text });
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  toast(what + "已复制");
+}
+
+// ---- 日期 ----
+const parse = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const pad = (n) => String(n).padStart(2, "0");
+const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = parse(TODAY);
+function addMonths(n) {
+  const d = new Date(today.getFullYear(), today.getMonth() + n, 1);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(today.getDate(), last)); // 31 号加一个月：落在下个月的最后一天
+  return d;
+}
+const daysTo = (s) => (s ? Math.round((parse(s) - today) / 86400000) : NaN);
+$("until").max = iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() + MAX_DAYS));
+
+// ---- 表单状态 ----
 let permanent = false;
+let rows = [];
+let newest = "";
+
+function refresh() {
+  const m = digitsOf($("machine").value);
+  const okMachine = m.length === 12;
+  $("count").textContent = okMachine ? "12 位，格式正确" : `${m.length} / 12`;
+  $("count").className = okMachine ? "ok" : "";
+  $("s1").classList.toggle("done", okMachine);
+
+  // 这台设备以前发过没有
+  const note = $("machine-note");
+  if (!okMachine) note.textContent = "客户屏幕上显示的 12 位数字。";
+  else {
+    const mine = rows.filter((r) => digitsOf(r.machine) === m);
+    note.innerHTML = mine.length
+      ? `这台设备发过 <b>${mine.length}</b> 次码，上一次 ${esc(mine[0].at.slice(0, 10))}，可用到 <b>${esc(mine[0].until)}</b>。`
+      : "这台设备还没有发过码。";
+  }
+
+  let okStep3;
+  if (permanent) okStep3 = $("paid").checked;
+  else {
+    const n = daysTo($("until").value);
+    okStep3 = n >= 1 && n <= MAX_DAYS;
+    $("days").textContent = Number.isNaN(n) ? "" : n < 1 ? "要晚于今天" : n > MAX_DAYS ? `最长 ${MAX_DAYS} 天` : `从今天起 ${n} 天`;
+    $("days").className = okStep3 ? "" : "";
+    for (const b of $("presets").children) b.classList.toggle("on", iso(addMonths(Number(b.dataset.m))) === $("until").value);
+  }
+  $("s3").classList.toggle("done", okStep3);
+  $("go").disabled = !(okMachine && okStep3);
+  $("go").textContent = permanent ? "生成永久授权码" : "生成授权码";
+}
+
 function pick(p) {
   permanent = p;
   $("t-dated").classList.toggle("on", !p);
   $("t-perm").classList.toggle("on", p);
   $("dated").hidden = p;
+  $("perm").hidden = !p;
+  $("paid").checked = false;
+  refresh();
 }
 $("t-dated").onclick = () => pick(false);
 $("t-perm").onclick = () => pick(true);
-$("machine").oninput = (e) => (e.target.value = group(e.target.value.replace(/\D/g, "").slice(0, 12)));
-$("machine").onkeydown = (e) => e.key === "Enter" && $("go").click();
+$("paid").onchange = refresh;
+$("until").oninput = refresh;
+$("presets").onclick = (e) => {
+  const m = e.target.dataset?.m;
+  if (!m) return;
+  $("until").value = iso(addMonths(Number(m)));
+  refresh();
+};
+$("machine").oninput = (e) => {
+  e.target.value = group(digitsOf(e.target.value).slice(0, 12));
+  $("err").hidden = true;
+  refresh();
+};
+$("machine").onkeydown = (e) => e.key === "Enter" && !$("go").disabled && $("go").click();
 
+// ---- 记录 ----
+function renderHistory() {
+  const q = digitsOf($("q").value);
+  const list = q ? rows.filter((r) => digitsOf(r.machine).includes(q) || digitsOf(r.code).includes(q)) : rows;
+  $("hist-count").textContent = rows.length ? (q ? `${list.length} / ${rows.length} 条` : `${rows.length} 条`) : "";
+  $("hist").innerHTML = list.length
+    ? list
+        .map(
+          (r) => `<tr class="${r.code === newest ? "new" : ""}">
+            <td>${esc(r.at)}</td><td class="mc">${esc(r.machine)}</td>
+            <td>${r.until === "永久" ? '<span class="tag">永久</span>' : esc(r.until)}</td>
+            <td class="code">${esc(r.code)}</td>
+            <td><button class="icon" type="button" title="复制这个授权码" aria-label="复制这个授权码" data-code="${esc(r.code)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button></td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="5" style="color:var(--faint);padding:26px 18px;text-align:center">${rows.length ? "没有找到。" : "还没有发过码。"}</td></tr>`;
+}
+$("q").oninput = renderHistory;
+$("hist").onclick = (e) => {
+  const b = e.target.closest("button[data-code]");
+  if (b) copy(digitsOf(b.dataset.code), "授权码");
+};
 async function loadHistory() {
   try {
     const h = await call("/api/history");
-    $("file").textContent = "记录保存在：" + h.file + "（可以用 Excel 打开；换电脑时把这个文件一起带走）";
-    $("hist").innerHTML = h.rows.length
-      ? h.rows.map((r) => `<tr><td>${esc(r.at)}</td><td>${esc(r.machine)}</td><td>${esc(r.until)}</td><td>${esc(r.code)}</td></tr>`).join("")
-      : `<tr><td colspan="4" style="color:#4a5260">还没有</td></tr>`;
+    rows = h.rows;
+    $("file").textContent = "记录文件：" + h.file;
+    $("file").title = h.file;
   } catch (e) {
     $("file").textContent = "读不到记录：" + e.message;
   }
+  renderHistory();
+  refresh();
 }
+$("reveal").onclick = () => call("/api/reveal", {}).catch((e) => toast(e.message));
 
+// ---- 生成 ----
 $("go").onclick = async () => {
   $("err").hidden = true;
   $("go").disabled = true;
   try {
     const r = await call("/api/code", { machine: $("machine").value, until: $("until").value, permanent });
+    newest = r.code;
+    $("empty").hidden = true;
     $("out").hidden = false;
-    $("out-title").textContent = `机器码 ${r.machine} 的授权码`;
-    $("code").textContent = r.code;
-    $("out-note").textContent =
-      (r.permanent
-        ? "输入后这台设备永久解锁，不再到期。"
-        : `输入后这台设备可以用到 ${r.until}（含当天），一共 ${r.days} 天。这个码只对这台设备有效；以后发了新码，这个码就不能再用。`) +
-      (r.saved ? "" : " 注意：这一条没能写进记录文件，请自己另外记下来。");
-    $("copy").textContent = "复制";
-    $("copy").onclick = () => navigator.clipboard.writeText(r.code.replace(/ /g, "")).then(() => ($("copy").textContent = "已复制"));
-    $("out").scrollIntoView({ behavior: "smooth", block: "nearest" });
-    loadHistory();
+    $("out-sub").textContent = r.saved ? "已写入记录" : "这一条没能写进记录文件，请另外记下来";
+    $("digits").innerHTML = r.code.split(" ").map((g) => `<span>${g}</span>`).join("");
+    $("f-machine").textContent = r.machine;
+    $("f-until").textContent = r.permanent ? "永久" : r.until;
+    $("f-days").textContent = r.permanent ? "不限" : r.days + " 天";
+    $("f-at").textContent = r.at;
+    const text = r.permanent
+      ? `机器码 ${r.machine} 的授权码：${r.code}。输入后设备永久解锁。在设备屏幕上的授权码窗口里输入这 16 位数字即可。`
+      : `机器码 ${r.machine} 的授权码：${r.code}。可以用到 ${r.until}（含当天）。在设备屏幕上的授权码窗口里输入这 16 位数字即可。`;
+    $("msg").textContent = text;
+    $("copy").onclick = () => copy(digitsOf(r.code), "授权码");
+    $("copy-msg").onclick = () => copy(text, "这段话");
+    if (permanent) pick(true); // 发完一个永久码：把“已付清”的勾去掉，下一个要重新确认
+    await loadHistory();
   } catch (e) {
     $("err").textContent = e.message || String(e);
     $("err").hidden = false;
   }
-  $("go").disabled = false;
+  refresh();
 };
 
+refresh();
 loadHistory();
 // 每 2 秒报一次平安：窗口关掉后程序发现没人报了，自己退出
 setInterval(() => call("/api/ping").catch(() => {}), 2000);
