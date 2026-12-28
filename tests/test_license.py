@@ -72,12 +72,20 @@ def test_code_roundtrip_and_rejects():
 
 
 def test_known_vectors_for_the_tool():
-    """发码工具（tools/授权码生成工具.html）页面里的自检用的就是这两个数，改算法时两边一起改。"""
+    """发码工具（tools/授权码生成工具.exe 和 .html）里的自检用的就是这两个数，改算法时几边一起改。"""
     assert L.encode_code(MACHINE, issue=date(2026, 12, 29), days=30) == "1292475911159323"
     assert L.encode_code(MACHINE, issue=date(2026, 12, 29), permanent=True) == "0570185213240737"
     tool = (Path(__file__).parent.parent / "tools" / "授权码生成工具.html").read_text("utf-8")
     assert "1292475911159323" in tool and "0570185213240737" in tool
     assert L.SECRET.hex() in tool
+    # exe 版（tools/authcode，Go 写的）：密钥和自检用的数也是这一组；算法本身由它自己的 go test 核对
+    src = Path(__file__).parent.parent / "tools" / "authcode"
+    code = (src / "code.go").read_text("utf-8")
+    assert L.SECRET.hex() in code
+    assert "1292475911159323" in code and "0570185213240737" in code
+    vectors = (src / "code_test.go").read_text("utf-8")
+    assert L.encode_code("000000000001", issue=date(2031, 6, 15), days=2047) in vectors
+    assert L.encode_code("999999999999", issue=date(2026, 1, 1), days=1) in vectors
 
 
 def test_lock_extend_and_permanent(tmp_path: Path):

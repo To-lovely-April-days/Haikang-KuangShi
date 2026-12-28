@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>授权码生成工具</title>
+<style>
+  html,body{margin:0;background:#e9ebee;font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1f2329;font-size:16px;line-height:1.6}
+  .wrap{max-width:720px;margin:0 auto;padding:22px 20px 40px}
+  h1{font-size:22px;margin:0 0 2px}
+  .sub{color:#4a5260;font-size:13px;margin:0 0 16px}
+  .card{background:#fff;border-radius:8px;padding:18px 22px;margin-bottom:14px}
+  label{display:block;font-weight:600;margin:14px 0 6px}
+  label:first-child{margin-top:0}
+  #dated label{margin-top:14px}
+  input[type=text],input[type=date]{width:100%;box-sizing:border-box;height:48px;border:1px solid #7b818c;border-radius:4px;padding:0 12px;font-size:20px;font-family:inherit}
+  .row{display:flex;gap:10px}
+  .pick{flex:1;height:48px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:17px;font-family:inherit;cursor:pointer}
+  .pick.on{background:#2f6fd6;border-color:#2f6fd6;color:#fff}
+  .go{width:100%;height:52px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font-size:19px;font-family:inherit;margin-top:18px;cursor:pointer}
+  .go:disabled{background:#d5d9df;color:#4a5260;cursor:default}
+  .hint{color:#4a5260;font-size:13px;margin:4px 0 0}
+  .bad{color:#a3231b;font-weight:600;margin:10px 0 0}
+  .code{font-size:34px;font-weight:700;letter-spacing:3px;margin:6px 0;user-select:all}
+  .copy{height:40px;padding:0 18px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:15px;font-family:inherit;cursor:pointer}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th{text-align:left;color:#394150;padding:6px 8px;border-bottom:2px solid #c5c9d0}
+  td{padding:6px 8px;border-bottom:1px solid #e1e4e8;white-space:nowrap}
+  .file{word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>授权码生成工具</h1>
+  <p class="sub">矿石分选机 · 分期锁机。不需要联网。这个程序请妥善保管，不要发给客户。</p>
+
+  <div class="card">
+    <label for="machine">机器码（客户屏幕上显示的 12 位数字）</label>
+    <input id="machine" type="text" inputmode="numeric" placeholder="例如 4827 1936 5501" autocomplete="off" autofocus />
+
+    <label>授权类型</label>
+    <div class="row">
+      <button class="pick on" id="t-dated" type="button">用到某一天</button>
+      <button class="pick" id="t-perm" type="button">永久（已付清）</button>
+    </div>
+
+    <div id="dated">
+      <label for="until">可以用到哪一天（这一天还能用）</label>
+      <input id="until" type="date" value="{{DEFAULT_UNTIL}}" min="{{TOMORROW}}" />
+      <p class="hint">出厂加密、每期续期都选这一项，填下一期的到期日期。最长 2047 天。今天是 {{TODAY}}，如果不对请先把电脑的日期改对。</p>
+    </div>
+
+    <button class="go" id="go" type="button">生成授权码</button>
+    <p class="bad" id="err" hidden></p>
+  </div>
+
+  <div class="card" id="out" hidden>
+    <div class="hint" id="out-title"></div>
+    <div class="code" id="code"></div>
+    <button class="copy" id="copy" type="button">复制</button>
+    <p class="hint" id="out-note"></p>
+  </div>
+
+  <div class="card">
+    <b>发过的码</b>
+    <p class="hint file" id="file"></p>
+    <table><thead><tr><th>发码时间</th><th>机器码</th><th>可用到</th><th>授权码</th></tr></thead><tbody id="hist"></tbody></table>
+  </div>
+</div>
+
+<script>
+const TOKEN = "{{TOKEN}}";
+const $ = (id) => document.getElementById(id);
+async function call(path, body) {
+  const r = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "X-Token": TOKEN, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "出错了（" + r.status + "）");
+  return data;
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const group = (s) => s.replace(/(\d{4})(?=\d)/g, "$1 ");
+
+let permanent = false;
+function pick(p) {
+  permanent = p;
+  $("t-dated").classList.toggle("on", !p);
+  $("t-perm").classList.toggle("on", p);
+  $("dated").hidden = p;
+}
+$("t-dated").onclick = () => pick(false);
+$("t-perm").onclick = () => pick(true);
+$("machine").oninput = (e) => (e.target.value = group(e.target.value.replace(/\D/g, "").slice(0, 12)));
+$("machine").onkeydown = (e) => e.key === "Enter" && $("go").click();
+
+async function loadHistory() {
+  try {
+    const h = await call("/api/history");
+    $("file").textContent = "记录保存在：" + h.file + "（可以用 Excel 打开；换电脑时把这个文件一起带走）";
+    $("hist").innerHTML = h.rows.length
+      ? h.rows.map((r) => `<tr><td>${esc(r.at)}</td><td>${esc(r.machine)}</td><td>${esc(r.until)}</td><td>${esc(r.code)}</td></tr>`).join("")
+      : `<tr><td colspan="4" style="color:#4a5260">还没有</td></tr>`;
+  } catch (e) {
+    $("file").textContent = "读不到记录：" + e.message;
+  }
+}
+
+$("go").onclick = async () => {
+  $("err").hidden = true;
+  $("go").disabled = true;
+  try {
+    const r = await call("/api/code", { machine: $("machine").value, until: $("until").value, permanent });
+    $("out").hidden = false;
+    $("out-title").textContent = `机器码 ${r.machine} 的授权码`;
+    $("code").textContent = r.code;
+    $("out-note").textContent =
+      (r.permanent
+        ? "输入后这台设备永久解锁，不再到期。"
+        : `输入后这台设备可以用到 ${r.until}（含当天），一共 ${r.days} 天。这个码只对这台设备有效；以后发了新码，这个码就不能再用。`) +
+      (r.saved ? "" : " 注意：这一条没能写进记录文件，请自己另外记下来。");
+    $("copy").textContent = "复制";
+    $("copy").onclick = () => navigator.clipboard.writeText(r.code.replace(/ /g, "")).then(() => ($("copy").textContent = "已复制"));
+    $("out").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    loadHistory();
+  } catch (e) {
+    $("err").textContent = e.message || String(e);
+    $("err").hidden = false;
+  }
+  $("go").disabled = false;
+};
+
+loadHistory();
+// 每 2 秒报一次平安：窗口关掉后程序发现没人报了，自己退出
+setInterval(() => call("/api/ping").catch(() => {}), 2000);
+</script>
+</body>
+</html>
