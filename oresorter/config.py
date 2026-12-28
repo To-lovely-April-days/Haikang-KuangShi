@@ -186,6 +186,40 @@ class OutputsParams(StrictModel):
     feeder: bool = Field(False, description="给料机")
 
 
+class MachineParams(StrictModel):
+    """整机流程（总控用，docs/01 §3.1.1）：运行 / 停止 / 清灰时的等待，开机自检，关机。"""
+
+    feed_on_wait_s: float = Field(
+        4.0, ge=0, le=60, description="开料前等待：各盒子开始分选后等这么久再开供料（秒）"
+    )
+    feed_off_wait_s: float = Field(
+        4.0, ge=0, le=60, description="停料后等待：关供料后等这么久再让各盒子停止（秒）"
+    )
+    clean_gap_s: float = Field(2.0, ge=0, le=30, description="清灰多次时每两次之间停多久（秒）")
+    pressure_low: int = Field(
+        0,
+        ge=0,
+        le=10000,
+        description="气压不足的门槛（0.1 kPa），下发主控板；0 = 用主控板自己的默认值",
+    )
+    selftest_on_boot: bool = Field(True, description="开机时各盒子的喷孔依次吹一遍、再清灰一次")
+    selftest_interval_ms: int = Field(
+        120, ge=20, le=2000, description="开机自检时相邻两个喷孔之间隔多久（毫秒）"
+    )
+    selftest_wait_boxes_s: float = Field(
+        90.0, ge=0, le=600, description="开机自检前最多等各盒子上线多久（秒），到时还没上线的跳过"
+    )
+    box_shutdown_timeout_s: float = Field(
+        60.0, ge=5, le=600, description="关机时最多等各盒子关完多久（秒），到时不再等"
+    )
+    power_off_wait_s: float = Field(
+        10.0, ge=0, le=120, description="各盒子都关完后再等多久才通知主控板（秒）"
+    )
+    power_off_delay_s: int = Field(
+        20, ge=10, le=60, description="通知主控板后它等多久断电（秒），要够总控自己关完机"
+    )
+
+
 class BlowParams(StrictModel):
     """吹气决策（后端执行）。"""
 
@@ -406,9 +440,12 @@ class SystemConfig(StrictModel):
         "/dev/ttyUSB0", description="下位机串口设备（USB 转 RS422 / RS485）"
     )
     mcu_baudrate: Literal[115200, 230400, 460800, 921600] = 921600
-    mcu_profile: Literal["full", "basic"] = Field(
+    mcu_profile: Literal["full", "basic", "mainboard"] = Field(
         "full",
-        description="下位机实现了哪些指令：full = 全部；basic = 只有心跳、喷阀、单阀检测（其余指令主机不发）",
+        description=(
+            "对面实现了哪些指令：full = 全部；basic = 只有心跳、喷阀、单阀检测（其余指令主机不发）；"
+            "mainboard = 整机主控板（docs/07，只有心跳、写参数、关机通知；总控用）"
+        ),
     )
     auto_run_on_boot: bool = True
     preview_max_fps: int = Field(10, ge=1, le=15)
@@ -517,6 +554,7 @@ class AppConfig(StrictModel):
     clean: CleanParams = Field(default_factory=CleanParams)
     feed: FeedParams = Field(default_factory=FeedParams)
     outputs: OutputsParams = Field(default_factory=OutputsParams)
+    machine: MachineParams = Field(default_factory=MachineParams)
     blow: BlowParams = Field(default_factory=BlowParams)
     capture: CaptureSettings = Field(default_factory=CaptureSettings)
     ml: MlConfig = Field(default_factory=MlConfig)
@@ -596,6 +634,7 @@ def build_limits(cfg: AppConfig) -> dict[str, Any]:
         "valve_test": {
             "hole": [1, cfg.total_nozzles]
         },  # 配置项 hole=0 表示“未选”，HMI 输入范围 1~N
+        "machine": model_limits(MachineParams),
         "blow": model_limits(BlowParams),
         "capture": model_limits(CaptureSettings),
     }
@@ -707,12 +746,13 @@ EDITABLE_SECTIONS: tuple[str, ...] = (
     "clean",
     "feed",
     "outputs",
+    "machine",
     "blow",
     "capture",
     "ml",
     "pipeline",
 )
-MCU_SECTIONS: tuple[str, ...] = ("valve", "clean", "feed", "outputs")
+MCU_SECTIONS: tuple[str, ...] = ("valve", "clean", "feed", "outputs", "machine")
 SUPERSEDED_DEFAULTS: dict[tuple[str, str], tuple[Any, ...]] = {
     ("ml", "max_train_minutes"): (10,),
 }

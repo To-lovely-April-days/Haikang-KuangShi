@@ -24,6 +24,7 @@ log = get_logger(__name__)
 CODE_STATUS: dict[str, int] = {
     "VALIDATION": 400,
     "PARAM_OUT_OF_RANGE": 400,
+    "FORBIDDEN": 403,
     "NOT_FOUND": 404,
     "CONFLICT": 409,
     "DEVICE_OFFLINE": 503,

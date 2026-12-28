@@ -1431,6 +1431,64 @@
         "title": "DiagStepOut",
         "type": "object"
       },
+      "EngineerLoginIn": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "title": "Password",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "title": "EngineerLoginIn",
+        "type": "object"
+      },
+      "EngineerPasswordIn": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "description": "4~12 位数字",
+            "title": "New",
+            "type": "string"
+          },
+          "old": {
+            "title": "Old",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "old",
+          "new"
+        ],
+        "title": "EngineerPasswordIn",
+        "type": "object"
+      },
       "FaultOut": {
         "additionalProperties": true,
         "properties": {
@@ -1675,6 +1733,178 @@
           "targets"
         ],
         "title": "FleetDeployStartedOut",
+        "type": "object"
+      },
+      "FleetLayerApplyOut": {
+        "additionalProperties": true,
+        "properties": {
+          "applied": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied"
+          },
+          "boxes": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Boxes",
+            "type": "array"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "integer"
+          },
+          "section": {
+            "title": "Section",
+            "type": "string"
+          }
+        },
+        "required": [
+          "layer",
+          "section",
+          "applied",
+          "ok",
+          "failed",
+          "boxes"
+        ],
+        "title": "FleetLayerApplyOut",
+        "type": "object"
+      },
+      "FleetLayerParamsOut": {
+        "additionalProperties": true,
+        "properties": {
+          "blow": {
+            "additionalProperties": true,
+            "title": "Blow",
+            "type": "object"
+          },
+          "boxes": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Boxes",
+            "type": "array"
+          },
+          "classes": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classes"
+          },
+          "differs": {
+            "additionalProperties": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "title": "Differs",
+            "type": "object"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "limits": {
+            "additionalProperties": true,
+            "title": "Limits",
+            "type": "object"
+          },
+          "source_box": {
+            "title": "Source Box",
+            "type": "integer"
+          },
+          "valve": {
+            "additionalProperties": true,
+            "title": "Valve",
+            "type": "object"
+          }
+        },
+        "required": [
+          "layer",
+          "source_box",
+          "valve",
+          "blow",
+          "limits",
+          "differs",
+          "boxes"
+        ],
+        "title": "FleetLayerParamsOut",
+        "type": "object"
+      },
+      "FleetLayerScoresOut": {
+        "additionalProperties": true,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "blown": {
+            "title": "Blown",
+            "type": "integer"
+          },
+          "boxes": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Boxes",
+            "type": "array"
+          },
+          "hist": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Hist",
+            "type": "array"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "layer",
+          "available",
+          "running",
+          "total",
+          "blown",
+          "hist",
+          "boxes"
+        ],
+        "title": "FleetLayerScoresOut",
         "type": "object"
       },
       "FleetOut": {
@@ -1944,6 +2174,185 @@
           "created_at"
         ],
         "title": "JobOut",
+        "type": "object"
+      },
+      "LicenseCodeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "16 位数字，可以带空格或横线",
+            "title": "Code",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "LicenseCodeIn",
+        "type": "object"
+      },
+      "LicenseOut": {
+        "additionalProperties": true,
+        "description": "``GET /license``；分选盒子只有 ``role`` 和 ``locked``。字段见 docs/03 §16。",
+        "properties": {
+          "locked": {
+            "title": "Locked",
+            "type": "boolean"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "locked"
+        ],
+        "title": "LicenseOut",
+        "type": "object"
+      },
+      "LicenseSettingsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "remind_days": {
+            "description": "到期前几天开始提醒，1~30",
+            "title": "Remind Days",
+            "type": "integer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "remind_days"
+        ],
+        "title": "LicenseSettingsIn",
+        "type": "object"
+      },
+      "MachineAcceptedOut": {
+        "additionalProperties": true,
+        "properties": {
+          "accepted": {
+            "title": "Accepted",
+            "type": "boolean"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "state"
+        ],
+        "title": "MachineAcceptedOut",
+        "type": "object"
+      },
+      "MachineFaultsOut": {
+        "additionalProperties": true,
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "active",
+          "items"
+        ],
+        "title": "MachineFaultsOut",
+        "type": "object"
+      },
+      "MachineOut": {
+        "additionalProperties": true,
+        "description": "``GET /machine``；非总控只有 ``enabled=false``。字段见 docs/03 §15。",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "MachineOut",
+        "type": "object"
+      },
+      "MachineOutputsOut": {
+        "additionalProperties": true,
+        "properties": {
+          "mcu_ack": {
+            "description": "false = 主控板没应答，状态已记下，连上后补发",
+            "title": "Mcu Ack",
+            "type": "boolean"
+          },
+          "outputs": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "title": "Outputs",
+            "type": "object"
+          }
+        },
+        "required": [
+          "outputs",
+          "mcu_ack"
+        ],
+        "title": "MachineOutputsOut",
+        "type": "object"
+      },
+      "MachineStartIn": {
+        "additionalProperties": false,
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "有通讯故障时，操作工已经确认仍要运行",
+            "title": "Force",
+            "type": "boolean"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "MachineStartIn",
         "type": "object"
       },
       "ModelCheckOut": {
@@ -2446,6 +2855,20 @@
         "title": "NozzleRangeOut",
         "type": "object"
       },
+      "OkOut": {
+        "additionalProperties": true,
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "OkOut",
+        "type": "object"
+      },
       "ParamsApplyOut": {
         "additionalProperties": true,
         "properties": {
@@ -2506,6 +2929,11 @@
           "limits": {
             "additionalProperties": true,
             "title": "Limits",
+            "type": "object"
+          },
+          "machine": {
+            "additionalProperties": true,
+            "title": "Machine",
             "type": "object"
           },
           "outputs": {
@@ -3365,6 +3793,46 @@
         "title": "SystemInfoOut",
         "type": "object"
       },
+      "SystemLockIn": {
+        "additionalProperties": false,
+        "properties": {
+          "locked": {
+            "title": "Locked",
+            "type": "boolean"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "locked"
+        ],
+        "title": "SystemLockIn",
+        "type": "object"
+      },
+      "SystemLockOut": {
+        "additionalProperties": true,
+        "properties": {
+          "locked": {
+            "title": "Locked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "locked"
+        ],
+        "title": "SystemLockOut",
+        "type": "object"
+      },
       "TrainIn": {
         "additionalProperties": false,
         "properties": {
@@ -3499,6 +3967,12 @@
             "default": 200,
             "title": "Interval Ms",
             "type": "integer"
+          },
+          "once": {
+            "default": false,
+            "description": "从 from 到 to 各吹一次就结束，不循环（总控开机自检用）",
+            "title": "Once",
+            "type": "boolean"
           },
           "request_id": {
             "anyOf": [
@@ -4244,6 +4718,90 @@
         ]
       }
     },
+    "/api/v1/engineer/login": {
+      "post": {
+        "description": "核对工程师密码；不对 → 403。界面进工程师页前调。",
+        "operationId": "engineer_login_api_v1_engineer_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EngineerLoginIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Engineer Login",
+        "tags": [
+          "license"
+        ]
+      }
+    },
+    "/api/v1/engineer/password": {
+      "post": {
+        "description": "修改工程师密码（4~12 位数字）；原密码不对 → 403。",
+        "operationId": "engineer_password_api_v1_engineer_password_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EngineerPasswordIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Engineer Password",
+        "tags": [
+          "license"
+        ]
+      }
+    },
     "/api/v1/fleet": {
       "get": {
         "description": "本机角色 + 盒子名单（1..max_boxes 全部编号）。分选盒子上 ``boxes`` 为空。",
@@ -4366,6 +4924,77 @@
         ]
       }
     },
+    "/api/v1/fleet/boxes/{box_id}/valve/{action}": {
+      "post": {
+        "description": "替界面去点某个盒子的喷阀检测：``single`` / ``cycle`` / ``stop`` / ``reset``。",
+        "operationId": "box_valve_api_v1_fleet_boxes__box_id__valve__action__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "box_id",
+            "required": true,
+            "schema": {
+              "title": "Box Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "title": "Action",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "同盒子自己的喷阀检测接口（docs/03 §6）",
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Box Valve Api V1 Fleet Boxes  Box Id  Valve  Action  Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Box Valve",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
     "/api/v1/fleet/copy": {
       "post": {
         "description": "把来源盒子的吹气设置 / 相机曝光与行频复制到一层（或指定）的其它盒子。",
@@ -4474,6 +5103,157 @@
           }
         },
         "summary": "Fleet Deploy",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/layers/{layer}/params": {
+      "get": {
+        "description": "一层的喷阀参数、吹气设置和范围（以这一层编号最小的在线盒子为准）。",
+        "operationId": "layer_params_api_v1_fleet_layers__layer__params_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "layer",
+            "required": true,
+            "schema": {
+              "title": "Layer",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetLayerParamsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Layer Params",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/layers/{layer}/params/{section}": {
+      "put": {
+        "description": "把改动发给这一层的全部盒子；逐盒子返回结果。一个都没成功时返回第一个盒子的错误。",
+        "operationId": "put_layer_params_api_v1_fleet_layers__layer__params__section__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "layer",
+            "required": true,
+            "schema": {
+              "title": "Layer",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "section",
+            "required": true,
+            "schema": {
+              "title": "Section",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "valve 或 blow 分组的部分字段",
+                "title": "Patch",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetLayerApplyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Layer Params",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/fleet/layers/{layer}/scores": {
+      "get": {
+        "description": "一层各盒子最近一遍的分数分布加在一起。",
+        "operationId": "layer_scores_api_v1_fleet_layers__layer__scores_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "layer",
+            "required": true,
+            "schema": {
+              "title": "Layer",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetLayerScoresOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Layer Scores",
         "tags": [
           "fleet"
         ]
@@ -4743,6 +5523,419 @@
         "summary": "Cancel Job",
         "tags": [
           "models"
+        ]
+      }
+    },
+    "/api/v1/license": {
+      "get": {
+        "description": "授权状态。总控：机器码、到期日期、还剩几天、要不要提醒、是否已锁；分选盒子：只有 ``locked``。",
+        "operationId": "get_license_api_v1_license_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LicenseOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get License",
+        "tags": [
+          "license"
+        ]
+      },
+      "put": {
+        "description": "改提前几天提醒。",
+        "operationId": "put_license_api_v1_license_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LicenseSettingsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LicenseOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put License",
+        "tags": [
+          "license"
+        ]
+      }
+    },
+    "/api/v1/license/code": {
+      "post": {
+        "description": "输入授权码（加密、续期、永久解锁都是它）。不对 → 400；连续输错 5 次 → 10 分钟内 409。",
+        "operationId": "enter_code_api_v1_license_code_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LicenseCodeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LicenseOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Enter Code",
+        "tags": [
+          "license"
+        ]
+      }
+    },
+    "/api/v1/machine": {
+      "get": {
+        "description": "整机状态：在哪一步、供料 / 喷阀 / 气压、离下次清灰多久、现在有哪些故障。非总控返回 ``enabled=false``。",
+        "operationId": "get_machine_api_v1_machine_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Machine",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/clean": {
+      "post": {
+        "description": "手动清灰。运行中：停下 → 清灰 → 恢复；已停止：直接清。",
+        "operationId": "machine_clean_api_v1_machine_clean_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RequestIdBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineAcceptedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Clean",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/faults": {
+      "get": {
+        "description": "故障表：各盒子、主控板的故障汇总，正在发生的在前，最多保留 200 条。",
+        "operationId": "machine_faults_api_v1_machine_faults_get",
+        "parameters": [
+          {
+            "description": "只要还没恢复的",
+            "in": "query",
+            "name": "active",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "只要还没恢复的",
+              "title": "Active",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineFaultsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Faults",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/outputs": {
+      "post": {
+        "description": "手动开关喷阀气源、给料、灯光。不存盘：每次开机喷阀开、给料关、灯亮。",
+        "operationId": "machine_outputs_api_v1_machine_outputs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "valve / feeder / light 中的一个或几个，值为布尔",
+                "title": "Patch",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineOutputsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Outputs",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/shutdown": {
+      "post": {
+        "description": "整机关机：停下 → 各盒子关机 → 通知主控板断电 → 总控关机。",
+        "operationId": "machine_shutdown_api_v1_machine_shutdown_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RequestIdBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineAcceptedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Shutdown",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/start": {
+      "post": {
+        "description": "运行：各盒子开始分选 → 等\"开料前等待\" → 开供料。立即返回，进度看 ``GET /machine``。\n\n气压不足等 → 409 ``reasons=[\"BLOCKED\"]``；有通讯故障 → 409 ``reasons=[\"NEED_CONFIRM\"]``，\n操作工确认后带 ``force=true`` 再发。",
+        "operationId": "machine_start_api_v1_machine_start_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MachineStartIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineAcceptedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Start",
+        "tags": [
+          "machine"
+        ]
+      }
+    },
+    "/api/v1/machine/stop": {
+      "post": {
+        "description": "停止：关供料 → 等\"停料后等待\" → 各盒子停止。",
+        "operationId": "machine_stop_api_v1_machine_stop_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RequestIdBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineAcceptedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Machine Stop",
+        "tags": [
+          "machine"
         ]
       }
     },
@@ -5740,17 +6933,18 @@
         "operationId": "put_params_api_v1_params__section__put",
         "parameters": [
           {
-            "description": "参数分组：valve | clean | feed | outputs | blow | capture；其它 → 404 NOT_FOUND",
+            "description": "参数分组：valve | clean | feed | outputs | machine | blow | capture；其它 → 404 NOT_FOUND",
             "in": "path",
             "name": "section",
             "required": true,
             "schema": {
-              "description": "参数分组：valve | clean | feed | outputs | blow | capture；其它 → 404 NOT_FOUND",
+              "description": "参数分组：valve | clean | feed | outputs | machine | blow | capture；其它 → 404 NOT_FOUND",
               "enum": [
                 "valve",
                 "clean",
                 "feed",
                 "outputs",
+                "machine",
                 "blow",
                 "capture"
               ],
@@ -6358,6 +7552,48 @@
         "summary": "System Info",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v1/system/lock": {
+      "post": {
+        "description": "总控通知本盒子锁机 / 解锁。锁机后不能开始运行，界面只显示\"已到期\"。总控自己不认这个接口。",
+        "operationId": "system_lock_api_v1_system_lock_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SystemLockIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemLockOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "System Lock",
+        "tags": [
+          "license"
         ]
       }
     },

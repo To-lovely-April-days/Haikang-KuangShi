@@ -520,13 +520,39 @@ def backup_task(ctx: AppContext, src: int, dst: int, overwrite: bool) -> TaskFn:
 
 
 def valve_test_cycle_task(
-    ctx: AppContext, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
+    ctx: AppContext,
+    frm: int,
+    to: int,
+    interval_ms: int,
+    duration_ms: float | None = None,
+    *,
+    once: bool = False,
 ) -> TaskFn:
-    """喷阀循环检测：下发 VALVE_TEST_CYCLE，等待取消，结束时下发 VALVE_TEST_STOP。"""
+    """喷阀循环检测：下发 VALVE_TEST_CYCLE，等待取消，结束时下发 VALVE_TEST_STOP。
+
+    ``once``：从 ``frm`` 到 ``to`` 各吹一次就结束。这时由主机按间隔逐个发单阀检测——下位机的循环检测
+    指令没有"只转一圈"的说法，靠掐时间停会少吹或多吹一个。
+    """
 
     def fn(handle: JobHandle) -> dict[str, Any]:
         mcu = ctx.mcu
         handle.set_progress(0.0, f"cycle {frm}-{to} @ {interval_ms}ms")
+        if once:
+            period = interval_ms / 1000.0
+            total = to - frm + 1
+            t_next = time.monotonic()
+            for i, hole in enumerate(range(frm, to + 1)):
+                if handle.cancel_event.is_set():
+                    return {"stopped": True, "blown": i}
+                mcu.valve_test_single(hole, duration_ms, wait_ack=False)
+                handle.set_progress((i + 1) / total, f"hole {hole}")
+                t_next += period
+                now = time.monotonic()
+                if t_next < now:
+                    t_next = now
+                if handle.cancel_event.wait(t_next - now):
+                    return {"stopped": True, "blown": i + 1}
+            return {"stopped": False, "blown": total}
         if not mcu.supports(P.Cmd.VALVE_TEST_CYCLE):
             # 下位机没有循环检测指令：由主机按间隔逐个发单阀检测，效果一样
             # 按固定节拍发（下一次的时刻 = 上一次的时刻 + 间隔），等应答花掉的时间不会累加到间隔里

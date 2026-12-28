@@ -55,10 +55,22 @@ clean:                     # → 下位机
 feed:                      # → 下位机，9 路给料速度 0~100（范围待确认）
   speeds: [50, 50, 50, 50, 50, 50, 50, 50, 50]
 
-outputs:                   # → 下位机，手动开关
+outputs:                   # 不再使用：喷阀气源和给料由总控按流程开关，不存盘（docs/01 §3.1.1）
   conveyor: false
   valve: false
   feeder: false
+
+machine:                   # 整机流程（只有总控用，docs/01 §3.1.1）
+  feed_on_wait_s: 4        # 开料前等待：各盒子开始分选后等几秒再开供料
+  feed_off_wait_s: 4       # 停料后等待：关供料后等几秒再让各盒子停止。给料机大、停得慢就调大
+  clean_gap_s: 2           # 清灰多次时每两次之间停几秒
+  pressure_low: 0          # 气压不足的门槛（0.1 kPa），下发主控板；0 = 用主控板自己的默认值
+  selftest_on_boot: true   # 开机时各盒子的喷孔依次吹一遍、再清灰一次
+  selftest_interval_ms: 120
+  selftest_wait_boxes_s: 90
+  box_shutdown_timeout_s: 60
+  power_off_wait_s: 10     # 各盒子都关完后再等几秒通知主控板
+  power_off_delay_s: 20    # 主控板收到通知后几秒断电（要够总控自己关完机）
 
 blow:                      # 后端吹气决策（调整页）
   classes: []              # 需要吹气的类别

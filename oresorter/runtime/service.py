@@ -98,8 +98,16 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
-HMI_PARAM_SECTIONS: tuple[str, ...] = ("valve", "clean", "feed", "outputs", "blow", "capture")
-"""PUT /params/{section} 可见的六个分组。"""
+HMI_PARAM_SECTIONS: tuple[str, ...] = (
+    "valve",
+    "clean",
+    "feed",
+    "outputs",
+    "machine",
+    "blow",
+    "capture",
+)
+"""PUT /params/{section} 可见的分组。"""
 POWER_ENV = "ORESORTER_ALLOW_POWER"
 """置为 ``1`` 时 shutdown/reboot 真正执行 systemctl；缺省只记日志。"""
 POWER_ACTION_DELAY_S = 2.0
@@ -450,6 +458,8 @@ class RuntimeService:
                 reasons.append(S.SAMPLING_IN_PROGRESS)
             if state is RunState.fault:
                 reasons.append(S.IN_FAULT)
+            if self.ctx.box_lock.locked and state is not RunState.running:
+                reasons.insert(0, S.LOCKED)
             if reasons:
                 raise IllegalTransition(state, Event.start, reasons)
             if state is RunState.running:
@@ -804,9 +814,17 @@ class RuntimeService:
         }
 
     def valve_test_cycle(
-        self, frm: int, to: int, interval_ms: int, duration_ms: float | None = None
+        self,
+        frm: int,
+        to: int,
+        interval_ms: int,
+        duration_ms: float | None = None,
+        once: bool = False,
     ) -> dict[str, Any]:
-        """``POST /valve/test/cycle``：后台任务，``valve_test_stop`` / 取消任务结束（running / paused / sampling → 409）。"""
+        """``POST /valve/test/cycle``：后台任务，``valve_test_stop`` / 取消任务结束（running / paused / sampling → 409）。
+
+        ``once``：从 from 到 to 各吹一次就自己结束（总控开机自检用），不循环。
+        """
         with self._lock:
             self._reject_if_busy("循环检测")
             self._check_hole(frm, "from")
@@ -828,8 +846,8 @@ class RuntimeService:
             ms = self._check_blow_ms(duration_ms)
             job = self.ctx.jobs.submit(
                 JobType.valve_test,
-                valve_test_cycle_task(self.ctx, frm, to, interval_ms, ms),
-                meta={"from": frm, "to": to, "interval_ms": interval_ms},
+                valve_test_cycle_task(self.ctx, frm, to, interval_ms, ms, once=once),
+                meta={"from": frm, "to": to, "interval_ms": interval_ms, "once": once},
             )
         return {"job_id": job.job_id}
 

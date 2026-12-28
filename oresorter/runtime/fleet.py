@@ -58,6 +58,14 @@ RUN_TIMEOUT_S = 15.0
 """一键启停时等一个盒子答复的上限（开始运行要下发下位机、建流水线，比查状态慢）。"""
 
 LAYER_NAMES = {"upper": "上层", "lower": "下层", "none": "未用"}
+LAYER_SECTIONS = ("valve", "blow")
+"""总控上按层统一改的参数分组：喷阀参数（含延时）、吹气设置。"""
+VALVE_ACTIONS = {
+    "single": "/valve/test/single",
+    "cycle": "/valve/test/cycle",
+    "stop": "/valve/test/stop",
+    "reset": "/valve/reset",
+}
 
 
 class BoxError(Exception):
@@ -319,6 +327,7 @@ class FleetService:
             "error": None,
             "run_state": None,
             "version": None,
+            "locked": None,
             "faults": [],
             "model": None,
             "stats": None,
@@ -333,6 +342,7 @@ class FleetService:
                 online=True,
                 run_state=state.get("run_state"),
                 version=state.get("version"),
+                locked=state.get("locked"),
                 faults=[f.get("code") for f in state.get("faults") or [] if isinstance(f, dict)],
                 stats={k: (state.get("stats") or {}).get(k, 0) for k in STATS_KEYS},
             )
@@ -512,6 +522,170 @@ class FleetService:
             "failed": len(results) - ok,
             "boxes": results,
         }
+
+    # ------------------------------------------------------------------ 按层改参数 / 按层看分数 / 测某个盒子的阀
+    def _box_api_error(self, box_id: int, e: BoxError) -> ApiError:
+        """盒子返回的错误原样带回界面（范围不对、状态不允许等），连不上 → 503。"""
+        if e.code == "OFFLINE":
+            return ApiError(
+                "DEVICE_OFFLINE",
+                f"{box_id} 号盒子：{e.message}",
+                {"box_id": box_id, "device": f"box{box_id}"},
+            )
+        return ApiError(
+            e.code,
+            f"{box_id} 号盒子：{e.message}",
+            {**e.detail, "box_id": box_id},
+            status=e.status if e.status and e.status >= 400 else None,
+        )
+
+    def layer_params(self, layer: str) -> dict[str, Any]:
+        """``GET /fleet/layers/{layer}/params``：这一层的喷阀参数、吹气设置和范围。
+
+        以这一层编号最小的在线盒子为准；``differs`` 列出和它不一样的盒子（正常应该是空的，
+        不空说明有盒子被单独改过，在总控上再保存一次就统一了）。
+        """
+        self._require_master()
+        targets = self._targets(layer, None)
+        timeout = self.cfg.request_timeout_s
+
+        def fn(client: BoxClient, _box: BoxConfig) -> dict[str, Any]:
+            doc = client.get_json("/params", timeout=timeout)
+            classes: list[str] | None = None
+            try:
+                cur = client.get_json("/models/current", timeout=timeout)
+                if isinstance(cur, dict):
+                    classes = [
+                        c["name"] for c in cur.get("classes") or [] if c.get("sample_count", 0) > 0
+                    ]
+            except BoxError:
+                classes = None  # 还没调用方案
+            return {"params": doc, "classes": classes}
+
+        results = self._each(targets, fn)
+        oks = [r for r in results if r["ok"]]
+        if not oks:
+            raise ApiError(
+                "DEVICE_OFFLINE",
+                f"{LAYER_NAMES[layer]}没有在线的盒子",
+                {"layer": layer, "device": "boxes"},
+            )
+        first = oks[0]["params"]
+        out: dict[str, Any] = {
+            "layer": layer,
+            "source_box": oks[0]["id"],
+            "classes": oks[0]["classes"],
+            "limits": {s: first["limits"][s] for s in LAYER_SECTIONS},
+            "differs": {
+                s: [r["id"] for r in oks[1:] if r["params"].get(s) != first[s]]
+                for s in LAYER_SECTIONS
+            },
+            "boxes": [{"id": r["id"], "ok": r["ok"], "message": r["message"]} for r in results],
+        }
+        for s in LAYER_SECTIONS:
+            out[s] = first[s]
+        return out
+
+    def set_layer_params(self, layer: str, section: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """``PUT /fleet/layers/{layer}/params/{section}``：把改动发给这一层的全部盒子。
+
+        各盒子各自校验、各自保存（范围以盒子为准）。一个都没成功 → 把第一个盒子的错误原样返回；
+        部分成功 → 200，逐盒子给结果，界面提示哪几个没改上。
+        """
+        self._require_master()
+        if section not in LAYER_SECTIONS:
+            raise ApiError("NOT_FOUND", f"按层只能改 {list(LAYER_SECTIONS)}", {"section": section})
+        if not isinstance(patch, dict) or not patch:
+            raise ApiError("VALIDATION", "请求体必须是非空对象", {"section": section})
+        targets = self._targets(layer, None)
+        first_error: list[tuple[int, BoxError]] = []
+
+        def fn(client: BoxClient, box: BoxConfig) -> dict[str, Any]:
+            try:
+                out = client.put_json(f"/params/{section}", patch, timeout=RUN_TIMEOUT_S) or {}
+            except BoxError as e:
+                if e.code != "OFFLINE":
+                    first_error.append((box.id, e))
+                raise
+            return {
+                "applied": out.get("applied"),
+                "warnings": list(out.get("warnings") or []),
+                "mcu_ack": out.get("mcu_ack"),
+            }
+
+        results = self._each(targets, fn)
+        oks = [r for r in results if r["ok"]]
+        if not oks:
+            if first_error:
+                box_id, err = min(first_error, key=lambda t: t[0])
+                raise self._box_api_error(box_id, err)
+            raise ApiError(
+                "DEVICE_OFFLINE",
+                f"{LAYER_NAMES[layer]}没有在线的盒子",
+                {"layer": layer, "device": "boxes"},
+            )
+        log.info(
+            "按层改参数",
+            extra={
+                "layer": layer,
+                "section": section,
+                "ok": len(oks),
+                "failed": len(results) - len(oks),
+            },
+        )
+        return {
+            "layer": layer,
+            "section": section,
+            "applied": oks[0]["applied"],
+            "ok": len(oks),
+            "failed": len(results) - len(oks),
+            "boxes": results,
+        }
+
+    def layer_scores(self, layer: str) -> dict[str, Any]:
+        """``GET /fleet/layers/{layer}/scores``：这一层各盒子的分数分布加在一起（docs/03 §4 的 ``hist``）。"""
+        self._require_master()
+        targets = self._targets(layer, None)
+        timeout = self.cfg.request_timeout_s
+        results = self._each(
+            targets, lambda c, _b: {"scores": c.get_json("/run/scores", timeout=timeout)}
+        )
+        hist = [0] * 256
+        total = blown = 0
+        used: list[int] = []
+        running = False
+        for r in results:
+            sc = r.get("scores") if r["ok"] else None
+            if not isinstance(sc, dict) or not sc.get("available"):
+                continue
+            h = sc.get("hist") or []
+            for i in range(min(256, len(h))):
+                hist[i] += int(h[i] or 0)
+            total += int(sc.get("total") or 0)
+            blown += int(sc.get("blown") or 0)
+            running = running or bool(sc.get("running"))
+            used.append(r["id"])
+        return {
+            "layer": layer,
+            "available": bool(used),
+            "running": running,
+            "total": total,
+            "blown": blown,
+            "hist": hist,
+            "boxes": used,
+        }
+
+    def box_valve(self, box_id: int, action: str, body: dict[str, Any] | None) -> Any:
+        """``POST /fleet/boxes/{id}/valve/{action}``：替界面去点某个盒子的喷阀检测（single / cycle / stop / reset）。"""
+        self._require_master()
+        path = VALVE_ACTIONS.get(action)
+        if path is None:
+            raise ApiError("NOT_FOUND", f"action 只能是 {list(VALVE_ACTIONS)}", {"action": action})
+        box = self._configured(box_id)
+        try:
+            return self._client(box).post_json(path, body or None, timeout=RUN_TIMEOUT_S) or {}
+        except BoxError as e:
+            raise self._box_api_error(box_id, e) from e
 
     # ------------------------------------------------------------------ 按层部署
     def _targets(

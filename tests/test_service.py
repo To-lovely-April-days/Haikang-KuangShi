@@ -332,7 +332,16 @@ def test_update_params_mcu_sync_and_offline(ctx: AppContext, events: list[dict])
     mcu = ctx.mcu
     model = mcu.model  # type: ignore[attr-defined]
     params = svc.get_params()
-    assert set(params) == {"valve", "clean", "feed", "outputs", "blow", "capture", "limits"}
+    assert set(params) == {
+        "valve",
+        "clean",
+        "feed",
+        "outputs",
+        "machine",
+        "blow",
+        "capture",
+        "limits",
+    }
     assert params["limits"]["valve"]["open_time"] == [0, 255]
     assert params["limits"]["valve_test"]["hole"] == [1, 64]
 

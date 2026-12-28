@@ -1,25 +1,10 @@
 <script setup lang="ts">
-// 高级设置页：给料速度、设备检测、类别名称、系统信息、保存与电源。
+// 高级设置页：设备检测、类别名称、系统信息、保存与电源。（流量控制归总控管，见 MasterControl.vue）
 import { computed, onBeforeUnmount, ref } from "vue";
 import { get, post, put } from "../api";
 import { S, kioskSettingsUrl, mcuOk, refreshClasses, refreshModels, refreshParams, runState, saveParams } from "../store";
 import { confirm, run, toast, toastWarnings } from "../ui";
 import NumField from "../components/NumField.vue";
-
-// ---- 给料 ----
-const speeds = computed<number[]>(() => S.params?.feed?.speeds ?? []);
-const speedLim = computed<[number, number]>(() => S.params?.limits?.feed?.speed ?? [0, 100]);
-async function setSpeed(i: number, v: number) {
-  const next = speeds.value.slice();
-  next[i] = v;
-  const r = await run(() => saveParams("feed", { speeds: next }));
-  if (r) toastWarnings(r.warnings);
-}
-const feedSync = computed(() => {
-  if (!mcuOk.value) return { cls: "bad", text: "下位机不在线" };
-  if (S.paramSync.feed?.mcu_ack === false) return { cls: "warn", text: "等待下位机确认" };
-  return { cls: "ok", text: "下位机已确认" };
-});
 
 // ---- 设备检测 ----
 const diag = ref<any>(null);
@@ -100,17 +85,7 @@ async function power(action: "shutdown" | "reboot") {
 </script>
 
 <template>
-  <main class="main" style="display: grid; grid-template-columns: 330px minmax(0, 1fr) minmax(0, 1fr); gap: 16px">
-    <section class="panel" style="display: flex; flex-direction: column; min-height: 0">
-      <h2 class="ptitle">流量控制 <span class="chip" :class="feedSync.cls">{{ feedSync.text }}</span></h2>
-      <div style="overflow: auto; flex: 1">
-        <div v-for="(v, i) in speeds" :key="i" class="field" style="min-height: 52px">
-          <span>给料 {{ i + 1 }} <small v-if="i === 0">{{ speedLim[0] }}~{{ speedLim[1] }}</small></span>
-          <NumField :title="'给料 ' + (i + 1) + ' 速度'" :value="v" :min="speedLim[0]" :max="speedLim[1]" @commit="(n) => setSpeed(i, n)" />
-        </div>
-      </div>
-    </section>
-
+  <main class="main" style="display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px">
     <div style="display: flex; flex-direction: column; gap: 16px; min-height: 0">
       <section class="panel">
         <h2 class="ptitle">设备检测 <button class="btn ghost sm" :disabled="checking" @click="loadDiag(true)">{{ checking ? "检测中…" : "重新检测" }}</button></h2>

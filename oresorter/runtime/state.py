@@ -44,6 +44,7 @@ IN_FAULT = "IN_FAULT"
 ALREADY_RUNNING = "ALREADY_RUNNING"
 NOT_RUNNING = "NOT_RUNNING"
 NOT_SAMPLING = "NOT_SAMPLING"
+LOCKED = "LOCKED"
 
 REASON_MESSAGES: dict[str, str] = {
     NO_MODEL_DEPLOYED: "未部署模型",
@@ -54,6 +55,7 @@ REASON_MESSAGES: dict[str, str] = {
     ALREADY_RUNNING: "正在运行",
     NOT_RUNNING: "未在运行",
     NOT_SAMPLING: "未在采样",
+    LOCKED: "设备使用期限已到，已锁机",
 }
 
 HISTORY_LEN = 100

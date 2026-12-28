@@ -324,6 +324,8 @@ def fleet(tmp_path: Path, trained_model_dir: Path):  # noqa: F811
         mctx.fleet._sleep = lambda s: threading.Event().wait(0.02)
         f.master = TestClient(create_app(mctx))
         f.master.__enter__()
+        # 这里只测"管理盒子"的接口：把整机流程的线程停掉，免得它定时查盒子状态和测试同时访问盒子
+        mctx.machine.stop()
         stack.append(f.master)
         f.master.ctx = mctx  # type: ignore[attr-defined]
         yield f

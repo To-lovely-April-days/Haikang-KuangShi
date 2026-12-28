@@ -80,6 +80,10 @@ class McuModel:
         self.events: deque[P.EventPayload] = deque(maxlen=EVENT_BUFFER_SIZE)
         self.valve_tests: list[tuple[str, tuple[int, ...]]] = []
         self.clean_count = 0
+        self.pressure = 0xFFFF
+        """STATUS 里报的气压（0.1 kPa）；0xFFFF = 没有读数。"""
+        self.power_off_delay: int | None = None
+        """收到过的关机通知里的延时（秒）；没收到过为 None。"""
         self.reset_link_count = 0
         self.last_host_time = 0
         self._last_rx: float | None = None
@@ -163,6 +167,13 @@ class McuModel:
             self.state = P.McuState.STOPPED
             self.eject_queue.clear()
             self.faults &= ~(1 << int(P.EventCode.HEARTBEAT_LOST_STOPPED))
+            return res.OK, b""
+        if cmd == P.Cmd.POWER_OFF:
+            lo, hi = P.POWER_OFF_DELAY_RANGE
+            if len(payload) != 1 or not lo <= payload[0] <= hi:
+                return res.OUT_OF_RANGE, b""
+            self.power_off_delay = payload[0]
+            self.faults &= ~(1 << int(P.EventCode.SHUTDOWN_REQUEST))
             return res.OK, b""
         if cmd == P.Cmd.SET_PARAM:
             params = P.unpack_set_param(payload)
@@ -277,7 +288,7 @@ class McuModel:
                 host_time_echo=self.last_host_time,
                 faults=self.faults,
                 queue_len=len(self.eject_queue),
-                pressure=0xFFFF,
+                pressure=self.pressure,
                 events_pending=len(self.events),
                 eject_rx=self.eject_rx,
                 eject_done=self.eject_done,
@@ -429,6 +440,7 @@ class MockMcuLink(McuLink):
                 for c in sp.fault_codes()
                 if c in P.EventCode._value2member_map_
             ],
+            fault_codes=sp.fault_codes() if self._connected else [],
             queue_len=sp.queue_len,
             pressure=None if sp.pressure == 0xFFFF else sp.pressure,
             counters=sp.counters(),

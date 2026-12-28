@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>授权码生成工具</title>
+<style>
+  body{margin:0;background:#e9ebee;font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1f2329;font-size:16px;line-height:1.6}
+  .wrap{max-width:720px;margin:0 auto;padding:28px 20px 60px}
+  h1{font-size:24px;margin:0 0 4px}
+  .sub{color:#4a5260;font-size:14px;margin:0 0 20px}
+  .card{background:#fff;border-radius:8px;padding:20px 24px;margin-bottom:16px}
+  label{display:block;font-weight:600;margin:14px 0 6px}
+  label:first-child{margin-top:0}
+  input[type=text],input[type=date]{width:100%;box-sizing:border-box;height:48px;border:1px solid #7b818c;border-radius:4px;padding:0 12px;font-size:20px;font-family:inherit}
+  .row{display:flex;gap:10px}
+  .pick{flex:1;height:48px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:17px;font-family:inherit;cursor:pointer}
+  .pick.on{background:#2f6fd6;border-color:#2f6fd6;color:#fff}
+  .go{width:100%;height:52px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font-size:19px;font-family:inherit;margin-top:20px;cursor:pointer}
+  .go:disabled{background:#d5d9df;color:#4a5260;cursor:default}
+  .hint{color:#4a5260;font-size:13px;margin:4px 0 0}
+  .bad{color:#a3231b;font-weight:600;margin:10px 0 0}
+  .code{font-size:34px;font-weight:700;letter-spacing:3px;margin:6px 0}
+  .copy{height:40px;padding:0 18px;border:1px solid #8a8f98;border-radius:4px;background:#fff;font-size:15px;font-family:inherit;cursor:pointer}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th{text-align:left;color:#394150;padding:6px 8px;border-bottom:2px solid #c5c9d0}
+  td{padding:6px 8px;border-bottom:1px solid #e1e4e8}
+  .selfcheck{font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>授权码生成工具</h1>
+  <p class="sub">矿石分选机 · 分期锁机。这个文件请妥善保管，不要发给客户。不需要联网，双击用浏览器打开即可。</p>
+
+  <div class="card">
+    <label for="machine">机器码（客户屏幕上显示的 12 位数字）</label>
+    <input id="machine" type="text" inputmode="numeric" placeholder="例如 4827 1936 5501" autocomplete="off" />
+
+    <label>授权类型</label>
+    <div class="row">
+      <button class="pick on" id="t-dated" type="button">用到某一天</button>
+      <button class="pick" id="t-perm" type="button">永久（已付清）</button>
+    </div>
+
+    <div id="dated">
+      <label for="until">可以用到哪一天（这一天还能用）</label>
+      <input id="until" type="date" />
+      <p class="hint">出厂加密、每期续期都选这一项，填下一期的到期日期。最长 2047 天。</p>
+    </div>
+
+    <button class="go" id="go" type="button">生成授权码</button>
+    <p class="bad" id="err" hidden></p>
+  </div>
+
+  <div class="card" id="out" hidden>
+    <div class="hint" id="out-title"></div>
+    <div class="code" id="code"></div>
+    <button class="copy" id="copy" type="button">复制</button>
+    <p class="hint" id="out-note"></p>
+  </div>
+
+  <div class="card">
+    <b>这台电脑上发过的码</b>
+    <p class="hint">只记在这台电脑的这个浏览器里，换电脑或清浏览器数据就没了，重要的请另外登记。</p>
+    <table><thead><tr><th>发码时间</th><th>机器码</th><th>可用到</th><th>授权码</th></tr></thead><tbody id="hist"></tbody></table>
+  </div>
+
+  <p class="selfcheck" id="selfcheck">正在自检…</p>
+</div>
+
+<script>
+// 算法和设备里的 oresorter/runtime/license.py 完全一致；改一边必须改另一边（tests/test_license.py 会核对下面两个数）。
+const SECRET_HEX = "c6459c1003f87bf0f41fd0f3e55c25bb069516bd40ee3ff0605e02ae8dda5669";
+const EPOCH = Date.UTC(2026, 0, 1);
+const ISSUE_BITS = 13, DAYS_BITS = 11, MAC_BITS = 28, MAX_DAYS = 2047;
+
+const hexBytes = (h) => new Uint8Array(h.match(/../g).map((b) => parseInt(b, 16)));
+const be32 = (n) => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+const ascii = (s) => new TextEncoder().encode(s);
+const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+let keyPromise = null;
+const key = () => (keyPromise ??= crypto.subtle.importKey("raw", hexBytes(SECRET_HEX), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]));
+async function head32(msg) {
+  const d = new Uint8Array(await crypto.subtle.sign("HMAC", await key(), msg));
+  return ((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> 0;
+}
+/** 日期（年、月、日）→ 从 2026-01-01 起的第几天。 */
+const dayOf = (y, m, d) => Math.round((Date.UTC(y, m - 1, d) - EPOCH) / 86400000);
+
+async function makeCode(machine, issueDay, days, permanent) {
+  if (!/^\d{12}$/.test(machine)) throw new Error("机器码应为 12 位数字");
+  if (issueDay < 0 || issueDay >= 1 << ISSUE_BITS) throw new Error("今天的日期超出了工具支持的范围，请检查电脑时间");
+  if (permanent) days = 0;
+  else if (!(days >= 1 && days <= MAX_DAYS)) throw new Error("到期日期要晚于今天，且最多 " + MAX_DAYS + " 天");
+  const payload = ((issueDay << (DAYS_BITS + 1)) | (days << 1) | (permanent ? 1 : 0)) >>> 0;
+  const mac = (await head32(cat(ascii(machine), be32(payload)))) >>> (32 - MAC_BITS);
+  const mask = (await head32(cat(ascii("mask"), ascii(machine), be32(mac)))) >>> (32 - (ISSUE_BITS + DAYS_BITS + 1));
+  const value = (BigInt((payload ^ mask) >>> 0) << BigInt(MAC_BITS)) | BigInt(mac);
+  return value.toString().padStart(16, "0");
+}
+const group = (s) => s.replace(/(\d{4})(?=\d)/g, "$1 ");
+
+if (typeof document !== "undefined") {
+  const $ = (id) => document.getElementById(id);
+  const pad = (n) => String(n).padStart(2, "0");
+  const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  let permanent = false;
+  const today = new Date();
+  const next = new Date(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  $("until").value = iso(next);
+  $("until").min = iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1));
+
+  function pick(p) {
+    permanent = p;
+    $("t-dated").classList.toggle("on", !p);
+    $("t-perm").classList.toggle("on", p);
+    $("dated").hidden = p;
+  }
+  $("t-dated").onclick = () => pick(false);
+  $("t-perm").onclick = () => pick(true);
+  $("machine").oninput = (e) => (e.target.value = group(e.target.value.replace(/\D/g, "").slice(0, 12)));
+
+  const HIST = "oresorter-authcodes";
+  const load = () => { try { return JSON.parse(localStorage.getItem(HIST) || "[]"); } catch { return []; } };
+  function renderHist() {
+    const rows = load();
+    $("hist").innerHTML = rows.length
+      ? rows.map((r) => `<tr><td>${r.at}</td><td>${group(r.machine)}</td><td>${r.until}</td><td>${group(r.code)}</td></tr>`).join("")
+      : `<tr><td colspan="4" style="color:#4a5260">还没有</td></tr>`;
+  }
+  renderHist();
+
+  $("go").onclick = async () => {
+    $("err").hidden = true;
+    try {
+      const machine = $("machine").value.replace(/\D/g, "");
+      const now = new Date();
+      const issueDay = dayOf(now.getFullYear(), now.getMonth() + 1, now.getDate());
+      let days = 0, until = "永久";
+      if (!permanent) {
+        const [y, m, d] = ($("until").value || "").split("-").map(Number);
+        if (!y) throw new Error("请选到期日期");
+        days = dayOf(y, m, d) - issueDay;
+        until = $("until").value;
+      }
+      const code = await makeCode(machine, issueDay, days, permanent);
+      $("out").hidden = false;
+      $("out-title").textContent = `机器码 ${group(machine)} 的授权码`;
+      $("code").textContent = group(code);
+      $("out-note").textContent = permanent
+        ? "输入后这台设备永久解锁，不再到期。"
+        : `输入后这台设备可以用到 ${until}（含当天），一共 ${days} 天。这个码只对这台设备有效；以后发了新码，这个码就不能再用。`;
+      $("copy").onclick = () => navigator.clipboard?.writeText(code).then(() => ($("copy").textContent = "已复制"));
+      $("copy").textContent = "复制";
+      const rows = load();
+      rows.unshift({ at: `${iso(now)} ${pad(now.getHours())}:${pad(now.getMinutes())}`, machine, until, code });
+      localStorage.setItem(HIST, JSON.stringify(rows.slice(0, 500)));
+      renderHist();
+    } catch (e) {
+      $("err").textContent = e.message || String(e);
+      $("err").hidden = false;
+    }
+  };
+
+  // 自检：和设备程序对过的两个数。对不上说明这个文件坏了或浏览器太旧，不要用它发码。
+  (async () => {
+    try {
+      const a = await makeCode("482719365501", dayOf(2026, 12, 29), 30, false);
+      const b = await makeCode("482719365501", dayOf(2026, 12, 29), 0, true);
+      const ok = a === "1292475911159323" && b === "0570185213240737";
+      $("selfcheck").textContent = ok ? "自检通过，可以使用。" : "自检没通过：不要用这个文件发码，请联系技术人员。";
+      $("selfcheck").style.color = ok ? "#14602b" : "#a3231b";
+      $("go").disabled = !ok;
+    } catch (e) {
+      $("selfcheck").textContent = "这个浏览器不支持，请换用新版 Chrome 或 Edge 打开。";
+      $("selfcheck").style.color = "#a3231b";
+      $("go").disabled = true;
+    }
+  })();
+}
+if (typeof module !== "undefined") module.exports = { makeCode, dayOf };
+</script>
+</body>
+</html>

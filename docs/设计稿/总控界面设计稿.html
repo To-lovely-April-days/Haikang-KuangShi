@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>总控界面设计稿（待确认）</title>
+<style>
+/* 以下两段照抄自 hmi/src/hmi.css 和 app.css，保证设计稿和真界面是同一套样式 */
+/* 矿石分选机 HMI 公共样式：外框（顶栏 / 侧栏 / 底栏）与通用控件。1280×800 触摸屏。 */
+.screen{position:relative;width:1280px;height:800px;box-sizing:border-box;display:grid;grid-template-columns:96px 1fr;grid-template-rows:72px 1fr 52px;background:#fff;color:#1f2329;font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC","Source Han Sans SC",sans-serif;font-size:15px;line-height:1.4;overflow:hidden}
+.screen *{box-sizing:border-box}
+.top{grid-column:1 / 3;background:#4d4d4d;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 24px}
+.brand{display:flex;align-items:center;gap:12px}
+.brand-mark{width:44px;height:44px;border-radius:50%;border:3px solid #fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px}
+.brand-name{font-size:20px;font-weight:800;letter-spacing:2px}
+.brand-sub{font-size:9px;letter-spacing:2.5px;color:#d6d6d6}
+.top-mid{display:flex;align-items:center;gap:10px}
+.top-act{display:flex;align-items:center;gap:14px}
+.icon-btn{width:48px;height:48px;border-radius:6px;border:1.5px solid #9fd8e6;background:transparent;color:#9fd8e6;display:flex;align-items:center;justify-content:center;padding:0}
+.icon-btn.power{border-color:#ff8a80;color:#ff8a80}
+.side{grid-row:2 / 4;background:#5c5c5c;display:flex;flex-direction:column}
+.nav{height:76px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#fff;font-size:13px;text-decoration:none;border-bottom:1px solid #4a4a4a}
+.nav.on{background:#2f6fd6}
+.nav.remote{background:#c94a00;margin-top:0}
+.main{position:relative;padding:18px 22px;overflow:hidden;background:#fff}
+.foot{background:#4d4d4d;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 24px;font-size:13px}
+.foot b{font-weight:500;margin-left:8px}
+
+/* 顶栏状态（定稿）：左侧整块状态色块 + 中间设备图标（角标表示好坏）+ 方案 */
+.state{min-width:236px;padding:0 28px;display:flex;flex-direction:column;justify-content:center;color:#fff}
+.state b{font-size:24px;font-weight:800;letter-spacing:4px;line-height:1.25}
+.state span{font-size:12px;color:#f1f1f1}
+.state.run{background:#1f7a3a}
+.state.stop{background:#30343b}
+.state.sample{background:#8a5a00}
+.state.fault{background:#a3231b}
+.dev{position:relative;display:flex;flex-direction:column;align-items:center;font-size:11px;color:#fff}
+.dev i{position:absolute;right:-6px;top:-3px;width:12px;height:12px;border-radius:50%;border:2px solid #4d4d4d;background:#5ee07f}
+.dev.bad{color:#ffb3ac}
+.dev.bad i{background:#ff8a80}
+.plan{height:40px;padding:0 16px;border-radius:4px;border:1px solid #9a9a9a;display:flex;align-items:center;font-size:16px;color:#fff}
+
+.btn{height:44px;min-width:44px;padding:0 18px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font-size:16px;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;white-space:nowrap}
+.btn.ghost{background:#fff;color:#1f2329;border:1px solid #8a8f98}
+.btn.danger{background:#b3261e}
+.btn.off{background:#d5d9df;color:#4a5260}
+.btn.sm{height:44px;padding:0 12px;font-size:14px}
+.btn.big{height:150px;font-size:44px;letter-spacing:14px;border-radius:6px;flex:1}
+
+.panel{background:#f0f1f3;border-radius:6px;padding:14px 16px}
+.ptitle{margin:0 0 10px;font-size:15px;font-weight:600;color:#30343b;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.field{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px;font-size:17px;color:#30343b}
+.field small,.hint{font-size:12px;color:#4a5260}
+.inp{width:104px;height:44px;border:1px solid #7b818c;border-radius:4px;background:#fff;text-align:center;font-size:18px;font-family:inherit;color:#1f2329}
+.inp.wide{width:100%;text-align:left;padding:0 12px;font-size:15px}
+.sel{height:44px;border:1px solid #7b818c;border-radius:4px;background:#fff;padding:0 12px;font-size:16px;font-family:inherit;color:#1f2329}
+.stepper{display:flex;align-items:center}
+.stepper button{width:44px;height:44px;border:1px solid #7b818c;background:#fff;font-size:18px;color:#1f2329;padding:0}
+.stepper button:first-child{border-radius:4px 0 0 4px}
+.stepper button:last-child{border-radius:0 4px 4px 0}
+.stepper input{width:84px;height:44px;border:1px solid #7b818c;border-left:0;border-right:0;text-align:center;font-size:20px;font-family:inherit;background:#fff;color:#1f2329}
+
+/* 状态标签：Google Material Symbols 图标（Rounded，实心；Apache-2.0）+ 彩色文字。图标内嵌为 data URI，不依赖外网。 */
+.chip{display:inline-flex;align-items:center;gap:6px;min-height:24px;font-size:14px;font-weight:600;white-space:nowrap}
+.chip::before{content:"";width:20px;height:20px;flex:none;background:currentColor;-webkit-mask:var(--ic) center/contain no-repeat;mask:var(--ic) center/contain no-repeat}
+.chip.ok{color:#14602b;--ic:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -960 960 960'%3E%3Cpath d='m424-408-86-86q-11-11-28-11t-28 11q-11 11-11 28t11 28l114 114q12 12 28 12t28-12l226-226q11-11 11-28t-11-28q-11-11-28-11t-28 11L424-408Zm56 328q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z'/%3E%3C/svg%3E")}
+.chip.bad{color:#8c1d14;--ic:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -960 960 960'%3E%3Cpath d='m480-424 116 116q11 11 28 11t28-11q11-11 11-28t-11-28L536-480l116-116q11-11 11-28t-11-28q-11-11-28-11t-28 11L480-536 364-652q-11-11-28-11t-28 11q-11 11-11 28t11 28l116 116-116 116q-11 11-11 28t11 28q11 11 28 11t28-11l116-116Zm0 344q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z'/%3E%3C/svg%3E")}
+.chip.warn{color:#6b4200;--ic:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -960 960 960'%3E%3Cpath d='M508.5-291.5Q520-303 520-320t-11.5-28.5Q497-360 480-360t-28.5 11.5Q440-337 440-320t11.5 28.5Q463-280 480-280t28.5-11.5Zm0-160Q520-463 520-480v-160q0-17-11.5-28.5T480-680q-17 0-28.5 11.5T440-640v160q0 17 11.5 28.5T480-440q17 0 28.5-11.5ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z'/%3E%3C/svg%3E")}
+.chip.info{color:#1a438f;--ic:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -960 960 960'%3E%3Cpath d='M508.5-291.5Q520-303 520-320v-160q0-17-11.5-28.5T480-520q-17 0-28.5 11.5T440-480v160q0 17 11.5 28.5T480-280q17 0 28.5-11.5Zm0-320Q520-623 520-640t-11.5-28.5Q497-680 480-680t-28.5 11.5Q440-657 440-640t11.5 28.5Q463-600 480-600t28.5-11.5ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z'/%3E%3C/svg%3E")}
+.chip.idle{color:#394150;--ic:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -960 960 960'%3E%3Cpath d='M320-440h320q17 0 28.5-11.5T680-480q0-17-11.5-28.5T640-520H320q-17 0-28.5 11.5T280-480q0 17 11.5 28.5T320-440ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z'/%3E%3C/svg%3E")}
+.chip.plain{height:28px;padding:0 12px;border-radius:4px;background:#e4e7eb;color:#30343b;font-weight:500}
+.chip.plain::before{display:none}
+
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{height:44px;min-width:92px;padding:0 12px;border:1px solid #8a8f98;border-radius:4px;background:#fff;color:#1f2329;font-size:15px;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.tab.on{background:#2f6fd6;border-color:#2f6fd6;color:#fff}
+.tab.dim{background:#eef0f2;color:#4a5260;border-color:#b9bec7}
+.tab em{font-style:normal;font-size:12px;opacity:.9}
+
+.toggle{height:64px;border:0;border-radius:6px;font-size:24px;letter-spacing:10px;font-family:inherit;display:flex;align-items:center;justify-content:space-between;padding:0 18px;width:100%}
+.toggle.on{background:#a21caf;color:#fff}
+.toggle.offs{background:#d5d9df;color:#394150}
+.toggle span{font-size:13px;letter-spacing:0}
+
+.mask{position:absolute;inset:0;background:rgba(20,22,26,.55)}
+.dlg{position:absolute;background:#fff;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.35);display:flex;flex-direction:column;overflow:hidden}
+.dlg-h{height:52px;padding:0 20px;background:#30343b;color:#fff;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
+.dlg-b{padding:18px 20px;flex:1;overflow:hidden}
+.dlg-f{padding:12px 20px;border-top:1px solid #d9dce1;display:flex;align-items:center;justify-content:space-between;gap:12px}
+
+.tbl{width:100%;border-collapse:collapse;font-size:15px}
+.tbl th{text-align:left;font-weight:600;color:#394150;padding:8px 10px;border-bottom:2px solid #c5c9d0;font-size:13px}
+.tbl td{padding:0 10px;height:48px;border-bottom:1px solid #e1e4e8}
+.tbl tr.sel-row td{background:#dfeafc}
+
+.bar{height:10px;border-radius:5px;background:#d5d9df;overflow:hidden}
+.bar i{display:block;height:100%;background:#2f6fd6}
+.num{font-size:34px;font-weight:700;color:#1f2329;line-height:1.1}
+.belt{background:#12228f;border-radius:4px;position:relative;overflow:hidden}
+.thumb{background:#12228f;border:2px solid #fff;display:flex;align-items:center;justify-content:center}
+.ore{display:block;border-radius:42% 58% 55% 45% / 50% 44% 56% 50%}
+
+/* 运行时补充样式（hmi.css 是设计稿的公共样式，这里是交互需要的部分）。 */
+html,body,#app{margin:0;height:100%;background:#1b1d21;overflow:hidden}
+body{-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+.stage{position:fixed;inset:0;overflow:hidden}
+.stage>.screen{position:absolute;left:0;top:0;transform-origin:0 0}
+button{font-family:inherit;cursor:pointer}
+button:disabled{cursor:default}
+a.nav,span.nav{cursor:pointer}
+span.nav.remote{opacity:.75;cursor:default}
+
+.btn:disabled,.btn.off{background:#d5d9df;color:#4a5260;border-color:#d5d9df}
+.btn.ghost:disabled{background:#eef0f2;color:#6b7280;border-color:#c5c9d0}
+.tab:disabled{background:#eef0f2;color:#6b7280;border-color:#c5c9d0}
+.numfield{display:inline-flex;align-items:center;justify-content:center;padding:0}
+.numfield:disabled,.numfield.off{background:#eef0f2;color:#6b7280}
+.stepper button:disabled{background:#eef0f2;color:#6b7280}
+.stepper .stepper-val{width:84px;border-left:0;border-right:0;border-radius:0;font-size:20px}
+.stepper.big button{width:64px;height:64px;font-size:24px}
+.stepper.big .stepper-val{width:150px;font-size:34px}
+.textin{height:44px;border:1px solid #7b818c;border-radius:4px;background:#fff;padding:0 12px;font-size:16px;font-family:inherit;color:#1f2329;-webkit-user-select:text;user-select:text}
+textarea.textin{height:auto;padding:10px;resize:none}
+.check{width:24px;height:24px}
+
+.toasts{position:absolute;left:50%;top:84px;transform:translateX(-50%);z-index:80;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+.toast{max-width:900px;padding:12px 20px;border-radius:6px;font-size:16px;color:#fff;background:#1f7a3a;box-shadow:0 6px 20px rgba(0,0,0,.3)}
+.toast.bad{background:#a3231b}
+.toast.warn{background:#8a5a00}
+
+.kp-display{height:60px;border:1px solid #7b818c;border-radius:4px;display:flex;align-items:center;justify-content:flex-end;padding:0 16px;font-size:32px;margin-bottom:12px;background:#fff}
+.kp-display.bad{border-color:#a3231b;color:#a3231b;background:#fde4e1}
+.kp-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.kp-key{height:60px;border:1px solid #8a8f98;border-radius:4px;background:#f0f1f3;font-size:26px;color:#1f2329}
+.kp-key:active{background:#dfeafc}
+.kp-key:disabled{color:transparent;background:#f6f7f8;border-color:#e1e4e8}
+
+.thumb{padding:0;cursor:pointer;overflow:hidden;min-height:0;min-width:0;width:100%;height:100%;background:#0b0d12}
+.thumb img{width:100%;height:100%;object-fit:contain;display:block}
+.thumb.sel{outline:3px solid #ffd54a;outline-offset:-5px}
+.thumb.empty{cursor:default}
+.belt img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.slider{-webkit-appearance:none;appearance:none;width:100%;height:44px;background:transparent;margin:0}
+.slider::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:#c5c9d0}
+.slider::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:44px;border-radius:4px;background:#2f6fd6;margin-top:-18px;border:0}
+.slider::-moz-range-track{height:8px;border-radius:4px;background:#c5c9d0}
+.slider::-moz-range-thumb{width:28px;height:44px;border-radius:4px;background:#2f6fd6;border:0}
+.linkbtn{background:none;border:0;padding:0;color:#1a438f;font-size:13px;text-decoration:underline;min-height:44px}
+.offline-bar{position:absolute;left:96px;right:0;top:72px;z-index:40;background:#a3231b;color:#fff;font-size:16px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 22px;min-height:60px}
+
+/* 总控里整屏内嵌某个盒子的界面 */
+.embed{position:absolute;inset:0;z-index:50;display:flex;flex-direction:column;background:#1b1d21;font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
+.embed *{box-sizing:border-box}
+.embed-bar{flex:none;height:52px;display:flex;align-items:center;gap:12px;padding:0 12px;background:#2b2f36;color:#fff}
+.embed-back{height:40px;padding:0 16px 0 10px;border:0;border-radius:4px;background:#2f6fd6;color:#fff;font:600 16px inherit;font-family:inherit;display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.embed-title{font-size:18px}
+.embed-sub{font-size:14px;color:#c9ced6}
+.embed-state{font-size:14px;font-weight:600;padding:3px 10px;border-radius:4px;background:#4a5260}
+.embed-state.ok{background:#1f7a3a}
+.embed-state.bad{background:#b3261e}
+.embed-state.info{background:#2f5fae}
+.embed-no{width:40px;height:40px;border:1px solid #6b7280;border-radius:4px;background:transparent;color:#fff;font:600 16px inherit;font-family:inherit;cursor:pointer}
+.embed-no.on{background:#fff;color:#1f2329;border-color:#fff}
+.embed-frame{flex:1;min-height:0;width:100%;border:0;background:#1b1d21}
+
+</style>
+<style>
+/* ---- 设计稿外壳：左边选画面，右边看画面和说明。不属于设备界面 ---- */
+html,body{margin:0;height:auto;min-height:100%;background:#e9ebee;overflow:auto;font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;color:#1f2329;-webkit-user-select:auto;user-select:auto}
+.rv{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}
+.rv-list{background:#22262c;color:#fff;padding:18px 12px;position:sticky;top:0;height:100vh;box-sizing:border-box;overflow:auto}
+.rv-list h1{font-size:17px;margin:0 6px 4px}
+.rv-list p{font-size:12px;color:#aeb5c0;margin:0 6px 14px;line-height:1.5}
+.rv-list h2{font-size:12px;font-weight:500;color:#aeb5c0;margin:16px 6px 6px;letter-spacing:1px}
+.rv-item{display:block;width:100%;text-align:left;border:0;border-radius:4px;background:transparent;color:#e8ebef;font-size:14px;padding:9px 10px;cursor:pointer;line-height:1.3}
+.rv-item:hover{background:#333941}
+.rv-item.on{background:#2f6fd6;color:#fff}
+.rv-main{padding:20px 24px 40px;min-width:0}
+.rv-title{font-size:20px;font-weight:700;margin:0 0 12px}
+.rv-stage{position:relative;max-width:1280px;background:#1b1d21;border-radius:6px;overflow:hidden}
+.rv-stage>.screen{position:absolute;left:0;top:0;transform-origin:0 0}
+.rv-notes{max-width:1280px;box-sizing:border-box;margin-top:16px;background:#fff;border-radius:6px;padding:14px 20px;font-size:15px;line-height:1.7}
+.rv-notes h3{margin:0 0 6px;font-size:15px}
+.rv-notes ul{margin:0;padding-left:20px}
+.rv-notes .new{display:inline-block;font-size:12px;font-weight:600;color:#fff;background:#1f7a3a;border-radius:3px;padding:0 6px;margin-right:6px;line-height:20px}
+.rv-notes .chg{background:#8a5a00}
+
+/* ---- 这次新加的界面样式（做程序时会加进 hmi.css） ---- */
+.faultbtn{position:absolute;right:14px;bottom:6px;z-index:30;height:64px;min-width:176px;padding:0 20px;border:3px solid #fff;border-radius:8px;background:#c62f23;color:#fff;font-size:22px;font-weight:700;letter-spacing:2px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 16px rgba(0,0,0,.45);animation:blink 1s steps(2,jump-none) infinite}
+@keyframes blink{0%{background:#c62f23}100%{background:#7d1810}}
+.alertbar{position:absolute;left:96px;right:0;top:72px;z-index:5;background:#a3231b;color:#fff;font-size:16px;display:flex;align-items:center;gap:16px;padding:8px 22px;min-height:48px}
+.tile{display:flex;flex-direction:column;justify-content:center;gap:6px;padding:8px 12px;border:1px solid #b9bec7;border-radius:6px;background:#fff;min-width:0}
+.tile.off{background:#f6e3e1;border-color:#c9837d}
+.tile b{font-size:32px;line-height:1.1}
+.tile b small{font-size:13px;font-weight:400;margin-left:2px}
+.tile span.l{font-size:13px;color:#394150;white-space:nowrap}
+.steps{display:flex;flex-direction:column;gap:10px;font-size:17px}
+.steps div{display:flex;align-items:center;gap:12px}
+.steps i{width:28px;height:28px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:15px;font-weight:700;background:#d5d9df;color:#394150}
+.steps .done{color:#4a5260}
+.steps .done i{background:#1f7a3a;color:#fff}
+.steps .now{font-weight:700}
+.steps .now i{background:#2f6fd6;color:#fff}
+.steps em{font-style:normal;margin-left:auto;font-size:15px;color:#394150;font-weight:400}
+.code{display:flex;gap:10px}
+.code span{width:92px;height:56px;border:1px solid #7b818c;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:26px;letter-spacing:3px;background:#fff}
+.code span.cur{border:2px solid #2f6fd6}
+.mono{font-size:24px;font-weight:700;letter-spacing:2px}
+.field.t{min-height:44px}
+.subtabs{display:flex;gap:6px}
+.subtabs .tab{min-width:120px}
+.box-card{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-height:150px;padding:10px;border:1px solid #8a8f98;border-radius:6px;background:#fff;color:#1f2329;font-family:inherit;text-align:left}
+.box-card.off{background:#f3f4f6;color:#4a5260}
+.box-card b{font-size:28px;line-height:1}
+.box-card b small{font-size:13px;font-weight:400;margin-left:2px}
+.box-card span.l{font-size:12px;color:#394150;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+</style>
+</head>
+<body>
+<div class="rv">
+  <aside class="rv-list">
+    <h1>总控界面设计稿</h1>
+    <p>待确认 · 2026-12-28<br />点下面的名字切换画面</p>
+    <div id="list"></div>
+  </aside>
+  <div class="rv-main">
+    <h2 class="rv-title" id="title"></h2>
+    <div class="rv-stage" id="stage"><div class="screen" id="screen"></div></div>
+    <div class="rv-notes" id="notes"></div>
+  </div>
+</div>
+
+<script>
+// ============ 小零件 ============
+const numf = (v, w = 104) => `<button class="inp numfield" style="width:${w}px">${v}</button>`;
+const field = (label, range, v, cls = "t") => `<div class="field ${cls}"><span>${label} <small>${range}</small></span>${numf(v)}</div>`;
+const stepper = (v, big) => `<div class="stepper ${big ? "big" : ""}"><button>−</button><button class="inp numfield stepper-val">${v}</button><button>＋</button></div>`;
+const layerTabs = (on) =>
+  `<div class="tabs"><button class="tab ${on === "upper" ? "on" : ""}" style="flex:1;font-size:17px">上层<em>6 个盒子</em></button><button class="tab ${on === "lower" ? "on" : ""}" style="flex:1;font-size:17px">下层<em>6 个盒子</em></button></div>`;
+
+const NAV = [
+  { key: "start", label: "开始", icon: "M7 4l13 8-13 8z", fill: true },
+  { key: "control", label: "运行控制", icon: "M4 7h10M18 7h2M4 17h2M10 17h10M16 5a2 2 0 100 4 2 2 0 000-4zM8 15a2 2 0 100 4 2 2 0 000-4z" },
+  { key: "adjust", label: "调整", icon: "M6 4v16M12 4v16M18 4v16M4 9h4M10 15h4M16 8h4" },
+  { key: "eng", label: "工程师", icon: "M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" },
+];
+
+const STATE = {
+  stop: { cls: "stop", title: "已停止", sub: "可以运行" },
+  run: { cls: "run", title: "运行中", sub: "已运行 12 分 05 秒" },
+  starting: { cls: "sample", title: "正在启动", sub: "盒子已开始分选，3 秒后开始供料" },
+  clean: { cls: "sample", title: "清灰中", sub: "清灰结束后自动恢复分选" },
+  pressure: { cls: "fault", title: "气压不足", sub: "不能分选，其它操作可以进行" },
+  fault: { cls: "fault", title: "有故障", sub: "5 号盒子不在线" },
+  check: { cls: "sample", title: "开机自检", sub: "自检完成后才能分选" },
+  off: { cls: "stop", title: "正在关机", sub: "请不要断电" },
+  locked: { cls: "fault", title: "已到期", sub: "输入授权码后继续使用" },
+};
+
+function frame(v) {
+  const st = STATE[v.state];
+  const nav = NAV.map(
+    (n) => `<a class="nav ${v.nav === n.key ? "on" : ""}"><svg width="24" height="24" viewBox="0 0 24 24" fill="${n.fill ? "currentColor" : "none"}" stroke="${n.fill ? "none" : "currentColor"}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${n.icon}"/></svg><span>${n.label}</span></a>`,
+  ).join("");
+  return `
+  <header class="top" style="padding-left:0">
+    <div style="display:flex;align-items:stretch;height:72px">
+      <div class="brand" style="padding:0 24px"><div class="brand-mark">K</div><div><div class="brand-name">矿源科技</div><div class="brand-sub">KUANGYUANKEJI</div></div></div>
+      <div class="state ${st.cls}"><b>${st.title}</b><span>${st.sub}</span></div>
+    </div>
+    <div class="top-mid" style="gap:22px"><span class="plan">上层 6 个盒子　下层 6 个盒子</span></div>
+    <div class="top-act">
+      <button class="icon-btn"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 4h13l3 3v13H4z"/><path d="M8 4v6h8V4M8 20v-6h8v6"/></svg></button>
+      <button class="icon-btn power"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg></button>
+    </div>
+  </header>
+  <nav class="side">${nav}</nav>
+  ${v.main}
+  <footer class="foot"><span>后端已连接　v1.4.0</span><span style="${v.faults ? "margin-right:200px" : ""}">当前时间<b>2026/12/28 14:32</b>　　总运行时长<b>36 天 4 时 12 分</b></span></footer>
+  ${v.alert ? `<div class="alertbar">${v.alert}</div>` : ""}
+  ${v.faults ? `<button class="faultbtn"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg>故障 ${v.faults}</button>` : ""}
+  ${v.overlay || ""}`;
+}
+
+// ============ 开始页 ============
+function tiles(from, mode, offId) {
+  let h = "";
+  for (let id = from; id < from + 6; id++) {
+    const off = id === offId;
+    const chip = off ? `<span class="chip bad">掉线</span>` : mode === "run" ? `<span class="chip ok">运行中</span>` : `<span class="chip idle">已停止</span>`;
+    const n = mode === "run" && !off ? [412, 388, 431, 405, 397, 420][id % 6] : "—";
+    const b = mode === "run" && !off ? [96, 88, 103, 91, 94, 99][id % 6] : "—";
+    h += `<div class="tile ${off ? "off" : ""}"><b>${id}<small>号</small></b>${chip}<span class="l">颗粒 ${n}/分</span><span class="l">吹出 ${b}/分</span></div>`;
+  }
+  return `<div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;flex:1;min-height:0">${h}</div>`;
+}
+function startPage(mode, opt = {}) {
+  const running = mode === "run";
+  const runStyle = running || opt.starting ? "background:#1b4fa8;box-shadow:inset 0 0 0 4px #9cc0ff;color:#fff" : "";
+  const runOff = running || opt.starting || opt.noRun;
+  const hint = opt.hint || (running ? "正在分选。点“停止”：先停供料，等皮带上的料走完再停分选。" : "已停止，可以点“运行”开始分选。");
+  const sum = (l) => (running ? `颗粒 ${l === "u" ? 2453 : 2391}/分　吹出 ${l === "u" ? 571 : 548}/分` : "");
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:14px;${opt.alert ? "padding-top:66px" : ""}">
+    <div style="display:flex;gap:20px">
+      <button class="btn big ${runOff ? "off" : ""}" style="${runStyle};${opt.alert ? "height:120px" : ""}">运行</button>
+      <button class="btn big ${opt.starting ? "off" : ""}" style="${opt.alert ? "height:120px" : ""}">停止</button>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <span class="hint" style="font-size:14px">${hint}</span>
+      <span style="font-size:14px;color:#30343b">${running ? "下次清灰 <b>7 分 55 秒</b> 后" : "自动清灰 <b>每 20 分钟一次</b>"}</span>
+    </div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:16px;flex:1;min-height:0">
+      <section class="panel" style="display:flex;flex-direction:column;gap:8px">
+        <h2 class="ptitle" style="margin:0">上层 <span class="hint" style="font-size:13px">方案：铁矿 10–30　${sum("u")}</span></h2>
+        ${tiles(1, mode, opt.offId)}
+        <h2 class="ptitle" style="margin:6px 0 0">下层 <span class="hint" style="font-size:13px">方案：铁矿 30–60　${sum("l")}</span></h2>
+        ${tiles(7, mode, opt.offId)}
+      </section>
+      <section class="panel" style="display:flex;flex-direction:column;gap:10px">
+        <h2 class="ptitle">本次运行统计 <span class="hint">${running ? "每秒刷新" : "上次运行的结果"}</span></h2>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+          <div><div class="hint">颗粒 / 分钟</div><div class="num">${running ? 4844 : 0}</div></div>
+          <div><div class="hint">吹出 / 分钟</div><div class="num" style="color:#7a1586">${running ? 1119 : 0}</div></div>
+        </div>
+        <table class="tbl" style="margin-top:4px">
+          <tr><td>供料</td><td style="text-align:right">${running ? '<span class="chip ok">已开</span>' : '<span class="chip idle">已关</span>'}</td></tr>
+          <tr><td>喷阀气源</td><td style="text-align:right"><span class="chip ok">已开</span></td></tr>
+          <tr><td>气压</td><td style="text-align:right">${opt.lowP ? '<span class="chip bad">不足</span>' : '<span class="chip ok">正常</span>'}</td></tr>
+        </table>
+        <div style="margin-top:auto;display:flex;justify-content:space-between;font-size:13px;color:#394150"><span>累计颗粒 58 214</span><span>累计吹出 13 402</span></div>
+      </section>
+    </div>
+  </main>`;
+}
+
+// ============ 运行控制页 ============
+function controlPage() {
+  const feeds = [50, 50, 55, 50, 45, 50, 50, 60, 50].map((v, i) => `<div style="display:flex;align-items:center;gap:6px;font-size:16px"><span style="width:14px">${i + 1}</span>${numf(v, 66)}</div>`).join("");
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:12px">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <span class="hint" style="font-size:14px">本页参数改完即保存。点数字弹出键盘，超出范围不能确认。</span>
+      <span class="chip ok">盒子和主控板都已确认</span>
+    </div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.12fr) 290px;gap:16px;flex:1;min-height:0">
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <section class="panel">
+          <h2 class="ptitle">喷阀控制 <span class="hint">按层设置，发给这一层的全部盒子</span></h2>
+          ${layerTabs("upper")}
+          <div style="height:8px"></div>
+          ${field("开阀时间", "0~255", 12)}${field("阀门维持", "0~255", 80)}${field("阀门重吹", "0~50", 0)}
+        </section>
+        <section class="panel" style="flex:1;display:flex;flex-direction:column;gap:10px">
+          <h2 class="ptitle">上层延时 <span class="hint">相机到喷嘴的时间，毫秒，0~1000</span></h2>
+          <div style="display:flex;justify-content:center;margin-top:6px">${stepper(86, true)}</div>
+          <p class="hint" style="margin:auto 0 0;font-size:13px">吹早了调大，吹晚了调小。运行中修改立即生效。某个盒子要单独微调，到“工程师”里进入那个盒子改。</p>
+        </section>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <section class="panel">
+          <h2 class="ptitle">喷阀检测 <span class="chip idle">未在检测</span></h2>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span style="font-size:17px">盒子</span>${numf(3, 64)}
+            <span style="font-size:17px;margin-left:6px">孔位</span>${numf(12, 64)}
+            <button class="btn" style="margin-left:auto">单阀检测</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:10px">
+            <span>从</span>${numf(1, 64)}<span>到</span>${numf(64, 64)}<span>间隔</span>${numf(200, 76)}<span>ms</span>
+          </div>
+          <div style="display:flex;gap:10px;margin-top:10px">
+            <button class="btn" style="flex:1">循环检测</button><button class="btn ghost" style="flex:1" disabled>停止检测</button><button class="btn ghost" style="flex:1">复位</button>
+          </div>
+        </section>
+        <section class="panel" style="flex:1">
+          <h2 class="ptitle">
+            清灰控制
+            <span style="display:flex;align-items:center;gap:14px">
+              <label style="display:flex;align-items:center;gap:8px;font-weight:400;font-size:15px"><input type="checkbox" class="check" checked /> 自动清灰</label>
+              <button class="btn sm">手动清灰</button>
+            </span>
+          </h2>
+          ${field("清灰周期", "分钟，1~200", 20)}${field("清灰时间", "秒，1~200", 5)}${field("清灰次数", "0~5", 1)}
+          <div style="border-top:1px solid #c5c9d0;margin:6px 0 2px"></div>
+          ${field("开料前等待", "秒，0~60", 4)}${field("停料后等待", "秒，0~60", 4)}
+        </section>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <section class="panel">
+          <h2 class="ptitle">流量控制 <span class="hint">0~100</span></h2>
+          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 8px">${feeds}</div>
+        </section>
+        <section class="panel" style="flex:1;display:flex;flex-direction:column;gap:14px">
+          <h2 class="ptitle" style="margin:0">手动输出</h2>
+          <button class="toggle on">喷阀<span>已开</span></button>
+          <button class="toggle offs">给料<span>已关</span></button>
+          <p class="hint" style="margin:auto 0 0;font-size:13px">喷阀开机默认开。给料默认关：点“运行”自动打开，点“停止”自动关闭，也可以在这里手动开关。</p>
+        </section>
+      </div>
+    </div>
+  </main>`;
+}
+
+// ============ 调整页 ============
+function hist(th) {
+  let r = "";
+  for (let g = 0; g < 64; g++) {
+    const v = g * 4;
+    let n = 0;
+    if (v < 36) n = 900 * Math.exp(-v / 9);
+    n += 14 + 9 * Math.sin(g * 1.7) ** 2;
+    if (v > 120) n += 70 * Math.exp(-((v - 190) ** 2) / 5200);
+    if (v > 246) n = 0;
+    const bar = Math.max(2, Math.sqrt(n / 900) * 50);
+    r += `<rect x="${v - 0.5}" y="${52 - bar}" width="4.05" height="${bar}" fill="${v >= th ? "#a21caf" : "#2f6fd6"}"/>`;
+  }
+  return `<div style="padding:0 14px"><svg viewBox="-0.5 0 256 52" preserveAspectRatio="none" style="display:block;width:100%;height:52px;overflow:visible"><line x1="-0.5" x2="255.5" y1="52" y2="52" stroke="#9aa1ad" stroke-width="1" vector-effect="non-scaling-stroke"/>${r}<line x1="${th}" x2="${th}" y1="0" y2="52" stroke="#1f2329" stroke-width="2" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/></svg></div>`;
+}
+function adjustPage() {
+  const cls = [["A", false], ["B", true], ["C", false]].map(([c, on]) => `<button class="tab" style="min-width:120px;height:56px;font-size:20px;${on ? "background:#a21caf;border-color:#a21caf;color:#fff" : ""}">${c}${on ? '<em style="font-size:14px">吹出</em>' : ""}</button>`).join("");
+  const slider = (v, max) => `<input class="slider" type="range" min="0" max="${max}" value="${v}" />`;
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:12px">
+    <div style="display:flex;align-items:center;gap:16px">
+      <div style="width:420px">${layerTabs("upper")}</div>
+      <span class="hint" style="font-size:14px">正在调上层。改动立即保存，发给上层的 6 个盒子，运行中立即生效。</span>
+    </div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;flex:1;min-height:0">
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <section class="panel">
+          <h2 class="ptitle">吹出哪些类别 <span class="hint">可多选；只列出上层方案里有样本的类别</span></h2>
+          <div class="tabs">${cls}</div>
+        </section>
+        <section class="panel">
+          <h2 class="ptitle">最低置信度 <span class="hint">0~255，石头的分数达到它才吹</span></h2>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) 104px;align-items:center;column-gap:16px">
+            ${hist(132)}
+            <button class="btn ghost sm" style="padding:0;align-self:end">看石头</button>
+            ${slider(133, 255)}${numf(133)}
+          </div>
+          <p class="hint" style="margin:8px 0 0;font-size:13px">当前 133 ≈ 52%。分布图是上层 6 个盒子合在一起的：最近一遍 4 668 颗，按这个门槛吹 1 272 颗。调大：误吹减少，漏吹增多；调小则相反。</p>
+        </section>
+        <section class="panel" style="flex:1">
+          <h2 class="ptitle">粒度范围 <span class="hint">0~255，只吹这个大小范围内的矿石</span></h2>
+          <div style="display:grid;grid-template-columns:56px minmax(0,1fr) 104px;align-items:center;column-gap:16px;row-gap:8px">
+            <span>下限</span>${slider(10, 255)}${numf(10)}
+            <span>上限</span>${slider(255, 255)}${numf(255)}
+          </div>
+        </section>
+      </div>
+      <section class="panel" style="display:flex;flex-direction:column;gap:12px">
+        <h2 class="ptitle">上层调整效果 <span class="hint">最近 1 分钟</span></h2>
+        <div><div class="hint">识别到</div><div class="num">2453 <span style="font-size:15px;font-weight:400">颗/分</span></div></div>
+        <div><div class="hint">吹出</div><div class="num" style="color:#7a1586">571 <span style="font-size:15px;font-weight:400">颗/分</span></div></div>
+        <div><div class="hint">吹出比例</div><div class="num">23%</div></div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
+          <div style="display:grid;grid-template-columns:44px minmax(0,1fr) 52px;align-items:center;gap:8px"><span>A</span><div class="bar"><i style="width:100%"></i></div><span style="text-align:right">1810</span></div>
+          <div style="display:grid;grid-template-columns:44px minmax(0,1fr) 52px;align-items:center;gap:8px"><span>B</span><div class="bar"><i style="width:36%;background:#a21caf"></i></div><span style="text-align:right">643</span></div>
+        </div>
+        <p class="hint" style="margin:auto 0 0;font-size:13px">数字是上层 6 个盒子的合计。没有分上下层的设备，这一页不显示上面的切换按钮。</p>
+      </section>
+    </div>
+  </main>`;
+}
+
+// ============ 工程师页 ============
+const ENG_TABS = ["进入盒子", "盒子管理", "部署管理", "故障信息", "设备加密", "系统信息"];
+const engTabs = (on) => `<div class="subtabs">${ENG_TABS.map((t) => `<button class="tab ${t === on ? "on" : ""}">${t}</button>`).join("")}</div>`;
+function engBoxes(blur) {
+  const cards = (from, plan) => {
+    let h = "";
+    for (let id = from; id < from + 6; id++) {
+      const off = id === 5;
+      h += `<div class="box-card ${off ? "off" : ""}"><b>${id}<small>号</small></b>${off ? '<span class="chip bad">掉线</span>' : '<span class="chip idle">已停止</span>'}<span class="l">${plan}</span><span class="l">192.168.0.${200 + id}　相机 1</span></div>`;
+    }
+    return `<div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px">${h}</div>`;
+  };
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:12px;${blur ? "filter:blur(3px)" : ""}">
+    ${engTabs("进入盒子")}
+    <section class="panel"><h2 class="ptitle">上层 <span class="hint" style="font-weight:400">点一个盒子进入它自己的界面：抓图训练、像素设置、吹气调试都在里面</span></h2>${cards(1, "铁矿 10–30")}</section>
+    <section class="panel"><h2 class="ptitle">下层</h2>${cards(7, "铁矿 30–60")}</section>
+    <p class="hint" style="margin:0;font-size:13px">工程师页面离开 10 分钟没有操作会自动退出，再进要重新输密码。</p>
+  </main>`;
+}
+function faultTable() {
+  const rows = [
+    ["12-28 14:32:07", "主控板", "气压不足", "bad", "未恢复", "检查气源和空压机。气压恢复后自动消除"],
+    ["12-28 14:10:45", "5 号盒子（上层）", "盒子不在线", "bad", "未恢复", "检查这个盒子的电源和网线"],
+    ["12-28 09:02:11", "3 号盒子（上层）", "相机掉线", "ok", "09:02:40 恢复", "—"],
+    ["12-27 16:45:30", "主控板", "和主控板的通讯中断", "ok", "16:45:52 恢复", "—"],
+    ["12-27 11:20:03", "8 号盒子（下层）", "阀板断线", "ok", "11:21:15 恢复", "—"],
+    ["12-26 08:01:44", "主控板", "急停触发", "ok", "08:05:10 恢复", "—"],
+  ];
+  return `<table class="tbl"><thead><tr><th style="width:150px">发生时间</th><th style="width:170px">来源</th><th style="width:200px">故障</th><th style="width:150px">状态</th><th>怎么处理</th></tr></thead><tbody>${rows
+    .map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td style="font-weight:600">${r[2]}</td><td><span class="chip ${r[3]}">${r[4]}</span></td><td style="font-size:14px">${r[5]}</td></tr>`)
+    .join("")}</tbody></table>`;
+}
+function faultPage() {
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:12px">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <div style="display:flex;align-items:center;gap:14px"><button class="btn ghost">← 返回</button><b style="font-size:20px">故障信息</b><span class="chip bad">当前有 2 个故障</span></div>
+      <div class="tabs"><button class="tab on">全部</button><button class="tab">只看未恢复</button></div>
+    </div>
+    <section class="panel" style="flex:1;min-height:0;background:#fff;border:1px solid #d9dce1;padding:6px 10px">${faultTable()}</section>
+    <p class="hint" style="margin:0;font-size:13px;padding-right:200px">保留最近 200 条。故障恢复后，右下角的故障按钮自动消失。</p>
+  </main>`;
+}
+function engLock() {
+  return `
+  <main class="main" style="display:flex;flex-direction:column;gap:12px">
+    ${engTabs("设备加密")}
+    <div style="display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px;flex:1;min-height:0">
+      <section class="panel" style="display:flex;flex-direction:column;gap:6px">
+        <h2 class="ptitle">授权状态 <span class="chip warn">分期中</span></h2>
+        <div class="field"><span>本机机器码</span><span class="mono">4827 1936 5501</span></div>
+        <div class="field"><span>到期日期</span><b style="font-size:20px">2027-01-15</b></div>
+        <div class="field"><span>还剩</span><b style="font-size:20px">18 天</b></div>
+        <div class="field"><span>提前提醒 <small>天，1~30</small></span>${numf(7)}</div>
+        <div style="margin-top:auto;display:flex;gap:10px"><button class="btn" style="flex:1">输入授权码</button></div>
+        <p class="hint" style="margin:6px 0 0;font-size:13px">加密、续期、永久解锁都在这里输入授权码。授权码由发码工具根据机器码生成，只对这一台设备有效。</p>
+      </section>
+      <section class="panel" style="display:flex;flex-direction:column;gap:10px">
+        <h2 class="ptitle">三种授权码</h2>
+        <table class="tbl" style="font-size:14px">
+          <tr><td style="width:96px;font-weight:600">加密码</td><td>出厂时输入。输入后设备开始计时，到期锁机</td></tr>
+          <tr><td style="font-weight:600">续期码</td><td>客户付一期款后发给他。输入后到期日期往后延</td></tr>
+          <tr><td style="font-weight:600">永久码</td><td>付清后发。输入后不再锁机</td></tr>
+        </table>
+        <div style="margin-top:auto;display:flex;gap:10px"><button class="btn ghost" style="flex:1">修改工程师密码</button></div>
+      </section>
+    </div>
+  </main>`;
+}
+
+// ============ 弹窗 ============
+const mask = `<div class="mask" style="z-index:40"></div>`;
+const dlg = (title, body, foot, w = 560, top = 190, sub = "") =>
+  `${mask}<div class="dlg" style="z-index:41;left:${(1280 - w) / 2}px;top:${top}px;width:${w}px"><div class="dlg-h">${title}${sub ? `<span style="font-size:13px;font-weight:400">${sub}</span>` : ""}</div><div class="dlg-b">${body}</div>${foot ? `<div class="dlg-f">${foot}</div>` : ""}</div>`;
+const step = (cls, n, text, extra = "") => `<div class="${cls}"><i>${cls === "done" ? "✓" : n}</i>${text}${extra ? `<em>${extra}</em>` : ""}</div>`;
+const prog = (pct) => `<div class="bar" style="height:14px;border-radius:7px;margin-top:18px"><i style="width:${pct}%"></i></div>`;
+
+const cleanDlg = dlg(
+  "自动清灰中",
+  `<div class="steps">${step("done", 1, "停止供料")}${step("done", 2, "等皮带上的料走完", "4 秒")}${step("now", 3, "清灰", "还剩 3 秒")}${step("", 4, "恢复分选")}${step("", 5, "等 4 秒后开始供料")}</div>${prog(48)}<p class="hint" style="margin:12px 0 0;font-size:14px">约 11 秒后恢复分选。清灰期间不能操作，结束后这个窗口自动关闭。</p>`,
+  "",
+  560,
+  200,
+);
+const confirmDlg = dlg(
+  "有通讯故障",
+  `<div style="font-size:17px;line-height:1.7">5 号盒子不在线。<br />通讯故障可能导致分选效果差，如仍要分选请点“确定”。</div>`,
+  `<span></span><div style="display:flex;gap:10px"><button class="btn ghost" style="min-width:120px">取消</button><button class="btn" style="min-width:120px">确定</button></div>`,
+  520,
+  260,
+);
+const checkDlg = dlg(
+  "开机自检",
+  `<div class="steps">${step("now", 1, "喷孔依次吹气", "3 号盒子 · 第 41 / 64 孔")}${step("", 2, "清灰一次")}${step("", 3, "完成，可以分选")}</div>${prog(22)}<p class="hint" style="margin:12px 0 0;font-size:14px">正在检查 12 个盒子里的第 3 个。自检期间不能操作，完成后这个窗口自动关闭。</p>`,
+  "",
+  600,
+  210,
+  "每次开机自动进行",
+);
+const offDlg = dlg(
+  "正在关机",
+  `<div class="steps">${step("done", 1, "停止供料和分选")}${step("now", 2, "各盒子关机", "已关 9 / 12")}${step("", 3, "全部关完后等 10 秒")}${step("", 4, "通知主控板断电")}${step("", 5, "总控关机")}</div>${prog(40)}<p style="margin:14px 0 0;font-size:16px;font-weight:700;color:#8c1d14">请不要拉闸断电，等设备自己断电。</p>`,
+  "",
+  560,
+  190,
+);
+const keypad = `<div class="kp-grid" style="width:260px">${["7", "8", "9", "4", "5", "6", "1", "2", "3", "清空", "0", "←"].map((k) => `<button class="kp-key" style="height:56px;${k.length > 1 ? "font-size:17px" : ""}">${k}</button>`).join("")}</div>`;
+const lockDlg = dlg(
+  "设备使用期限已到",
+  `<div style="display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:24px">
+    <div style="display:flex;flex-direction:column;gap:12px">
+      <div style="font-size:16px;line-height:1.6">请把下面的机器码告诉厂家，拿到授权码后输入，设备即可继续使用。</div>
+      <div><div class="hint" style="font-size:13px">本机机器码</div><div class="mono">4827 1936 5501</div></div>
+      <div><div class="hint" style="font-size:13px;margin-bottom:4px">授权码（16 位数字）</div><div class="code"><span>3605</span><span>7712</span><span class="cur">48</span><span></span></div></div>
+      <div class="hint" style="font-size:13px;margin-top:auto">到期日期 2026-12-28。输错 5 次后要等 10 分钟才能再输。</div>
+    </div>
+    ${keypad}
+  </div>`,
+  `<button class="btn danger" style="min-width:120px">关机</button><button class="btn off" style="min-width:160px" disabled>确定</button>`,
+  760,
+  150,
+);
+const remindDlg = dlg(
+  "使用期限提醒",
+  `<div style="font-size:17px;line-height:1.7">设备使用期限还剩 <b style="font-size:24px">5</b> 天，到期日期 2027-01-15。<br />到期后需要输入授权码才能继续使用，请提前联系厂家。</div><div style="margin-top:12px"><span class="hint" style="font-size:13px">本机机器码</span>　<span class="mono" style="font-size:20px">4827 1936 5501</span></div>`,
+  `<button class="btn ghost" style="min-width:140px">输入授权码</button><button class="btn" style="min-width:140px">知道了</button>`,
+  560,
+  230,
+);
+const pwdDlg = dlg(
+  "工程师密码",
+  `<div class="kp-display" style="justify-content:center;letter-spacing:10px">● ● ● ●</div>${keypad.replace("width:260px", "width:100%")}`,
+  `<span></span><div style="display:flex;gap:10px"><button class="btn ghost" style="min-width:90px">取消</button><button class="btn" style="min-width:90px">确定</button></div>`,
+  380,
+  130,
+);
+
+// ============ 画面清单 ============
+const N = (kind, text) => `<li><span class="new ${kind === "改" ? "chg" : ""}">${kind}</span>${text}</li>`;
+const VIEWS = [
+  { group: "开始" },
+  {
+    name: "开始 · 已停止",
+    nav: "start", state: "stop", main: startPage("stop"),
+    notes: [
+      N("改", "只有“运行”和“停止”两个按钮，去掉了“暂停”。"),
+      N("改", "去掉了相机、下位机的状态图标和“运行条件”表。有故障时只在右下角出现故障按钮。"),
+      N("新", "下面列出每个盒子的状态，按上层、下层分开。这里只看不能点，要进盒子去“工程师”页。"),
+      N("新", "右边显示供料、喷阀气源、气压的状态。"),
+    ],
+  },
+  {
+    name: "开始 · 点运行之后",
+    nav: "start", state: "starting", main: startPage("run", { starting: true, hint: "正在启动：各盒子已开始分选，3 秒后自动打开供料。" }),
+    notes: [
+      N("新", "点“运行”后：各盒子先开始分选，等“开料前等待”设的秒数，再通知主控板打开供料。"),
+      N("新", "等待期间两个按钮都不能点，顶上显示“正在启动”和倒计时。"),
+      N("新", "点“停止”是反过来的：先关供料，等“停料后等待”设的秒数，再让各盒子停止。顶上显示“正在停止”。"),
+    ],
+  },
+  {
+    name: "开始 · 运行中",
+    nav: "start", state: "run", main: startPage("run"),
+    notes: [
+      N("新", "每个盒子显示自己每分钟的颗粒数和吹出数，每层有合计，右边是整台设备的合计。"),
+      N("新", "按钮下面右侧显示离下次自动清灰还有多久。中途点“停止”，这个计时归零。"),
+    ],
+  },
+  {
+    name: "开始 · 自动清灰中",
+    nav: "start", state: "clean", main: startPage("stop", { hint: "正在自动清灰，结束后自动恢复分选。" }), overlay: cleanDlg,
+    notes: [
+      N("新", "到了清灰时间自动弹出，五个步骤走完自动关闭。期间整屏不能操作。"),
+      N("新", "一次清灰的总时间 = 停料后等待 + 清灰时间 + 开料前等待，图上是 4 + 5 + 4 = 13 秒。"),
+      N("新", "在运行控制页点“手动清灰”时：设备停着就直接清灰；正在运行就走和自动清灰一样的流程。"),
+    ],
+  },
+  {
+    name: "开始 · 气压不足",
+    nav: "start", state: "pressure", faults: 1, alert: "气压不足，不能分选。抓图训练、调参数可以照常进行。",
+    main: startPage("stop", { noRun: true, alert: true, lowP: true, hint: "气压不足，“运行”不能点。气压恢复后自动可以运行。" }),
+    notes: [
+      N("新", "主控板报气压不足时：顶上变红，“运行”按钮变灰点不了，右下角出现闪烁的故障按钮。"),
+      N("新", "正在运行时气压不足：按“停止”的流程自动停下来。"),
+      N("新", "其它页面照常能用，可以抓图、训练、调参数。气压恢复后提示自动消失。"),
+    ],
+  },
+  {
+    name: "开始 · 有通讯故障时点运行",
+    nav: "start", state: "fault", faults: 1, main: startPage("stop", { offId: 5, hint: "5 号盒子不在线。仍可以点“运行”，会先问一句。" }), overlay: confirmDlg,
+    notes: [
+      N("新", "有盒子掉线、和主控板通讯中断这类通讯故障时，“运行”仍然能点，点了先弹这个窗口。"),
+      N("新", "点“确定”：能运行的盒子照常运行，掉线的盒子跳过。点“取消”：不运行。"),
+      N("新", "气压不足不走这个窗口，直接不让运行。"),
+    ],
+  },
+  { group: "故障" },
+  {
+    name: "故障信息",
+    nav: "", state: "pressure", faults: 2, main: faultPage(),
+    notes: [
+      N("新", "点右下角的故障按钮进到这一页，不需要工程师密码。按钮在所有页面的同一个位置。"),
+      N("新", "盒子的故障、主控板的故障、总控自己的故障都汇总在这里，写明是哪个盒子、怎么处理。"),
+      N("新", "工程师页里的“故障信息”打开的是同一页。"),
+    ],
+  },
+  { group: "运行控制" },
+  {
+    name: "运行控制",
+    nav: "control", state: "stop", main: controlPage(),
+    notes: [
+      N("改", "喷阀控制和延时按层设置：先选上层或下层，改完发给这一层的全部盒子。"),
+      N("改", "喷阀检测多了“盒子”一项，先选哪个盒子，再选孔位。"),
+      N("改", "清灰控制：周期按分钟、时间按秒；新加“开料前等待”“停料后等待”和“手动清灰”按钮。"),
+      N("新", "两个等待时间在点运行、点停止、清灰时都用。给料机大、停得慢，就把“停料后等待”调大。"),
+      N("改", "流量控制从高级设置页挪到这里。"),
+      N("改", "手动输出去掉了“输送”。喷阀默认开，给料默认关并且跟着“运行”“停止”走。"),
+    ],
+  },
+  { group: "调整" },
+  {
+    name: "调整 · 按层",
+    nav: "adjust", state: "run", main: adjustPage(),
+    notes: [
+      N("改", "内容和现在的调整页一样，上面多了上层、下层的切换。改动发给这一层的全部盒子。"),
+      N("改", "分数分布图和右边的数字是这一层几个盒子合在一起的。"),
+      N("改", "设备没有分上下层时，不显示切换按钮。"),
+    ],
+  },
+  { group: "工程师" },
+  {
+    name: "工程师 · 输入密码",
+    nav: "eng", state: "stop", main: engBoxes(true), overlay: pwdDlg,
+    notes: [N("新", "点“工程师”先输密码。密码在“设备加密”里可以改。"), N("新", "10 分钟没有操作自动退出。")],
+  },
+  {
+    name: "工程师 · 进入盒子",
+    nav: "eng", state: "stop", main: engBoxes(false),
+    notes: [
+      N("改", "原来的“选择盒子”页挪到这里。点一个盒子，整屏显示这个盒子自己的界面。"),
+      N("改", "抓图训练、像素设置、吹气调试都在盒子自己的界面里，做法和现在一样。"),
+      N("改", "盒子自己的界面里去掉清灰、流量控制、输送和给料开关，这些都归总控管。"),
+      N("改", "“盒子管理”（盒子地址和所在层）、“部署管理”（把模型部署到一层、把设置复制到一层）沿用现在的页面，这里没有重画。"),
+    ],
+  },
+  {
+    name: "工程师 · 设备加密",
+    nav: "eng", state: "stop", main: engLock(),
+    notes: [
+      N("新", "显示机器码、到期日期、还剩几天，可以改提前几天提醒。"),
+      N("新", "加密、续期、永久解锁都是输入授权码，只知道工程师密码改不了到期日期。"),
+    ],
+  },
+  { group: "锁机" },
+  {
+    name: "到期前提醒",
+    nav: "start", state: "stop", main: startPage("stop"), overlay: remindDlg,
+    notes: [N("新", "离到期不到 7 天时，每次打开界面弹一次。点“知道了”继续用。"), N("新", "运行过程中不会弹，也不会中途停机。")],
+  },
+  {
+    name: "到期锁机",
+    nav: "start", state: "locked", main: startPage("stop", { noRun: true }), overlay: lockDlg,
+    notes: [
+      N("新", "到期后打开界面就是这个窗口，只能输入授权码或者关机，其它都不能操作。"),
+      N("新", "到期那一刻如果正在分选，不会中途停下来；等这次停止以后才锁。"),
+      N("新", "锁机时每个盒子自己的界面也一起锁。"),
+    ],
+  },
+  { group: "开机和关机" },
+  {
+    name: "开机自检",
+    nav: "start", state: "check", main: startPage("stop", { noRun: true, hint: "正在开机自检。" }), overlay: checkDlg,
+    notes: [
+      N("新", "每次开机自动进行：1 号盒子的喷孔从头到尾各吹一次，接着 2 号盒子，直到最后一个。"),
+      N("新", "每个孔吹多久，用手动测阀的那个时长。"),
+      N("新", "全部吹完，通知主控板清灰一次，然后才能分选。"),
+      N("新", "有盒子掉线时跳过它，自检完在故障信息里记一条。"),
+    ],
+  },
+  {
+    name: "关机",
+    nav: "start", state: "off", main: startPage("stop", { noRun: true, hint: "正在关机。" }), overlay: offDlg,
+    notes: [
+      N("新", "点右上角的关机按钮，或者主控板发来关机请求，都走这个流程。"),
+      N("新", "每个盒子都是正常关机，不是直接断电。全部关完再等 10 秒，通知主控板，主控板再过 10～20 秒断电。"),
+      N("新", "有盒子 60 秒还没关掉：不再等它，继续往下走，并在窗口里写明是哪个盒子。"),
+    ],
+  },
+];
+
+// ============ 切换和缩放 ============
+const list = document.getElementById("list");
+const items = VIEWS.filter((v) => v.name);
+list.innerHTML = VIEWS.map((v) => (v.group ? `<h2>${v.group}</h2>` : `<button class="rv-item" data-i="${items.indexOf(v)}">${v.name}</button>`)).join("");
+function show(i) {
+  const v = items[i] || items[0];
+  document.getElementById("title").textContent = v.name;
+  document.getElementById("screen").innerHTML = frame(v);
+  document.getElementById("notes").innerHTML = `<h3>这一页的说明</h3><ul>${v.notes.join("")}</ul><p style="margin:10px 0 0;font-size:13px;color:#4a5260"><span class="new">新</span>以前没有的　<span class="new chg">改</span>在现有界面上调整的。图上的数字和名称都是示例。</p>`;
+  list.querySelectorAll(".rv-item").forEach((b) => b.classList.toggle("on", Number(b.dataset.i) === i));
+  if (location.hash !== "#" + i) history.replaceState(null, "", "#" + i);
+}
+list.addEventListener("click", (e) => {
+  const b = e.target.closest(".rv-item");
+  if (b) show(Number(b.dataset.i));
+});
+function fit() {
+  const stage = document.getElementById("stage");
+  const s = Math.min(1, stage.clientWidth / 1280);
+  document.getElementById("screen").style.transform = `scale(${s})`;
+  stage.style.height = 800 * s + "px";
+}
+window.addEventListener("resize", fit);
+show(Number(location.hash.slice(1)) || 0);
+fit();
+</script>
+</body>
+</html>

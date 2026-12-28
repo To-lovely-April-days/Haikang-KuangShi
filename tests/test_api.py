@@ -331,7 +331,7 @@ def test_params_get_and_put(client):
     r = client.get(f"{API}/params")
     assert r.status_code == 200
     p = r.json()
-    assert set(p) == {"valve", "clean", "feed", "outputs", "blow", "capture", "limits"}
+    assert set(p) == {"valve", "clean", "feed", "outputs", "machine", "blow", "capture", "limits"}
     lim = p["limits"]
     assert lim["valve"]["open_time"] == [0, 255] and lim["valve"]["delay"] == [0, 800]
     assert lim["clean"]["count"] == [0, 5] and lim["feed"]["speed"] == [0, 100]
@@ -529,7 +529,8 @@ def test_valve_test_endpoints_and_jobs(client):
     wait_until(lambda: model.state == P.McuState.VALVE_TEST, 5)
     job = client.get(f"{API}/jobs/{jid}").json()
     assert job["status"] == "running" and job["type"] == "valve_test"
-    assert job["meta"] == {"from": 1, "to": 8, "interval_ms": 100} and job["created_at"]
+    assert job["meta"] == {"from": 1, "to": 8, "interval_ms": 100, "once": False}
+    assert job["created_at"]
     r = client.post(f"{API}/valve/test/cycle", json={"from": 1, "to": 8, "interval_ms": 100})
     assert r.status_code == 409 and err(r)["code"] == "CONFLICT"
     active = client.get(f"{API}/jobs", params={"active": "true"}).json()
@@ -1122,7 +1123,15 @@ def test_openapi_export_is_in_sync():
         if p["in"] == "path"
     ]
     assert section["name"] == "section" and section["schema"]["enum"] == list(PARAM_SECTIONS)
-    assert set(PARAM_SECTIONS) == {"valve", "clean", "feed", "outputs", "blow", "capture"}
+    assert set(PARAM_SECTIONS) == {
+        "valve",
+        "clean",
+        "feed",
+        "outputs",
+        "machine",
+        "blow",
+        "capture",
+    }
 
 
 def test_camera_exposure_must_fit_line_period(client):

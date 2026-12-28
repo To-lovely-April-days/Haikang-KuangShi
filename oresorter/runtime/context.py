@@ -40,6 +40,8 @@ from oresorter.runtime.density import DensityRecorder
 from oresorter.runtime.events import EventBus
 from oresorter.runtime.fleet import FleetService
 from oresorter.runtime.jobs import JobManager
+from oresorter.runtime.license import BoxLock, EngineerAuth, LicenseService
+from oresorter.runtime.machine import Machine
 from oresorter.runtime.pipeline import CLASSIFIER_ERROR_FAULT, camera_fault_code
 from oresorter.runtime.scores import ScoreRecorder
 from oresorter.runtime.service import RuntimeService
@@ -227,6 +229,10 @@ class AppContext:
         self.pipelines: dict[int, Pipeline] = {}
         self.runtime = RuntimeService(self)
         self.fleet = FleetService(self)
+        self.box_lock = BoxLock(self.data_dir)
+        self.engineer = EngineerAuth(self.data_dir)
+        self.license = LicenseService(self.data_dir)
+        self.machine = Machine(self)
 
         # 接线
         self.faults.subscribe(self._on_fault)
@@ -304,6 +310,7 @@ class AppContext:
         except Exception as exc:
             self.faults.set(MCU_DISCONNECTED_FAULT, str(exc))
             log.error("下位机连接失败", extra={"err": str(exc)})
+        self.machine.start()
         self._load_deployed_model()
         self._housekeeper = threading.Thread(
             target=self._housekeeping_loop, name="ctx-housekeeping", daemon=True
@@ -331,6 +338,7 @@ class AppContext:
         self._running = False
         self._stopping = True
         self.stop_event.set()
+        self.machine.stop()
         try:
             self.runtime.quiesce()
         except Exception:
@@ -712,6 +720,7 @@ class AppContext:
             "cameras": [cam.status() for cam in self.cameras.values()],
             "mcu": mcu_status,
             "faults": [f.to_dict() for f in self.faults.active()],
+            "locked": self.box_lock.locked,
             "jobs": self.jobs.active_list(),
             "stats": self.stats.snapshot(),
             "pipeline": pipeline.stats() if pipeline is not None else None,

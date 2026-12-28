@@ -2,7 +2,7 @@
 // 总控首页：选一个盒子进去。每个盒子一张卡片（在哪一层、在线状态、当前模型、每分钟计数），点一下进入它自己的控制界面。
 import { computed } from "vue";
 import { useRouter } from "vue-router";
-import { S, boxChip } from "../store";
+import { S, boxChip, engTab } from "../store";
 import { toast } from "../ui";
 
 const router = useRouter();
@@ -36,7 +36,7 @@ function enter(b: any) {
   <main class="main" style="display: flex; flex-direction: column; gap: 14px; overflow: auto">
     <div v-if="!groups.length" style="margin: auto; display: flex; flex-direction: column; align-items: center; gap: 16px; font-size: 18px; color: #4a5260">
       还没有添加盒子
-      <router-link class="btn" to="/fleet">去盒子管理添加</router-link>
+      <button class="btn" @click="engTab = 'fleet'">去盒子管理添加</button>
     </div>
     <section v-for="g in groups" :key="g.key" class="panel">
       <h2 class="ptitle">{{ g.label }}<span class="hint" style="font-weight: 400">点一个盒子进入它的控制界面</span></h2>

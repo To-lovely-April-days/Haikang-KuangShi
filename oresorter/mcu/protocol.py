@@ -41,6 +41,8 @@ class Cmd(IntEnum):
     RUN = 0x10
     PAUSE = 0x11
     STOP = 0x12
+    POWER_OFF = 0x13
+    """关机通知（只发给主控板，docs/07 §4.2）：负载 ``delay_s u8``，主控板应答后等这么多秒断电。"""
     SET_PARAM = 0x20
     GET_PARAM = 0x21
     VALVE_TEST_SINGLE = 0x30
@@ -62,6 +64,14 @@ class Report(IntEnum):
 NEED_ACK: frozenset[int] = frozenset(c for c in Cmd if c != Cmd.EJECT)
 
 BASIC_COMMANDS: frozenset[int] = frozenset({Cmd.HEARTBEAT, Cmd.EJECT, Cmd.VALVE_TEST_SINGLE})
+MAINBOARD_COMMANDS: frozenset[int] = frozenset({Cmd.HEARTBEAT, Cmd.SET_PARAM, Cmd.POWER_OFF})
+"""``system.mcu_profile = "mainboard"``：对面是整机主控板（docs/07），只认心跳、写参数、关机通知。"""
+PROFILE_COMMANDS: dict[str, frozenset[int]] = {
+    "basic": BASIC_COMMANDS,
+    "mainboard": MAINBOARD_COMMANDS,
+}
+"""各 ``mcu_profile`` 下主机会发的指令；不在表里的（``full``）= 全部。"""
+POWER_OFF_DELAY_RANGE = (10, 60)
 """``system.mcu_profile = "basic"``：下位机只实现了心跳、喷阀、单阀检测三条指令时，主机只发这三条。"""
 
 STATUS_MIN_LEN = 11
@@ -132,6 +142,9 @@ class ParamId(IntEnum):
     CONVEYOR_ON = 0x0030
     VALVE_SUPPLY_ON = 0x0031
     FEEDER_ON = 0x0032
+    CLEAN_ON = 0x0033
+    LIGHT_ON = 0x0034
+    PRESSURE_LOW = 0x0035
     NOZZLE_COUNT = 0x0041
 
 
@@ -150,6 +163,9 @@ PARAM_LIMITS: dict[int, tuple[int, int]] = {
     ParamId.CONVEYOR_ON: (0, 1),
     ParamId.VALVE_SUPPLY_ON: (0, 1),
     ParamId.FEEDER_ON: (0, 1),
+    ParamId.CLEAN_ON: (0, 1),
+    ParamId.LIGHT_ON: (0, 1),
+    ParamId.PRESSURE_LOW: (0, 10000),
     ParamId.NOZZLE_COUNT: (1, 768),
 }
 
@@ -163,6 +179,8 @@ class EventCode(IntEnum):
     EJECT_QUEUE_OVERFLOW = 0x0008
     VALVE_OPEN_TIMEOUT = 0x0009
     EMERGENCY_STOP = 0x0010
+    SHUTDOWN_REQUEST = 0x0011
+    """主控板：设备上的关机键按下了（docs/07 §7），保持到收到 POWER_OFF。"""
 
 
 EVENT_TEXT = {
@@ -174,6 +192,7 @@ EVENT_TEXT = {
     EventCode.EJECT_QUEUE_OVERFLOW: "喷阀队列溢出",
     EventCode.VALVE_OPEN_TIMEOUT: "喷嘴开启超时已强制关断",
     EventCode.EMERGENCY_STOP: "急停触发",
+    EventCode.SHUTDOWN_REQUEST: "关机键已按下",
 }
 
 
@@ -187,7 +206,16 @@ class ProtocolError(ValueError):
 
 
 def params_from_config(cfg: AppConfig) -> dict[int, int]:
-    """把 AppConfig 中需要下发下位机的分组（valve/clean/feed/outputs）转成 ``{ParamId: value}``。"""
+    """把 AppConfig 中需要下发下位机的分组（valve/clean/feed/outputs）转成 ``{ParamId: value}``。
+
+    对面是主控板（``mcu_profile = "mainboard"``）时只有流量和气压门槛：供料、清灰、喷阀气源、灯光是
+    运行中的状态，由 ``runtime.machine`` 按流程下发，不从配置里来（否则保存一次设置就会把供料关掉）。
+    """
+    if cfg.system.mcu_profile == "mainboard":
+        mb: dict[int, int] = {ParamId.PRESSURE_LOW: int(cfg.machine.pressure_low)}
+        for pid, v in zip(FEED_SPEED_IDS, cfg.feed.speeds, strict=False):
+            mb[pid] = int(v)
+        return mb
     out: dict[int, int] = {
         ParamId.VALVE_OPEN_TIME: cfg.valve.open_time,
         ParamId.VALVE_HOLD: cfg.valve.hold,
@@ -217,6 +245,7 @@ SECTION_PARAM_IDS: dict[str, tuple[int, ...]] = {
     "clean": (ParamId.CLEAN_TIME, ParamId.CLEAN_PERIOD, ParamId.CLEAN_COUNT, ParamId.CLEAN_ENABLE),
     "feed": FEED_SPEED_IDS,
     "outputs": (ParamId.CONVEYOR_ON, ParamId.VALVE_SUPPLY_ON, ParamId.FEEDER_ON),
+    "machine": (ParamId.PRESSURE_LOW,),
 }
 
 
@@ -232,6 +261,13 @@ def params_for_section(cfg: AppConfig, section: str) -> dict[int, int]:
 # --------------------------------------------------------------------------------------
 # 负载打包 / 解包
 # --------------------------------------------------------------------------------------
+
+
+def pack_power_off(delay_s: int) -> bytes:
+    lo, hi = POWER_OFF_DELAY_RANGE
+    if isinstance(delay_s, bool) or not isinstance(delay_s, int) or not lo <= delay_s <= hi:
+        raise ProtocolError(f"delay_s = {delay_s} 超出范围 {lo}~{hi}")
+    return bytes([delay_s])
 
 
 def pack_heartbeat(host_time: int) -> bytes:

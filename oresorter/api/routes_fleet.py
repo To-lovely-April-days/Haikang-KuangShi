@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Body, Query, Request
 
+from oresorter.api.routes_params import strip_request_id
 from oresorter.api.routes_system import get_ctx
 from oresorter.api.schemas import (
     BoxOut,
@@ -15,6 +16,9 @@ from oresorter.api.schemas import (
     FleetCopyIn,
     FleetDeployIn,
     FleetDeployStartedOut,
+    FleetLayerApplyOut,
+    FleetLayerParamsOut,
+    FleetLayerScoresOut,
     FleetOut,
     FleetRunIn,
     ModelOut,
@@ -80,3 +84,37 @@ def fleet_deploy(request: Request, body: FleetDeployIn) -> dict[str, Any]:
 def fleet_deploy_progress(request: Request) -> dict[str, Any] | None:
     """最近一次按层部署的逐盒子进度；没做过 → ``null``。"""
     return get_ctx(request).fleet.deploy_progress()
+
+
+@router.get("/fleet/layers/{layer}/params", response_model=FleetLayerParamsOut)
+def layer_params(layer: str, request: Request) -> dict[str, Any]:
+    """一层的喷阀参数、吹气设置和范围（以这一层编号最小的在线盒子为准）。"""
+    return get_ctx(request).fleet.layer_params(layer)
+
+
+@router.put("/fleet/layers/{layer}/params/{section}", response_model=FleetLayerApplyOut)
+def put_layer_params(
+    layer: str,
+    section: str,
+    request: Request,
+    patch: dict[str, Any] = Body(..., description="valve 或 blow 分组的部分字段"),
+) -> dict[str, Any]:
+    """把改动发给这一层的全部盒子；逐盒子返回结果。一个都没成功时返回第一个盒子的错误。"""
+    return get_ctx(request).fleet.set_layer_params(layer, section, strip_request_id(patch))
+
+
+@router.get("/fleet/layers/{layer}/scores", response_model=FleetLayerScoresOut)
+def layer_scores(layer: str, request: Request) -> dict[str, Any]:
+    """一层各盒子最近一遍的分数分布加在一起。"""
+    return get_ctx(request).fleet.layer_scores(layer)
+
+
+@router.post("/fleet/boxes/{box_id}/valve/{action}")
+def box_valve(
+    box_id: int,
+    action: str,
+    request: Request,
+    body: dict[str, Any] | None = Body(None, description="同盒子自己的喷阀检测接口（docs/03 §6）"),
+) -> Any:
+    """替界面去点某个盒子的喷阀检测：``single`` / ``cycle`` / ``stop`` / ``reset``。"""
+    return get_ctx(request).fleet.box_valve(box_id, action, body)

@@ -69,6 +69,8 @@ ROUTE_MODULES = (
     "oresorter.api.routes_samples",
     "oresorter.api.routes_diagnostics",
     "oresorter.api.routes_fleet",
+    "oresorter.api.routes_machine",
+    "oresorter.api.routes_license",
     "oresorter.api.ws",
 )
 

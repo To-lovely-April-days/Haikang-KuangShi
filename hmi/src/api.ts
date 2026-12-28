@@ -25,6 +25,7 @@ export const REASON_TEXT: Record<string, string> = {
   NOT_RUNNING: "当前没有在运行",
   NOT_SAMPLING: "当前没有在采样",
   BACKGROUND_NOT_LEARNED: "还没有设置分割背景，请到 图像 › 采集设置 里取背景色或学习背景",
+  LOCKED: "设备使用期限已到，输入授权码后才能运行",
 };
 
 /** 把接口错误变成一句给操作员看的话。 */

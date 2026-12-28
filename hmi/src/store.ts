@@ -1,5 +1,5 @@
 // 全局状态：后端状态快照 + 事件流。页面只读这里的数据，写操作走 api.ts 后再刷新。
-import { computed, reactive } from "vue";
+import { computed, reactive, ref } from "vue";
 import { get, put, wsUrl } from "./api";
 
 export interface Job {
@@ -29,7 +29,20 @@ export const S = reactive({
   captureCount: 0, // 当前采样任务已采张数（capture_sample 事件）
   fleet: null as any, // GET /fleet：本机角色 + 盒子名单（总控才有名单）
   fleetStatus: [] as any[], // GET /fleet/status：各盒子在线状态（总控定时刷新）
+  machine: null as any, // GET /machine：整机流程状态（总控每秒刷新）
+  license: null as any, // GET /license：授权状态（总控定时刷新）
 });
+
+/** 工程师页面的登录状态：只在这次打开界面期间有效，10 分钟不操作自动退出。 */
+export const eng = reactive({ unlocked: false, last: 0 });
+export const ENG_IDLE_MS = 10 * 60 * 1000;
+/** 总控的几个全局弹窗开关：code = 输入授权码；remindSeen = 这次打开界面已经提醒过到期了。 */
+/** 工程师页上次停在哪个标签（从盒子界面返回时回到原处）。 */
+export const engTab = ref("boxes");
+export const dialogs = reactive({ code: false, remindSeen: false });
+export function touchEng() {
+  if (eng.unlocked) eng.last = Date.now();
+}
 
 // 显示盒子的全屏启动页会带上 ?kiosk=<本地设置服务端口>；记在会话里，供"更换后端地址"入口使用
 function readKioskPort(): string {
@@ -145,6 +158,21 @@ export async function refreshFleet() {
 }
 export async function refreshFleetStatus(force = false) {
   S.fleetStatus = await get("/fleet/status" + (force ? "?force=true" : ""));
+}
+export async function refreshMachine() {
+  S.machine = await get("/machine");
+}
+export async function refreshLicense() {
+  S.license = await get("/license");
+}
+/** 总控名单里某一层在用的盒子（填了地址的）。 */
+export const layerBoxes = (layer: string): any[] => (S.fleet?.boxes ?? []).filter((b: any) => b.host && b.layer === layer);
+/** 实际在用的层：只有一层有盒子时，按层的页面不显示切换。 */
+export const layersInUse = computed<string[]>(() => ["upper", "lower"].filter((l) => layerBoxes(l).length > 0));
+/** 一层各在线盒子的计数加在一起。 */
+export function layerSum(layer: string, key: string): number {
+  const ids = new Set(layerBoxes(layer).map((b) => b.id));
+  return S.fleetStatus.filter((s) => ids.has(s.id) && s.online).reduce((a, s) => a + (s.stats?.[key] ?? 0), 0);
 }
 export async function refreshModels() {
   S.models = await get("/models");

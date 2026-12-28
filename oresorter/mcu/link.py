@@ -90,6 +90,8 @@ class McuStatus:
     last_heartbeat_ms: float | None = None
     rtt_ms: float | None = None
     faults: list[str] = field(default_factory=list)
+    fault_codes: list[int] = field(default_factory=list)
+    """STATUS 故障位图里置位的事件码（``faults`` 是它们的文字，另加链路自己的故障）。"""
     queue_len: int = 0
     pressure: int | None = None
     counters: dict[str, int] = field(default_factory=dict)
@@ -191,7 +193,8 @@ class McuLink(ABC):
         不支持的指令 ``send`` 不会真的发出去，直接返回成功——这样下位机固件只写了一部分时，
         运行 / 停止 / 下发参数这些流程照常走，不会因为等不到应答而报链路故障。
         """
-        return self.cfg.system.mcu_profile == "full" or int(cmd) in P.BASIC_COMMANDS
+        allowed = P.PROFILE_COMMANDS.get(self.cfg.system.mcu_profile)
+        return allowed is None or int(cmd) in allowed
 
     # ---- 事件 ----
     def on_event(self, cb: EventCallback) -> Callable[[], None]:
@@ -279,6 +282,10 @@ class McuLink(ABC):
 
     def valve_reset(self) -> Ack:
         return self.send(P.Cmd.VALVE_RESET)
+
+    def power_off(self, delay_s: int) -> Ack:
+        """关机通知（主控板）：对面应答后等 ``delay_s`` 秒切断整机电源。"""
+        return self.send(P.Cmd.POWER_OFF, P.pack_power_off(delay_s))
 
     def clean_now(self) -> Ack:
         return self.send(P.Cmd.CLEAN_NOW)
@@ -1240,6 +1247,7 @@ class SerialMcuLink(McuLink):
                 last_heartbeat_ms=(now - last_t) * 1000 if (alive and last_t) else None,
                 rtt_ms=self._rtt_ms,
                 faults=faults,
+                fault_codes=sp.fault_codes() if (alive and sp is not None) else [],
                 queue_len=sp.queue_len if sp is not None else 0,
                 pressure=None if (sp is None or sp.pressure == 0xFFFF) else sp.pressure,
                 counters=sp.counters() if sp is not None else {},

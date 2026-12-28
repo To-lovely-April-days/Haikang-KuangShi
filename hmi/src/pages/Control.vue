@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// 运行控制页：喷阀参数、延时、喷阀检测、清灰、手动输出。范围取自后端 limits，改完即保存并下发下位机。
+// 运行控制页：喷阀参数、延时、喷阀检测。范围取自后端 limits，改完即保存并下发下位机。
+// 清灰、流量、给料和喷阀气源的开关归总控管（走整机主控板），见 MasterControl.vue。
 import { computed, ref } from "vue";
 import { post } from "../api";
 import { S, activeJobs, busy, saveParams } from "../store";
@@ -16,7 +17,7 @@ async function save(section: string, patch: Record<string, any>) {
   toastWarnings(r.warnings);
 }
 
-const SECTIONS = ["valve", "clean", "outputs"];
+const SECTIONS = ["valve"];
 const sync = computed(() => {
   const bad = SECTIONS.find((s) => S.paramSync[s] && S.paramSync[s].mcu_ack === false);
   if (!S.state?.mcu?.connected) return { cls: "bad", text: "下位机不在线，参数已保存，连上后自动下发" };
@@ -41,16 +42,6 @@ async function reset() {
   if (r) toast(r.mcu_ack === false ? "已发送，但下位机没有确认" : "喷阀已复位", r.mcu_ack === false ? "warn" : "ok");
 }
 
-const OUTPUTS = [
-  { key: "conveyor", label: "输送" },
-  { key: "valve", label: "喷阀" },
-  { key: "feeder", label: "给料" },
-];
-async function toggle(key: string, label: string) {
-  const on = !P.value.outputs[key];
-  if (!(await confirm(on ? `打开${label}` : `关闭${label}`, `确定要${on ? "打开" : "关闭"}${label}吗？`))) return;
-  await save("outputs", { [key]: on });
-}
 </script>
 
 <template>
@@ -60,7 +51,7 @@ async function toggle(key: string, label: string) {
       <span class="chip" :class="sync.cls">{{ sync.text }}</span>
     </div>
 
-    <div style="display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) 250px; gap: 16px; flex: 1; min-height: 0">
+    <div style="display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; flex: 1; min-height: 0">
       <div style="display: flex; flex-direction: column; gap: 16px">
         <section class="panel">
           <h2 class="ptitle">喷阀控制</h2>
@@ -78,7 +69,7 @@ async function toggle(key: string, label: string) {
       </div>
 
       <div style="display: flex; flex-direction: column; gap: 16px">
-        <section class="panel">
+        <section class="panel" style="flex: 1">
           <h2 class="ptitle">
             喷阀检测
             <span v-if="testJob" class="chip warn">循环检测中</span>
@@ -102,24 +93,8 @@ async function toggle(key: string, label: string) {
           </div>
           <p class="hint" style="margin: 10px 0 0; font-size: 13px">只能在已停止时检测。点“运行”会自动结束循环检测。</p>
         </section>
-        <section class="panel" style="flex: 1">
-          <h2 class="ptitle">
-            清灰控制
-            <label style="display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: 15px; min-height: 44px"><input type="checkbox" class="check" :checked="P.clean.enabled" @change="(e) => save('clean', { enabled: (e.target as HTMLInputElement).checked })" /> 启用清灰</label>
-          </h2>
-          <div class="field"><span>清灰时间 <small>{{ L.clean.time[0] }}~{{ L.clean.time[1] }}</small></span><NumField title="清灰时间" :value="P.clean.time" :min="L.clean.time[0]" :max="L.clean.time[1]" @commit="(v) => save('clean', { time: v })" /></div>
-          <div class="field"><span>清灰周期 <small>{{ L.clean.period[0] }}~{{ L.clean.period[1] }}</small></span><NumField title="清灰周期" :value="P.clean.period" :min="L.clean.period[0]" :max="L.clean.period[1]" @commit="(v) => save('clean', { period: v })" /></div>
-          <div class="field"><span>清灰次数 <small>{{ L.clean.count[0] }}~{{ L.clean.count[1] }}</small></span><NumField title="清灰次数" :value="P.clean.count" :min="L.clean.count[0]" :max="L.clean.count[1]" @commit="(v) => save('clean', { count: v })" /></div>
-        </section>
       </div>
 
-      <section class="panel" style="display: flex; flex-direction: column; gap: 14px">
-        <h2 class="ptitle">手动输出</h2>
-        <button v-for="o in OUTPUTS" :key="o.key" class="toggle" :class="P.outputs[o.key] ? 'on' : 'offs'" :aria-pressed="!!P.outputs[o.key]" @click="toggle(o.key, o.label)">
-          {{ o.label }}<span>{{ P.outputs[o.key] ? "已开" : "已关" }}</span>
-        </button>
-        <p class="hint" style="margin: auto 0 0; font-size: 13px">点一下切换开 / 关。紫色 = 开，灰色 = 关。</p>
-      </section>
     </div>
   </main>
 </template>

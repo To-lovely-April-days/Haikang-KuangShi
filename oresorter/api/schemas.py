@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 RunStateName = Literal["stopped", "running", "paused", "sampling", "fault"]
 JobStatusName = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 JobTypeName = Literal["capture", "train", "deploy", "valve_test", "backup", "fleet_deploy", "check"]
-ParamSection = Literal["valve", "clean", "feed", "outputs", "blow", "capture"]
+ParamSection = Literal["valve", "clean", "feed", "outputs", "machine", "blow", "capture"]
 
 
 class _In(BaseModel):
@@ -245,6 +245,7 @@ class ParamsOut(_Out):
     clean: dict[str, Any]
     feed: dict[str, Any]
     outputs: dict[str, Any]
+    machine: dict[str, Any] = Field(default_factory=dict)
     blow: dict[str, Any]
     capture: dict[str, Any]
     limits: dict[str, Any]
@@ -431,6 +432,7 @@ class ValveTestCycleIn(RequestIdBody):
     to: int
     interval_ms: int = 200
     duration_ms: float | None = None
+    once: bool = Field(False, description="从 from 到 to 各吹一次就结束，不循环（总控开机自检用）")
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -528,6 +530,97 @@ class FleetDeployIn(RequestIdBody):
     target_model_id: int | None = Field(
         None, ge=1, description="放到目标盒子的哪个编号（缺省与来源同编号）"
     )
+
+
+class LicenseCodeIn(RequestIdBody):
+    code: str = Field(description="16 位数字，可以带空格或横线")
+
+
+class LicenseSettingsIn(RequestIdBody):
+    remind_days: int = Field(description="到期前几天开始提醒，1~30")
+
+
+class LicenseOut(_Out):
+    """``GET /license``；分选盒子只有 ``role`` 和 ``locked``。字段见 docs/03 §16。"""
+
+    role: str
+    locked: bool
+
+
+class EngineerLoginIn(RequestIdBody):
+    password: str
+
+
+class EngineerPasswordIn(RequestIdBody):
+    old: str
+    new: str = Field(description="4~12 位数字")
+
+
+class OkOut(_Out):
+    ok: bool
+
+
+class SystemLockIn(RequestIdBody):
+    locked: bool
+
+
+class SystemLockOut(_Out):
+    locked: bool
+
+
+class MachineStartIn(RequestIdBody):
+    force: bool = Field(False, description="有通讯故障时，操作工已经确认仍要运行")
+
+
+class MachineAcceptedOut(_Out):
+    accepted: bool
+    state: str
+
+
+class MachineOutputsOut(_Out):
+    outputs: dict[str, bool]
+    mcu_ack: bool = Field(description="false = 主控板没应答，状态已记下，连上后补发")
+
+
+class MachineOut(_Out):
+    """``GET /machine``；非总控只有 ``enabled=false``。字段见 docs/03 §15。"""
+
+    enabled: bool
+
+
+class MachineFaultsOut(_Out):
+    active: int
+    items: list[dict[str, Any]]
+
+
+class FleetLayerParamsOut(_Out):
+    layer: str
+    source_box: int
+    valve: dict[str, Any]
+    blow: dict[str, Any]
+    limits: dict[str, Any]
+    differs: dict[str, list[int]]
+    classes: list[str] | None = None
+    boxes: list[dict[str, Any]]
+
+
+class FleetLayerApplyOut(_Out):
+    layer: str
+    section: str
+    applied: dict[str, Any] | None
+    ok: int
+    failed: int
+    boxes: list[dict[str, Any]]
+
+
+class FleetLayerScoresOut(_Out):
+    layer: str
+    available: bool
+    running: bool
+    total: int
+    blown: int
+    hist: list[int]
+    boxes: list[int]
 
 
 class FleetRunIn(RequestIdBody):

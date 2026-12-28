@@ -126,7 +126,7 @@ def valve_test_single(request: Request, body: ValveTestSingleIn) -> dict[str, An
 def valve_test_cycle(request: Request, body: ValveTestCycleIn) -> dict[str, Any]:
     """循环检测（后台任务，可取消 / ``/valve/test/stop``）。"""
     return get_runtime(request).valve_test_cycle(
-        body.from_, body.to, body.interval_ms, body.duration_ms
+        body.from_, body.to, body.interval_ms, body.duration_ms, body.once
     )
 
 
