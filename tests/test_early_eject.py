@@ -400,3 +400,44 @@ def test_by_shape_each_nozzle_opens_only_while_the_stone_passes(lazy, early_ms):
     assert max(spans) == 37
     t0, t1 = min(it.t_open for _, it in box), max(it.t_open + it.duration for _, it in box)
     assert t1 - t0 == pytest.approx(599 / RATE + 0.005, abs=1e-3)
+
+
+# ---- 横跨整条皮带的前景不是矿石（2026-12-29 现场：每次开始分选 64 个喷阀一起响一声）----
+def _all_nozzles(items) -> set[int]:
+    return {z for _, it in items for z in range(it.nozzle_first, it.nozzle_last + 1)}
+
+
+@pytest.mark.parametrize("by_shape", [False, True])
+def test_whole_picture_foreground_is_not_blown_early(lazy, by_shape):
+    """画面和背景完全对不上（灯灭了 / 背景要重学）：整幅都是"前景"，一直不结束。
+
+    改之前：露出 early_ms 以上就按一颗矿石抢先吹，全部喷头同时开一次。
+    """
+    belt = np.empty((CHUNK * 12, W, 3), np.uint8)
+    belt[:] = RED
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=8, by_shape=by_shape)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy, split_touching=True)
+    assert items == [] and blown == 0 and sink.early_sent == 0
+    assert sink.full_width_skipped >= 1
+
+
+@pytest.mark.parametrize("early_ms", [0.0, 8.0])
+def test_full_width_band_at_start_is_not_blown(lazy, early_ms):
+    """刚开始采集时头两块图不正常（整幅都是前景），之后恢复：这一条"横带"过完后也不能吹。"""
+    belt = _belt([], CHUNK * 12)
+    belt[: CHUNK * 2] = RED
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=early_ms, by_shape=True)
+    sink, items, blown, decisions = _run(belt, v, lazy=lazy)
+    assert items == [] and blown == 0
+    assert sink.full_width_skipped >= 1
+    assert all(not d.blow for d in decisions)
+
+
+def test_wide_stone_that_leaves_room_on_the_belt_is_still_blown(lazy):
+    """占了半条皮带宽的大块照常吹：只有几乎盖满全部喷头的才算画面异常。"""
+    belt = _belt([(100, 200, W // 2, 300)], CHUNK * 12)
+    v = ValveParams(delay=60, lead=3, lag=2, min_blow=5, early_ms=8, by_shape=True)
+    sink, items, blown, _ = _run(belt, v, lazy=lazy)
+    assert blown == 1 and sink.full_width_skipped == 0
+    hit = _all_nozzles(items)
+    assert 30 <= len(hit) <= 36

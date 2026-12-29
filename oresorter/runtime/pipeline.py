@@ -111,6 +111,9 @@ EARLY_EXTEND_GAP_S = 0.001
 把后一段提前关掉；1 ms 的间隙电磁阀来不及动作，气流不会断。"""
 EARLY_EXTEND_MIN_S = 0.002
 """尾巴短于它就不补发了。"""
+FULL_WIDTH_FRAC = 0.9
+"""一块前景横着盖住喷头区这么大比例的宽度，就不是矿石，是画面和背景对不上（灯光变了、背景要重新学，
+或相机刚开始采集时头几块图不正常）：不抢先吹，整块过完也不吹。否则全部喷头会同时开一次。"""
 NEIGHBOR_PROTECT = frozenset({REASON_CLASS_NOT_SELECTED, REASON_LOW_CONFIDENCE, REASON_TRUNCATED})
 SCORE_EXCLUDED = frozenset({REASON_TRUNCATED, REASON_SIZE_OUT_OF_RANGE})
 """分数记录：因为这些原因不吹的矿石，门槛怎么调都不吹，不进分数分布、只计数。"""
@@ -335,6 +338,8 @@ class ClassifySink:
         """累计抢先吹条数。"""
         self.early_extended = 0
         """其中整颗过完后又补发了一段尾巴的条数。"""
+        self.full_width_skipped = 0
+        """累计按"画面和背景对不上"处理、没有吹的前景块数（见 :data:`FULL_WIDTH_FRAC`）。"""
         self._neighbor = NeighborPlanner()
         self._neighbor_stale = False
         self._line_div = 1
@@ -463,6 +468,21 @@ class ClassifySink:
                 crop=lambda p=p: crop_of(p),
             )
 
+    @staticmethod
+    def _spans_belt(nozzle_map: NozzleMap, x0: int, x1: int) -> bool:
+        """列区间 ``[x0, x1]``（已加相机偏移）是否盖住了喷头区 :data:`FULL_WIDTH_FRAC` 以上的宽度。"""
+        lo = max(min(x0, x1), nozzle_map.start_px)
+        hi = min(max(x0, x1), nozzle_map.end_px - 1)
+        return hi >= lo and (hi - lo + 1) >= FULL_WIDTH_FRAC * nozzle_map.valid_px
+
+    def _note_full_width(self, frame: Frame, x0: int, x1: int) -> None:
+        self.full_width_skipped += 1
+        if self._warn.allow("full_width"):
+            log.warning(
+                "一块前景横跨整条皮带，按画面和背景对不上处理，不吹（检查灯光，或重新学背景）",
+                extra={"camera": frame.camera_id, "seq": frame.seq, "x0": int(x0), "x1": int(x1)},
+            )
+
     def _find_early(self, x0: int, x1: int, head: int, bottom: int) -> int | None:
         """在抢先吹记录里找与 ``[x0, x1]`` 列区间重叠、且头部行落在 ``[head − 容差, bottom]`` 内的那条。
 
@@ -538,6 +558,11 @@ class ClassifySink:
                     continue
                 x0, x1 = p.x_range
                 if self._find_early(x0, x1, head, head + p.height - 1) is not None:
+                    continue
+                if self._spans_belt(nozzle_map, x0 + offset_x, x1 + offset_x):
+                    # 记一笔"不吹"：同一块后面每来一块图都不用再看，也只告警、计数一次
+                    self._early.append(_EarlyRec(x0, x1, head, False, 0.0, 0, 0))
+                    self._note_full_width(frame, x0, x1)
                     continue
                 if not p.extra.get("stub"):
                     ensure_crop(p)
@@ -625,6 +650,12 @@ class ClassifySink:
                     )
                 all_decisions = [Decision.no_classifier() for _ in everything]
         rest_d, early_decisions = all_decisions[: len(rest_p)], all_decisions[len(rest_p) :]
+        # 横跨整条皮带的不是矿石：整块过完也不吹（按粒度不在范围内记，不进分数分布）
+        for k, (p, d) in enumerate(zip(rest_p, rest_d, strict=True)):
+            x0, x1 = p.x_range
+            if d.blow and self._spans_belt(nozzle_map, x0 + offset_x, x1 + offset_x):
+                self._note_full_width(frame, x0, x1)
+                rest_d[k] = Decision(False, d.cls, d.conf, REASON_SIZE_OUT_OF_RANGE, d.score)
         if nb is not None:
             # 这一块判了不吹的先记下位置，要吹的才知道该让着谁
             for p, d in zip(rest_p, rest_d, strict=True):
@@ -2019,6 +2050,7 @@ class Pipeline:
             d["predict_errors"] = self.sink.predict_errors
             d["early_sent"] = self.sink.early_sent
             d["early_extended"] = self.sink.early_extended
+            d["full_width_skipped"] = self.sink.full_width_skipped
             d["neighbor_extended"] = self.sink.neighbor_extended
             pm = list(self.sink.predict_ms)
             for k, name in enumerate(("classify_prep_ms", "classify_infer_ms", "classify_batch")):
