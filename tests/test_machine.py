@@ -130,7 +130,7 @@ def err(r) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# 协议：新增的指令、参数、示例帧（docs/07 §12）
+# 程序内部表示主控板输出用的指令和参数（模拟主控板按它应答；线上的帧见 test_mainboard）
 # --------------------------------------------------------------------------------------
 
 
@@ -163,7 +163,7 @@ def test_mainboard_profile_sends_only_its_commands(rig: Rig):
     assert not mcu.supports(P.Cmd.RUN) and not mcu.supports(P.Cmd.EJECT)
     # 配置里来的只有流量和气压门槛；供料、清灰这些是流程状态，不能跟着"保存设置"发出去
     params = P.params_from_config(rig.master.ctx.cfg)
-    assert set(params) == {*P.FEED_SPEED_IDS, P.ParamId.PRESSURE_LOW}
+    assert set(params) == {*P.FEED_SPEED_IDS[:9], P.ParamId.PRESSURE_LOW}  # 配置里是 9 路
     # 开机：喷阀开、给料关、清灰关、灯亮
     wait_until(lambda: rig.param(P.ParamId.VALVE_SUPPLY_ON) == 1)
     assert rig.param(P.ParamId.FEEDER_ON) == 0 and rig.param(P.ParamId.CLEAN_ON) == 0

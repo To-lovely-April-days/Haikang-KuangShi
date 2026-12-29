@@ -114,7 +114,8 @@ def test_params_from_config_covers_sections(tmp_path):
     cfg = make_cfg(tmp_path)
     p = P.params_from_config(cfg)
     assert p[P.ParamId.VALVE_OPEN_TIME] == 255 and p[P.ParamId.CLEAN_ENABLE] == 0
-    assert all(p[pid] == 50 for pid in P.FEED_SPEED_IDS)
+    assert all(p[pid] == 50 for pid in P.FEED_SPEED_IDS[:9])
+    assert P.ParamId.FEED_SPEED_10 not in p  # 第 10~12 路只有主控板有，阀板不发
     assert p[P.ParamId.NOZZLE_COUNT] == 64
     assert set(P.params_for_section(cfg, "valve")) == set(P.SECTION_PARAM_IDS["valve"])
     assert P.check_param_range(p) == []

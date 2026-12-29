@@ -444,7 +444,8 @@ class SystemConfig(StrictModel):
         "full",
         description=(
             "对面实现了哪些指令：full = 全部；basic = 只有心跳、喷阀、单阀检测（其余指令主机不发）；"
-            "mainboard = 整机主控板（docs/07，只有心跳、写参数、关机通知；总控用）"
+            "mainboard = 整机主控板（docs/07，总控用；走串口时用主控板自己的 16 字节帧，"
+            "振动器最多 12 路）"
         ),
     )
     auto_run_on_boot: bool = True
@@ -589,6 +590,10 @@ class AppConfig(StrictModel):
         if len(self.feed.speeds) != self.system.feeder_count:
             raise ValueError(
                 f"feed.speeds 长度 {len(self.feed.speeds)} 应等于 feeder_count {self.system.feeder_count}"
+            )
+        if self.system.mcu_profile == "mainboard" and self.system.feeder_count > 12:
+            raise ValueError(
+                f"feeder_count = {self.system.feeder_count}：主控板的振动器只有 12 路（docs/07）"
             )
         return self
 

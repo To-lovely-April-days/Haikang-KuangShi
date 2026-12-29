@@ -1,8 +1,9 @@
 # 总控盒子：和分选盒子同型号、跑同一份程序，但只管理其它盒子（盒子名单、按层部署模型），不做分选。
 # 界面（/hmi/）就开在这台上，操作人员只连它。
 # 总控不接相机和阀板：下面的相机用程序内置的模拟设备占位。
-# 总控的"下位机"是整机主控板（供料、清灰、气压、电源，协议见 docs/07）。主控板到货前用 mcu_kind: mock，
-# 程序内置的模拟主控板会应答，运行 / 停止 / 清灰 / 关机的流程照常能走；到货后改成下面注释里的三行。
+# 总控的"下位机"是整机主控板（振动器、继电器、气压开关，协议见 docs/07）。主控板到货前用 mcu_kind: mock，
+# 程序内置的模拟主控板会应答，运行 / 停止 / 清灰 / 关机的流程照常能走；到货后改成下面注释里的三行，
+# 并把 feeder_count 和 feed.speeds 改成现场实际接的振动器路数（最多 12 路）。
 # 安装：sudo bash deploy/setup_box.sh --config config/master.yaml
 base: default.yaml
 system:
@@ -10,7 +11,7 @@ system:
   api_host: 0.0.0.0
   api_port: 8000
   mcu_kind: mock
-  mcu_profile: mainboard   # 对面是整机主控板：只发心跳、写参数、关机通知
+  mcu_profile: mainboard   # 对面是整机主控板：只管供料、清灰、喷阀气源、灯光、气压、断电
   # 主控板到货后：
   # mcu_kind: serial
   # mcu_serial_port: /dev/ttyUSB0

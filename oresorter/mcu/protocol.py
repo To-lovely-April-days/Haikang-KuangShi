@@ -42,7 +42,10 @@ class Cmd(IntEnum):
     PAUSE = 0x11
     STOP = 0x12
     POWER_OFF = 0x13
-    """关机通知（只发给主控板，docs/07 §4.2）：负载 ``delay_s u8``，主控板应答后等这么多秒断电。"""
+    """关机通知（只发给主控板）：负载 ``delay_s u8``，主控板应答后等这么多秒断电。
+
+    真主控板不认这一帧：``mcu.mainboard.MainboardLink`` 把它翻译成软关机继电器（docs/07 §4.4）。
+    """
     SET_PARAM = 0x20
     GET_PARAM = 0x21
     VALVE_TEST_SINGLE = 0x30
@@ -65,7 +68,10 @@ NEED_ACK: frozenset[int] = frozenset(c for c in Cmd if c != Cmd.EJECT)
 
 BASIC_COMMANDS: frozenset[int] = frozenset({Cmd.HEARTBEAT, Cmd.EJECT, Cmd.VALVE_TEST_SINGLE})
 MAINBOARD_COMMANDS: frozenset[int] = frozenset({Cmd.HEARTBEAT, Cmd.SET_PARAM, Cmd.POWER_OFF})
-"""``system.mcu_profile = "mainboard"``：对面是整机主控板（docs/07），只认心跳、写参数、关机通知。"""
+"""``system.mcu_profile = "mainboard"``：对面是整机主控板，上层只对它用心跳、写参数、关机通知。
+
+这是程序内部（和内置的模拟主控板）用的表示；走串口接真主控板时由 ``mcu.mainboard.MainboardLink``
+翻译成主控板自己的 16 字节帧（docs/07）。"""
 PROFILE_COMMANDS: dict[str, frozenset[int]] = {
     "basic": BASIC_COMMANDS,
     "mainboard": MAINBOARD_COMMANDS,
@@ -139,6 +145,9 @@ class ParamId(IntEnum):
     FEED_SPEED_7 = 0x0026
     FEED_SPEED_8 = 0x0027
     FEED_SPEED_9 = 0x0028
+    FEED_SPEED_10 = 0x0029
+    FEED_SPEED_11 = 0x002A
+    FEED_SPEED_12 = 0x002B
     CONVEYOR_ON = 0x0030
     VALVE_SUPPLY_ON = 0x0031
     FEEDER_ON = 0x0032
@@ -148,7 +157,9 @@ class ParamId(IntEnum):
     NOZZLE_COUNT = 0x0041
 
 
-FEED_SPEED_IDS: tuple[ParamId, ...] = tuple(ParamId(0x0020 + i) for i in range(9))
+FEED_SPEED_IDS: tuple[ParamId, ...] = tuple(ParamId(0x0020 + i) for i in range(12))
+"""各路给料量。第 10~12 路只有整机主控板有（它的振动器是 12 路）；阀板（docs/04）只定义了前 9 路。"""
+VALVE_BOARD_FEED_CHANNELS = 9
 
 PARAM_LIMITS: dict[int, tuple[int, int]] = {
     ParamId.VALVE_OPEN_TIME: (0, 255),
@@ -180,7 +191,7 @@ class EventCode(IntEnum):
     VALVE_OPEN_TIMEOUT = 0x0009
     EMERGENCY_STOP = 0x0010
     SHUTDOWN_REQUEST = 0x0011
-    """主控板：设备上的关机键按下了（docs/07 §7），保持到收到 POWER_OFF。"""
+    """主控板：设备上的关机键按下了，保持到收到 POWER_OFF。现在的主控板协议（docs/07）里还没有这一项。"""
 
 
 EVENT_TEXT = {
@@ -230,7 +241,7 @@ def params_from_config(cfg: AppConfig) -> dict[int, int]:
         ParamId.FEEDER_ON: int(cfg.outputs.feeder),
         ParamId.NOZZLE_COUNT: max(1, min(768, cfg.total_nozzles)),
     }
-    for pid, v in zip(FEED_SPEED_IDS, cfg.feed.speeds, strict=False):
+    for pid, v in zip(FEED_SPEED_IDS[:VALVE_BOARD_FEED_CHANNELS], cfg.feed.speeds, strict=False):
         out[pid] = int(v)
     return out
 
