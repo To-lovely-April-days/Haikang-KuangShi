@@ -191,7 +191,7 @@ class EventCode(IntEnum):
     VALVE_OPEN_TIMEOUT = 0x0009
     EMERGENCY_STOP = 0x0010
     SHUTDOWN_REQUEST = 0x0011
-    """主控板：设备上的关机键按下了，保持到收到 POWER_OFF。现在的主控板协议（docs/07）里还没有这一项。"""
+    """主控板：设备上的关机开关按下了。真主控板在读气压的应答里用 A4 上报（docs/07 §4.1）。"""
 
 
 EVENT_TEXT = {

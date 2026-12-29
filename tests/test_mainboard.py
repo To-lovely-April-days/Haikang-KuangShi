@@ -94,6 +94,29 @@ def test_example_frame_from_the_board_side():
     assert hexs(MB.encode_frame(MB.ADDR_PRESSURE, 0x41, bytes([1, 2, 3, 4, 5]))) == EXAMPLE
 
 
+def test_layout_matches_the_final_table():
+    """对方的最终协议表（KY_AImain261229）：帧头、站号、命令地址、命令序号、数据、CRC、帧尾。"""
+    raw = MB.encode_frame(MB.ADDR_RELAY, 0x41, MB.relay_data(0x7F, 20))
+    assert len(raw) == 16
+    assert raw[0:2] == b"\xa5\x5a" and raw[2:4] == b"\x00\x00" == MB.STATION
+    assert raw[4:6] == b"\x00\x04" and raw[6] == 0x41
+    assert raw[7:12] == bytes([0x7F, 20, 0, 0, 0]) and raw[14:16] == b"\xff\xff"
+    assert (MB.ADDR_PRESSURE, MB.ADDR_VIBRATOR, MB.ADDR_LIGHT, MB.ADDR_RELAY) == (1, 2, 3, 4)
+    # bit6 物料灯  bit5 软关机  bit4 清灰  bit3 阀电源  bit2 备用灯光1  bit1 备用灯光2  bit0 振动器电源
+    assert [1 << b for b in (6, 5, 4, 3, 2, 1, 0)] == [
+        MB.RELAY_LIGHT,
+        MB.RELAY_POWER_OFF,
+        MB.RELAY_CLEAN,
+        MB.RELAY_VALVE,
+        MB.RELAY_SPARE_LIGHT_1,
+        MB.RELAY_SPARE_LIGHT_2,
+        MB.RELAY_FEEDER,
+    ]
+    assert bytes([0, 0, 0, 0, 1]) == MB.PRESSURE_DATA
+    assert MB.vibrator_data(0x0C, 0x64) == bytes([0, 0x0C, 0, 0x64, 0])
+    assert (MB.VIBRATOR_CHANNELS, MB.VIBRATOR_LEVEL_MAX) == (12, 100)
+
+
 def test_frames_match_doc():
     """docs/07 §8 的示例帧。"""
     assert hexs(MB.encode_frame(MB.ADDR_PRESSURE, 0x41, MB.PRESSURE_DATA)) == (
@@ -101,6 +124,9 @@ def test_frames_match_doc():
     )
     assert hexs(MB.encode_frame(MB.ADDR_PRESSURE, 0x41, bytes(5))) == (
         "A5 5A 00 00 00 01 41 00 00 00 00 00 4E A4 FF FF"
+    )
+    assert hexs(MB.encode_frame(MB.ADDR_PRESSURE, 0x41, bytes([0, 0, 0, 1, 1]))) == (
+        "A5 5A 00 00 00 01 41 00 00 00 01 01 6D B4 FF FF"  # 关机开关按下，气压正常
     )
     assert hexs(MB.encode_frame(MB.ADDR_VIBRATOR, 0x42, MB.vibrator_data(3, 50))) == (
         "A5 5A 00 00 00 02 42 00 03 00 32 00 A0 ED FF FF"
@@ -286,6 +312,82 @@ def test_single_low_reading_does_not_trip(tmp_path: Path, baseline):
         board.write = write  # type: ignore[method-assign]
         assert wait_for(lambda: flip["n"] > 30)
         assert link.status.fault_codes == [] and "fault" not in bench.kinds()
+    finally:
+        bench.link.close()
+
+
+def test_shutdown_switch_is_reported_once_it_has_been_seen_released(tmp_path: Path, baseline):
+    req = int(P.EventCode.SHUTDOWN_REQUEST)
+    # 一连上开关就在按下的位置：不算关机请求（否则每次上电都会马上又关机）
+    bench = Bench(mb_cfg(tmp_path))
+    try:
+        bench.board.shutdown_key = True
+        bench.online()
+        board, link = bench.board, bench.link
+        n = len(board.frames(MB.ADDR_PRESSURE))
+        assert wait_for(lambda: len(board.frames(MB.ADDR_PRESSURE)) >= n + 10)
+        assert link.status.fault_codes == []
+        info = link.debug_info()
+        assert info["shutdown_key_raw"] == 1 and not info["shutdown_key_armed"]
+        # 松开过之后再按下：连续读到 2 次才算（开关是自复位的，按不了多久），之后一直保持
+        board.shutdown_key = False
+        assert wait_for(lambda: link.debug_info()["shutdown_key_armed"])
+        n = len(board.frames(MB.ADDR_PRESSURE))
+        board.shutdown_key = True
+        assert wait_for(lambda: link.status.fault_codes == [req])
+        assert len(board.frames(MB.ADDR_PRESSURE)) - n >= 2
+        assert link.status.faults == ["关机键已按下"]
+        board.shutdown_key = False
+        time.sleep(0.2)
+        assert link.status.fault_codes == [req]
+        # 气压不足和关机请求可以同时报
+        board.pressure_ok = False
+        assert wait_for(lambda: link.status.fault_codes == [int(P.EventCode.LOW_PRESSURE), req])
+    finally:
+        bench.link.close()
+
+
+def test_one_stray_pressed_reading_is_not_a_shutdown(tmp_path: Path, baseline):
+    bench = Bench(mb_cfg(tmp_path))
+    try:
+        bench.online()
+        board, link = bench.board, bench.link
+        orig = board.write
+        seen = {"n": 0}
+
+        def write(data: bytes) -> None:
+            if MB.decode_frame(data).addr == MB.ADDR_PRESSURE:
+                seen["n"] += 1
+                board.shutdown_key = seen["n"] % 4 == 0  # 每四次里单独有一次读到按下
+            orig(data)
+
+        board.write = write  # type: ignore[method-assign]
+        assert wait_for(lambda: seen["n"] > 40)
+        assert link.status.fault_codes == []
+    finally:
+        bench.link.close()
+
+
+def test_refresh_is_spread_out_so_pressure_polling_stays_even(tmp_path: Path, baseline):
+    """重发设置不能把读气压挤得忽快忽慢：相邻两次读气压之间最多夹两帧别的。"""
+    cfg = mb_cfg(tmp_path, **{"system.feeder_count": 12, "feed.speeds": [40] * 12})
+    bench = Bench(cfg, poll_interval=0.02, refresh_interval=0.2)
+    try:
+        bench.online()
+        board = bench.board
+        assert wait_for(lambda: len(board.frames(MB.ADDR_RELAY)) >= 4, timeout=5)
+        addrs = [f.addr for f in board.received]
+        first = addrs.index(MB.ADDR_RELAY)  # 刚连上那一口气全发的不算
+        tail = addrs[first + 13 :]
+        gap = worst = 0
+        for a in tail:
+            gap = 0 if a == MB.ADDR_PRESSURE else gap + 1
+            worst = max(worst, gap)
+        assert worst <= 2
+        # 一遍之内每一路都发到了
+        assert board.levels == dict.fromkeys(range(1, 13), 40)
+        vib = [int.from_bytes(f.data[:2], "big") for f in board.frames(MB.ADDR_VIBRATOR)]
+        assert set(vib[-12:]) == set(range(1, 13))
     finally:
         bench.link.close()
 
@@ -482,6 +584,17 @@ def test_machine_recovers_with_feeder_off(master):
     wait_until(lambda: len(board.frames(MB.ADDR_RELAY)) >= n + 3)
     assert {f.data[0] for f in board.frames(MB.ADDR_RELAY)[n:]} == {base}
     assert tc.get(f"{API}/machine").json()["outputs"]["feeder"] is False
+
+
+def test_machine_shuts_down_on_the_red_switch(master):
+    tc, board, _ctx = master
+    base = MB.RELAY_VALVE | MB.RELAY_LIGHT
+    wait_until(lambda: board.relay == base)
+    board.shutdown_key = True  # 设备上的红色开关
+    wait_until(lambda: board.power_off_delay is not None, timeout=20)
+    assert board.power_off_delay == 20 and board.relay == base | MB.RELAY_POWER_OFF
+    last = tc.get(f"{API}/machine").json()["last"]
+    assert last["action"] == "shutdown" and last["message"] == "设备上的关机键"
 
 
 def test_machine_shutdown_sends_soft_power_off(master):
