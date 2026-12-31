@@ -529,6 +529,7 @@ class RuntimeService:
 
     def stop(self) -> dict[str, Any]:
         """``POST /run/stop``：取消采样 → STOP（失败只告警）→ 停流水线 → stopped（fault 态保持 fault）。"""
+        self.ctx.cancel_auto_run()
         sampling = False
         with self._lock:
             sampling = self._sm.state is RunState.sampling

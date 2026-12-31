@@ -374,6 +374,23 @@ def test_selftest_blows_every_hole_once_then_cleans(rig: Rig):
     assert any(i["key"] == "box9:SELFTEST" and "9 号盒子" in i["source"] for i in items)
 
 
+def test_selftest_stops_boxes_that_started_by_themselves(rig: Rig):
+    """盒子开机后会自己开始分选（auto_run_on_boot）：自检要先让它停下，不能因为它在分选就跳过。"""
+    roster(rig)
+    ctx = rig.boxes["box1"].ctx  # type: ignore[attr-defined]
+    holes = ctx.cfg.total_nozzles
+    assert rig.box("box1", "POST", "/run/start").status_code == 200
+    ctx._auto_run_deadline = time.monotonic() + 60  # 自动分选的重试窗口还没过
+    rig.machine._cmds.put(("selftest", {}))
+    last = rig.wait_last("selftest", timeout=60)
+    assert last["failed_boxes"] == []
+    blown = [args[0] for kind, args in ctx.mcu.model.valve_tests if kind == "single"]
+    assert blown == list(range(1, holes + 1))
+    # 测完停着等总控点"运行"，自己不再开始
+    assert ctx._auto_run_deadline is None
+    assert rig.box("box1", "GET", "/state").json()["run_state"] == "stopped"
+
+
 def test_shutdown_from_power_key(rig: Rig):
     roster(rig)
     seen: list[str] = []

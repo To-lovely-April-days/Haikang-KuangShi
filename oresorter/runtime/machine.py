@@ -32,6 +32,7 @@ from oresorter.fsutil import atomic_write_json
 from oresorter.log import get_logger
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import LinkEvent, McuError
+from oresorter.runtime.fleet import RUN_TIMEOUT_S
 
 if TYPE_CHECKING:
     from oresorter.runtime.context import AppContext
@@ -604,6 +605,8 @@ class Machine:
         fleet = self.ctx.fleet
         client = fleet._client(box)
         timeout = fleet.cfg.request_timeout_s
+        # 盒子开机后会自己开始分选（auto_run_on_boot），分选中不许测阀：先停下，测完停着等操作工点"运行"
+        client.post_json("/run/stop", timeout=RUN_TIMEOUT_S)
         holes = int(client.get_json("/params", timeout=timeout)["limits"]["valve_test"]["hole"][1])
         iv = int(self._mp.selftest_interval_ms)
         body = {"from": 1, "to": holes, "interval_ms": iv, "once": True}

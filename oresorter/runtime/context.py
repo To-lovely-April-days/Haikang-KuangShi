@@ -467,6 +467,10 @@ class AppContext:
             self._cam_open_next = time.monotonic() + CAMERA_OPEN_RETRY_S
             self._cam_opening = False
 
+    def cancel_auto_run(self) -> None:
+        """有人（操作工或总控）点了停止：开机自动运行不再重试，免得刚停下又自己开始。"""
+        self._auto_run_deadline = None
+
     def _try_auto_run(self) -> None:
         """``auto_run_on_boot``：前置条件满足即 start；失败只记日志，窗口期内重试。
 
