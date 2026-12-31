@@ -6,7 +6,7 @@
 # 用法（在程序目录下）：
 #   sudo bash deploy/setup_box.sh                      # 设为开机自启动并立即启动
 #   sudo bash deploy/setup_box.sh --camera-if auto     # 同时把空闲的那个网口配置成相机网口
-#   sudo bash deploy/setup_box.sh --camera-if enP1p1s0 # 指定相机网口
+#   sudo bash deploy/setup_box.sh --camera-if enP9p1s0 # 指定相机网口（别用 eth0 / eth1：开机时可能对调，见 camera_net.sh）
 # 选项：--config FILE（默认 config/jetson.yaml）  --camera-host-ip CIDR（默认 192.168.10.1/24）  --no-start
 set -euo pipefail
 
@@ -63,15 +63,7 @@ if [ -n "$CAMERA_IF" ]; then
     [ "${#CANDS[@]}" -eq 1 ] || die "无法自动确定相机网口（候选：${CANDS[*]:-无}）。请用 --camera-if 网口名 指定，网口名见 nmcli device status。"
     CAMERA_IF="${CANDS[0]}"
   fi
-  log "相机网口 $CAMERA_IF → $CAMERA_HOST_IP，巨帧 MTU 9000（该网口不再自动获取地址，不能再用来上网）"
-  if nmcli -t -f NAME connection show | grep -qx camera; then
-    nmcli connection modify camera connection.interface-name "$CAMERA_IF" ipv4.method manual ipv4.addresses "$CAMERA_HOST_IP" \
-      ipv4.gateway "" ipv6.method ignore 802-3-ethernet.mtu 9000 connection.autoconnect yes connection.autoconnect-priority 100
-  else
-    nmcli connection add type ethernet ifname "$CAMERA_IF" con-name camera ipv4.method manual ipv4.addresses "$CAMERA_HOST_IP" \
-      ipv6.method ignore 802-3-ethernet.mtu 9000 connection.autoconnect yes connection.autoconnect-priority 100 >/dev/null
-  fi
-  nmcli connection up camera >/dev/null 2>&1 || warn "相机网口暂时没有启用（没插网线时正常，插上后会自动生效）"
+  bash "$APP_DIR/deploy/camera_net.sh" "$CAMERA_IF" "$CAMERA_HOST_IP"
 fi
 
 # ---- 串口权限：下位机走 USB 转串口（/dev/ttyUSB0，属 dialout 组），运行用户不在组里会报 Permission denied ----
