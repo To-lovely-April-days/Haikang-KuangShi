@@ -72,6 +72,9 @@ if getent group dialout >/dev/null && ! id -nG "$SERVICE_USER" | tr ' ' '\n' | g
   log "已把 $SERVICE_USER 加入 dialout 组（串口权限）"
 fi
 
+# ---- 关机权限：服务以普通用户运行，不加这条界面上的关机按钮关不掉机器 ----
+bash "$APP_DIR/deploy/power_sudoers.sh" "$SERVICE_USER" || warn "关机权限没有设置成功，界面上的关机按钮可能不起作用"
+
 # ---- 系统调优与 systemd ----
 install -m 644 "$APP_DIR/deploy/sysctl-oresorter.conf" /etc/sysctl.d/90-oresorter.conf
 sysctl -q -p /etc/sysctl.d/90-oresorter.conf || warn "sysctl 应用失败"

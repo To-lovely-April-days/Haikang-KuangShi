@@ -1198,10 +1198,19 @@ def test_job_lifecycle_at_info_log_level(ctx: AppContext):
     assert events and events[-1]["data"]["status"] == "succeeded"
 
 
-def test_shutdown_power_action_guarded_by_env(ctx: AppContext, monkeypatch: pytest.MonkeyPatch):
+def test_shutdown_power_action_guarded_by_env(
+    ctx: AppContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     calls: list[list[str]] = []
     monkeypatch.setattr(SVC, "POWER_ACTION_DELAY_S", 0.05)
-    monkeypatch.setattr(SVC.subprocess, "run", lambda cmd, **kw: calls.append(list(cmd)))
+    refuse: set[str] = set()
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        bad = cmd[0] in refuse
+        return SVC.subprocess.CompletedProcess(cmd, int(bad), "", "没有权限" if bad else "")
+
+    monkeypatch.setattr(SVC.subprocess, "run", fake_run)
     monkeypatch.delenv(SVC.POWER_ENV, raising=False)
     out = ctx.runtime.shutdown(reboot=True)
     assert out == {"accepted": True, "action": "reboot"}
@@ -1211,6 +1220,20 @@ def test_shutdown_power_action_guarded_by_env(ctx: AppContext, monkeypatch: pyte
     assert ctx.runtime.shutdown(reboot=False)["action"] == "poweroff"
     wait_until(lambda: calls == [["systemctl", "poweroff"]], timeout=3)
     assert ctx.run_state == "stopped"
+    # 系统拒绝普通用户关机：改用安装脚本开的 sudo 权限
+    calls.clear()
+    refuse.add("systemctl")
+    ctx.runtime.shutdown()
+    sudo = ["sudo", "-n", "/usr/bin/systemctl", "poweroff"]
+    wait_until(lambda: calls == [["systemctl", "poweroff"], sudo], timeout=3)
+    # 两种都不行：记下原因，不抛错
+    refuse.add("sudo")
+    caplog.clear()
+    ctx.runtime.shutdown()
+    wait_until(
+        lambda: any("机器没有关" in r.message and "没有权限" in r.err for r in caplog.records),
+        timeout=3,
+    )
 
 
 def test_context_stop_returns_threads_to_baseline(tmp_path: Path, trained_model_dir: Path):

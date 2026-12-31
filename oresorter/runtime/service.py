@@ -111,6 +111,7 @@ HMI_PARAM_SECTIONS: tuple[str, ...] = (
 POWER_ENV = "ORESORTER_ALLOW_POWER"
 """置为 ``1`` 时 shutdown/reboot 真正执行 systemctl；缺省只记日志。"""
 POWER_ACTION_DELAY_S = 2.0
+POWER_CMD_TIMEOUT_S = 10.0
 SNAPSHOT_JPEG_QUALITY = 85
 PREVIEW_MAX_WIDTH = 2000
 BG_LEARN_FRAMES_MAX = 1000  # 与 CaptureSettings.bg_learn_frames 上限一致
@@ -2092,6 +2093,9 @@ class RuntimeService:
     def _power_action(self, action: str) -> None:
         self.ctx.stop_event.wait(POWER_ACTION_DELAY_S)
         cmd = ["systemctl", action]
+        # 服务以普通用户在后台运行，直接 systemctl 通常会被系统拒绝（没有登录会话）；
+        # 安装脚本给这个用户开了只能关机 / 重启的 sudo 权限（deploy/power_sudoers.sh）
+        cmds = [cmd, ["sudo", "-n", "/usr/bin/systemctl", action]]
         allowed = bool(self.ctx.cfg.system.allow_power_actions) or os.environ.get(POWER_ENV) == "1"
         if not allowed:
             log.warning(
@@ -2099,8 +2103,18 @@ class RuntimeService:
                 extra={"cmd": cmd},
             )
             return
-        try:
-            self.ctx.flush_uptime()
-            subprocess.run(cmd, check=False, timeout=30)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.error("电源操作失败", extra={"cmd": cmd, "err": str(exc)})
+        self.ctx.flush_uptime()
+        errors: list[str] = []
+        for c in cmds:
+            try:
+                r = subprocess.run(
+                    c, check=False, timeout=POWER_CMD_TIMEOUT_S, capture_output=True, text=True
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{c[0]}: {exc}")
+                continue
+            if r.returncode == 0:
+                log.info("已交给系统关机 / 重启", extra={"cmd": c})
+                return
+            errors.append(f"{c[0]}: {(r.stderr or '').strip() or r.returncode}")
+        log.error("电源操作失败，机器没有关", extra={"cmd": cmd, "err": "；".join(errors)})

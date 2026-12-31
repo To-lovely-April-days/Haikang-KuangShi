@@ -675,10 +675,20 @@ class Machine:
             self._wait(1.0)
         if left:
             self._note("、".join(f"{i} 号" for i in left) + "盒子没有关掉，不再等")
+            for i in left:  # 弹窗随总控关机就没了，记下来下次开机还能看到
+                self._log_event(
+                    f"box{i}:SHUTDOWN",
+                    self._box_source(i),
+                    "关机时这个盒子没有关掉",
+                    "在这个盒子上重新运行一次安装脚本（补关机权限），再看它的日志",
+                )
             log.warning("有盒子没有关掉", extra={"boxes": left})
 
         self._step(2)
-        self._wait(wait_s)
+        if self.ctx.mcu.connected:
+            self._wait(wait_s)
+        else:  # 这段等待是给"主控板断电"留的；主控板不在线就没有断电这一步，不白等
+            self._note("主控板不在线，不等")
         self._step(3)
         try:
             self.ctx.mcu.power_off(int(mp.power_off_delay_s))

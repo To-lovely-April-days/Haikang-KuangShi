@@ -417,6 +417,23 @@ def test_shutdown_from_power_key(rig: Rig):
     assert all(not f["key"].startswith("box") for f in doc["faults"])
 
 
+def test_shutdown_without_mainboard_skips_wait_and_records_stuck_box(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    """主控板不在线就没有断电这一步，不白等；没关掉的盒子记进故障记录，下次开机还能看到。"""
+    roster(rig)
+    mp = rig.master.ctx.cfg.machine  # type: ignore[union-attr]
+    monkeypatch.setattr(mp, "power_off_wait_s", 100.0)
+    monkeypatch.setattr(type(rig.board), "connected", property(lambda _self: False))
+    t0 = time.monotonic()
+    rig.machine._cmds.put(("shutdown", {}))
+    last = rig.wait_last("shutdown", timeout=40)  # 测试里的盒子不会真关机
+    assert time.monotonic() - t0 < 40
+    assert [b["id"] for b in last["failed_boxes"]] == [1, 2]
+    items = rig.master.get(f"{API}/machine/faults").json()["items"]
+    assert {"box1:SHUTDOWN", "box2:SHUTDOWN"} <= {i["key"] for i in items}
+
+
 # --------------------------------------------------------------------------------------
 # 手动输出、按层改参数、按层看分数、测某个盒子的阀
 # --------------------------------------------------------------------------------------
