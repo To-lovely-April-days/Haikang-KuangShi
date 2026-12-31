@@ -137,6 +137,9 @@ class Machine:
         self._history: list[dict[str, Any]] = []
         self._last: dict[str, Any] | None = None
         self._shutdown_seen = False
+        self._no_board = False
+        """这一次是操作工确认后在主控板不在线时运行的：只让各盒子分选，供料不归总控管，也不因为主控板
+        不在线而停下。主控板一连上就取消，之后再断线照常停。"""
         self._fault_path = ctx.data_dir / FAULT_FILE
         self._load_history()
         ctx.mcu.on_event(self._on_mcu_event)
@@ -275,7 +278,9 @@ class Machine:
             return
         with self._lock:
             due = self._next_clean is not None and self._clock() >= self._next_clean
-        if due:
+        if due and self._no_board:
+            self._schedule_clean()  # 主控板不在线清不了灰，不要为它停一次分选
+        elif due:
             self._exec("clean", {"auto": True})
 
     # ------------------------------------------------------------------ 主控板
@@ -292,7 +297,7 @@ class Machine:
     def _stop_reason(self) -> str | None:
         """运行中必须停下来的原因；没有则 None。"""
         if not self.ctx.mcu.connected:
-            return "和主控板的通讯中断"
+            return None if self._no_board else "和主控板的通讯中断"
         for code in self._mb_codes():
             item = MAINBOARD_FAULTS.get(code)
             if item and item[2] in STOP_CATEGORIES:
@@ -328,6 +333,7 @@ class Machine:
     def _poll(self) -> None:
         mcu = self.ctx.mcu
         if mcu.connected:
+            self._no_board = False
             lost = int(P.EventCode.HEARTBEAT_LOST_STOPPED) in self._mb_codes()
             if self._need_push or lost:
                 was_feeding = self.outputs["feeder"]
@@ -416,8 +422,9 @@ class Machine:
             ok = c.enabled and c.period > 0
             self._next_clean = self._clock() + c.period * 60.0 if ok else None
 
-    def _do_start(self) -> bool:
+    def _do_start(self, no_board: bool = False) -> bool:
         w = self._mp.feed_on_wait_s
+        self._no_board = no_board
         self._set_state(STARTING)
         self._begin("start", "正在启动", ["各盒子开始分选", f"等 {w:g} 秒", "打开供料"])
         self._step(0)
@@ -440,7 +447,10 @@ class Machine:
             self._result("start", ok=False, message=f"{reason}，没有运行", failed_boxes=failed)
             return False
         self._step(2)
-        fed = self._set_out(feeder=True)
+        if self._no_board:
+            message = "主控板不在线，总控没有打开供料"
+        else:
+            message = "" if self._set_out(feeder=True) else "主控板没有应答，供料没有打开"
         with self._lock:
             self.state = RUNNING
             self._run_started = self._clock()
@@ -448,7 +458,7 @@ class Machine:
         self._result(
             "start",
             ok=True,
-            message="" if fed else "主控板没有应答，供料没有打开",
+            message=message,
             failed_boxes=failed,
         )
         return True
@@ -831,7 +841,7 @@ class Machine:
                 {"state": self.state, "reasons": ["NEED_CONFIRM"], "faults": faults},
             )
         self._set_state(STARTING)
-        self._cmds.put(("start", {}))
+        self._cmds.put(("start", {"no_board": not self.ctx.mcu.connected}))
         return {"accepted": True, "state": self.state}
 
     def request_stop(self) -> dict[str, Any]:
@@ -870,6 +880,8 @@ class Machine:
             raise ApiError(
                 "VALIDATION", "只能开关 valve / feeder / light，值为 true 或 false", {"fields": bad}
             )
+        if patch.get("feeder") and not self.ctx.mcu.connected:
+            raise ApiError("DEVICE_OFFLINE", "主控板不在线，不能开给料", {"device": "mainboard"})
         if patch.get("feeder") and (reason := self._stop_reason()):
             raise ApiError("CONFLICT", f"{reason}，不能开给料", {"reasons": ["BLOCKED"]})
         ack = self._set_out(**patch)

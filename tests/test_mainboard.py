@@ -16,12 +16,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from oresorter.api.app import create_app
-from oresorter.config import AppConfig
+from oresorter.config import AppConfig, load
 from oresorter.mcu import MainboardLink, SerialMcuLink, build_mcu_link
 from oresorter.mcu import mainboard as MB
 from oresorter.mcu import protocol as P
 from oresorter.mcu.link import LinkEvent, McuDisconnected, McuNack
-from tests.conftest import make_cfg
+from tests.conftest import CONFIG_DIR, make_cfg
 from tests.test_mcu_link import wait_for, wait_threads
 from tests.test_service import build_ctx, svc_cfg, wait_until
 
@@ -604,3 +604,22 @@ def test_machine_shutdown_sends_soft_power_off(master):
     assert tc.post(f"{API}/machine/shutdown").status_code == 200
     wait_until(lambda: board.power_off_delay is not None, timeout=20)
     assert board.power_off_delay == 20 and board.relay == base | MB.RELAY_POWER_OFF
+
+
+def test_shipped_master_config_reports_a_missing_board(tmp_path: Path, caplog):
+    """现场用的 config/master.yaml：没接主控板就要显示不在线，不能连到内置的模拟主控板上。"""
+    cfg = load(CONFIG_DIR / "master.yaml")
+    assert (cfg.system.mcu_kind, cfg.system.mcu_profile) == ("serial", "mainboard")
+    assert cfg.system.mcu_baudrate == 115200
+    cfg.system.data_dir = tmp_path / "data"
+    cfg.system.mcu_serial_port = str(tmp_path / "ttyUSB0")  # 这个串口不存在
+    cfg.machine.selftest_on_boot = False
+    ctx = build_ctx(cfg)
+    assert isinstance(ctx.mcu, MainboardLink)
+    with TestClient(create_app(ctx)) as tc:
+        wait_until(lambda: tc.get(f"{API}/machine").json()["faults"])
+        time.sleep(1.2)  # 期间重试过几次
+        doc = tc.get(f"{API}/machine").json()
+    assert doc["mainboard"] == {"connected": False, "pressure_low": False, "pressure_kpa": None}
+    assert [f["key"] for f in doc["faults"]] == ["mainboard:OFFLINE"] and doc["need_confirm"]
+    assert sum("主控板串口打不开" in r.getMessage() for r in caplog.records) == 1

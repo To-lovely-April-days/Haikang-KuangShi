@@ -11,6 +11,7 @@ const M = computed(() => S.machine ?? {});
 const P = computed(() => S.params);
 const L = computed(() => S.params?.limits ?? {});
 const idle = computed(() => M.value.state === "idle");
+const boardOn = computed(() => !!M.value.mainboard?.connected);
 const steady = computed(() => ["idle", "running"].includes(M.value.state));
 
 // ---- 按层：喷阀参数、延时 ----
@@ -171,7 +172,7 @@ const sync = computed(() => {
             清灰控制
             <span style="display: flex; align-items: center; gap: 14px">
               <label style="display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: 15px; min-height: 44px"><input type="checkbox" class="check" :checked="P.clean.enabled" @change="(e) => save('clean', { enabled: (e.target as HTMLInputElement).checked })" /> 自动清灰</label>
-              <button class="btn sm" :disabled="!steady" @click="cleanNow">手动清灰</button>
+              <button class="btn sm" :disabled="!steady || !boardOn" @click="cleanNow">手动清灰</button>
             </span>
           </h2>
           <div class="field t"><span>清灰周期 <small>分钟，{{ L.clean.period[0] }}~{{ L.clean.period[1] }}</small></span><NumField title="清灰周期（分钟）" :value="P.clean.period" :min="L.clean.period[0]" :max="L.clean.period[1]" @commit="(v) => save('clean', { period: v })" /></div>
@@ -194,8 +195,8 @@ const sync = computed(() => {
         </section>
         <section class="panel" style="flex: 1; display: flex; flex-direction: column; gap: 14px">
           <h2 class="ptitle" style="margin: 0">手动输出</h2>
-          <button v-for="o in OUTPUTS" :key="o.key" class="toggle" :class="M.outputs?.[o.key] ? 'on' : 'offs'" :aria-pressed="!!M.outputs?.[o.key]" :disabled="!steady" @click="toggle(o.key, o.label)">
-            {{ o.label }}<span>{{ M.outputs?.[o.key] ? "已开" : "已关" }}</span>
+          <button v-for="o in OUTPUTS" :key="o.key" class="toggle" :class="boardOn && M.outputs?.[o.key] ? 'on' : 'offs'" :aria-pressed="boardOn && !!M.outputs?.[o.key]" :disabled="!steady || !boardOn" @click="toggle(o.key, o.label)">
+            {{ o.label }}<span>{{ !boardOn ? "主控板不在线" : M.outputs?.[o.key] ? "已开" : "已关" }}</span>
           </button>
           <p class="hint" style="margin: auto 0 0; font-size: 13px">喷阀开机默认开。给料默认关：点“运行”自动打开，点“停止”自动关闭，也可以在这里手动开关。</p>
         </section>

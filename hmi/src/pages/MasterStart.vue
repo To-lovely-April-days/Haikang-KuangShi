@@ -35,7 +35,8 @@ async function start() {
 }
 function askForce(faults: any[]) {
   const lines = faults.map((f) => `${f.source}：${f.text}`).join("\n");
-  return confirm("有通讯故障", `${lines}\n\n通讯故障可能导致分选效果差，如仍要分选请点“确定”。`);
+  const board = faults.some((f) => f.key === "mainboard:OFFLINE") ? "\n主控板不在线时，总控不能开关供料，也不知道气压够不够。" : "";
+  return confirm("有通讯故障", `${lines}\n${board}\n通讯故障可能导致分选效果差，如仍要分选请点“确定”。`);
 }
 async function stop() {
   if (pending.value) return;
@@ -122,6 +123,11 @@ const sum = (k: string) => layers.value.reduce((a, l) => a + layerSum(l.key, k),
 const running = computed(() => state.value === "running");
 const runStyle = computed(() => (["running", "starting", "cleaning"].includes(state.value) ? "background:#1b4fa8;box-shadow:inset 0 0 0 4px #9cc0ff;color:#fff" : ""));
 const alert = computed(() => (state.value === "idle" && M.value.blocked_by ? `${M.value.blocked_by}，不能分选。抓图训练、调参数可以照常进行。` : ""));
+// 主控板不在线时，开关的实际状态无从得知，不能照着上次的设置显示
+function outChip(key: string) {
+  if (!M.value.mainboard?.connected) return { cls: "idle", text: "不知道" };
+  return M.value.outputs?.[key] ? { cls: "ok", text: "已开" } : { cls: "idle", text: "已关" };
+}
 const stopOff = computed(() => pending.value || ["stopping", "selftest", "shutdown"].includes(state.value));
 </script>
 
@@ -164,8 +170,9 @@ const stopOff = computed(() => pending.value || ["stopping", "selftest", "shutdo
         </div>
         <table class="tbl" style="margin-top: 4px">
           <tbody>
-            <tr><td>供料</td><td style="text-align: right"><span class="chip" :class="M.outputs?.feeder ? 'ok' : 'idle'">{{ M.outputs?.feeder ? "已开" : "已关" }}</span></td></tr>
-            <tr><td>喷阀气源</td><td style="text-align: right"><span class="chip" :class="M.outputs?.valve ? 'ok' : 'idle'">{{ M.outputs?.valve ? "已开" : "已关" }}</span></td></tr>
+            <tr><td>主控板</td><td style="text-align: right"><span class="chip" :class="M.mainboard?.connected ? 'ok' : 'bad'">{{ M.mainboard?.connected ? "通讯正常" : "不在线" }}</span></td></tr>
+            <tr><td>供料</td><td style="text-align: right"><span class="chip" :class="outChip('feeder').cls">{{ outChip("feeder").text }}</span></td></tr>
+            <tr><td>喷阀气源</td><td style="text-align: right"><span class="chip" :class="outChip('valve').cls">{{ outChip("valve").text }}</span></td></tr>
             <tr>
               <td>气压</td>
               <td style="text-align: right">

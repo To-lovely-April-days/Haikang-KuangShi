@@ -163,7 +163,7 @@ async function toggleLight() {
               <tr><td>气压</td><td>{{ !M.mainboard?.connected ? "—" : M.mainboard.pressure_low ? "不足" : "正常" }}<template v-if="M.mainboard?.pressure_kpa != null">　{{ M.mainboard.pressure_kpa }} kPa</template></td></tr>
             </tbody>
           </table>
-          <button class="toggle" :class="M.outputs?.light ? 'on' : 'offs'" :aria-pressed="!!M.outputs?.light" style="margin-top: 6px" @click="toggleLight">灯光<span>{{ M.outputs?.light ? "已开" : "已关" }}</span></button>
+          <button class="toggle" :class="M.mainboard?.connected && M.outputs?.light ? 'on' : 'offs'" :aria-pressed="!!M.mainboard?.connected && !!M.outputs?.light" :disabled="!M.mainboard?.connected" style="margin-top: 6px" @click="toggleLight">灯光<span>{{ !M.mainboard?.connected ? "主控板不在线" : M.outputs?.light ? "已开" : "已关" }}</span></button>
           <p class="hint" style="margin: 0; font-size: 13px">灯光开机就亮，平时不用关。只在检修时关，关了以后不能分选和抓图；下次开机自动恢复亮。</p>
         </section>
       </main>

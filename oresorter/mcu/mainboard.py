@@ -439,16 +439,20 @@ class MainboardLink(McuLink):
 
     # ---- IO 线程 ----
     def _io_loop(self) -> None:
+        last_err = ""
         while not self._stop.is_set():
             try:
                 tr = self._transport_factory()
             except Exception as exc:
-                log.warning("主控板串口打不开", extra={"port": self.port, "err": str(exc)})
+                if str(exc) != last_err:  # 没接主控板时每几秒试一次，同样的原因只记一条
+                    last_err = str(exc)
+                    log.warning("主控板串口打不开", extra={"port": self.port, "err": last_err})
                 self._fail_jobs(McuDisconnected(f"主控板串口打不开: {exc}"))
                 if self._stop.wait(self._backoff):
                     return
                 self._backoff = min(self.backoff_max, self._backoff * 2)
                 continue
+            last_err = ""
             self._tr = tr
             self._parser.reset()
             self._backoff = self.backoff_min

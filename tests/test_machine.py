@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -267,6 +268,39 @@ def test_pressure_low_blocks_and_stops(rig: Rig):
     items = m.get(f"{API}/machine/faults").json()["items"]
     assert len(items) == 2 and all(i["until"] for i in items)  # 两次气压不足都留在历史里
     assert m.get(f"{API}/machine/faults", params={"active": True}).json()["items"] == []
+
+
+def test_run_without_mainboard_after_confirming(rig: Rig):
+    m = roster(rig)
+    rig.board.set_offline(True)
+    wait_until(lambda: rig.state()["need_confirm"])
+    doc = rig.state()
+    assert not doc["mainboard"]["connected"] and doc["can_start"]
+    r = m.post(f"{API}/machine/start")
+    assert r.status_code == 409 and err(r)["detail"]["reasons"] == ["NEED_CONFIRM"]
+    assert [f["key"] for f in err(r)["detail"]["faults"]] == ["mainboard:OFFLINE"]
+
+    # 确认后：盒子照常分选，不开供料，也不会因为主控板不在线又自己停下
+    assert m.post(f"{API}/machine/start", json={"force": True}).status_code == 200
+    doc = rig.wait_state("running")
+    assert doc["last"]["ok"] and doc["last"]["message"] == "主控板不在线，总控没有打开供料"
+    assert doc["outputs"]["feeder"] is False
+    rig.machine._next_clean = 0.0  # 自动清灰到点：清不了，不为它停分选
+    time.sleep(1.0)
+    assert rig.state()["state"] == "running" and rig.state()["last"]["action"] == "start"
+    assert rig.box("box1", "GET", "/state").json()["run_state"] == "running"
+    r = m.post(f"{API}/machine/outputs", json={"feeder": True})
+    assert r.status_code != 200 and err(r)["code"] == "DEVICE_OFFLINE"
+
+    # 主控板接上了：供料不会自己打开，要人来开；之后再断线就照常停下
+    rig.board.set_offline(False)
+    wait_until(lambda: rig.param(P.ParamId.VALVE_SUPPLY_ON) == 1)
+    time.sleep(0.5)
+    assert rig.state()["state"] == "running" and rig.param(P.ParamId.FEEDER_ON) == 0
+    assert m.post(f"{API}/machine/outputs", json={"feeder": True}).status_code == 200
+    rig.board.set_offline(True)
+    doc = rig.wait_state("idle")
+    assert doc["last"]["action"] == "stop" and doc["last"]["message"] == "和主控板的通讯中断"
 
 
 # --------------------------------------------------------------------------------------
